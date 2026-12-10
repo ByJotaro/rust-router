@@ -1,0 +1,7 @@
+[package]
+name = "wrouter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rr-common = { path = "../../crates/common" }

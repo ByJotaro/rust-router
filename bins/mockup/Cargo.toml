@@ -1,0 +1,13 @@
+[package]
+name = "mockup"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum = "0.8"
+anyhow = { workspace = true }
+futures-util = "0.3"
+tokio = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

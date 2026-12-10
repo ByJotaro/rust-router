@@ -1,0 +1,6 @@
+[package]
+name = "rr-pool"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

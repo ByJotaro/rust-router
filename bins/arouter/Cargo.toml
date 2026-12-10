@@ -1,0 +1,7 @@
+[package]
+name = "arouter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rr-common = { path = "../../crates/common" }
