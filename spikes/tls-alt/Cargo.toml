@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "tls-alt-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "hello-dump"
+path = "src/main.rs"
+
+[dependencies]
+shaped-rustls = { version = "=0.23.4600", default-features = false, features = ["ring", "std", "tls12", "logging"] }

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+exclude = ["spikes/boring", "spikes/tls-alt", "_smoke"]
+members = [
+  "crates/common",
+  "crates/store",
+  "crates/net",
+  "crates/gate",
+  "crates/pool",
+  "crates/gateway",
+  "crates/ui",
+  "bins/arouter",
+  "bins/wrouter",
+  "bins/panel",
+  "bins/mockup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = "1"
+http = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+debug = 0
+lto = "thin"
+codegen-units = 1
+strip = true
