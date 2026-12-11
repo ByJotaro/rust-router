@@ -17,11 +17,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rr_pool::api::{AccountRegistry, AccountView, ProgressFn};
 use rr_pool::Control;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 const MAX_ACCOUNTS: usize = 1000;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 struct PersistedState {
     #[serde(default)]
     active_account_id: String,
@@ -159,22 +159,23 @@ impl RegistryCore {
     }
 
     fn persist(&self, state: &RegistryState) -> Result<(), String> {
-        if let Some(parent) = self.state_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("create state dir {}: {err}", parent.display()))?;
-        }
-        let value = PersistedState {
-            active_account_id: state.active.clone(),
-            rotate_mode: state.rotate_mode.clone(),
-            rotate_interval_s: state.rotate_interval_s,
-        };
-        let data = serde_json::to_vec_pretty(&value)
-            .map_err(|err| format!("serialize account state: {err}"))?;
-        let tmp = self.state_path.with_extension("json.tmp");
-        fs::write(&tmp, data).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-        fs::rename(&tmp, &self.state_path)
-            .map_err(|err| format!("rename {}: {err}", self.state_path.display()))?;
-        Ok(())
+        rr_pool::update_state_file(
+            &self.state_path,
+            &[
+                (
+                    "active_account_id",
+                    serde_json::Value::String(state.active.clone()),
+                ),
+                (
+                    "rotate_mode",
+                    serde_json::Value::String(state.rotate_mode.clone()),
+                ),
+                (
+                    "rotate_interval_s",
+                    serde_json::json!(state.rotate_interval_s),
+                ),
+            ],
+        )
     }
 
     fn existing(&self) -> usize {
@@ -416,8 +417,25 @@ impl AccountRegistry for WarpAccountRegistry {
         let _guard = self.core.registration_guard();
         let mut created = 0usize;
         for index in 0..count {
-            let identity = rr_warp::register_sync(&self.core.accounts_dir)
-                .map_err(|err| format!("register account {}/{}: {err}", index + 1, count))?;
+            // Cloudflare returns 429/5xx during registration bursts. Go
+            // retries three times with a linear backoff; giving up on the
+            // first refusal turns a recoverable throttle into a dead job.
+            let mut last_err = String::new();
+            let mut identity = None;
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(30 * attempt));
+                }
+                match rr_warp::register_sync(&self.core.accounts_dir) {
+                    Ok(value) => {
+                        identity = Some(value);
+                        break;
+                    }
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            let identity = identity
+                .ok_or_else(|| format!("register account {}/{}: {last_err}", index + 1, count))?;
             if self.core.existing() > MAX_ACCOUNTS {
                 return Err(format!("account limit reached ({MAX_ACCOUNTS})"));
             }
@@ -634,6 +652,31 @@ mod tests {
         let reloaded =
             WarpAccountRegistry::new(root.join("accounts"), root.join("identity"), state_path);
         assert_eq!(reloaded.rotate(), ("interval".to_string(), 120));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn account_state_writes_preserve_pool_settings() {
+        let root = scratch("merge");
+        let state_path = root.join("state.json");
+        fs::write(
+            &state_path,
+            r#"{"pool":{"enabled":false,"size":7,"rotation":"sticky_slot"}}"#,
+        )
+        .unwrap();
+        let registry = WarpAccountRegistry::new(
+            root.join("accounts"),
+            root.join("identity"),
+            state_path.clone(),
+        );
+        registry.set_rotate("interval", 120).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(saved["rotate_mode"], "interval");
+        assert_eq!(saved["rotate_interval_s"], 120);
+        assert_eq!(saved["pool"]["enabled"], false);
+        assert_eq!(saved["pool"]["size"], 7);
+        assert_eq!(saved["pool"]["rotation"], "sticky_slot");
         let _ = fs::remove_dir_all(root);
     }
 

@@ -178,6 +178,12 @@ pub struct ProviderKeyView {
     pub id: String,
     pub masked: String,
     pub enabled: bool,
+    /// True when this key is the provider default: the router tries it first.
+    #[serde(default)]
+    pub default: bool,
+    /// Per-key proxy; empty when this runtime has no per-key proxy hop.
+    #[serde(default)]
+    pub proxy: String,
     pub requests: u64,
     pub errors: u64,
     pub last_used_ms: Option<i64>,
@@ -538,6 +544,29 @@ pub enum UiAction {
     DeleteProvider {
         name: String,
     },
+    /// Append API keys to a provider pool (newline/comma text accepted).
+    AddProviderKeys {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// Include or exclude one pool key without deleting it.
+    SetProviderKeyEnabled {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// Make one key the provider default (the router tries it first).
+    SetProviderKeyDefault {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+    },
     ClearLogs,
 }
 
@@ -553,6 +582,9 @@ impl UiAction {
             Self::CreateKey { .. } => "create_key",
             Self::UpsertProvider { .. } => "upsert_provider",
             Self::DeleteProvider { .. } => "delete_provider",
+            Self::AddProviderKeys { .. } => "add_provider_keys",
+            Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
+            Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
             Self::ClearLogs => "clear_logs",
         }
     }
@@ -978,6 +1010,24 @@ mod tests {
         assert_eq!(k.state(), KeyState::Exhausted);
         k.revoked = true;
         assert_eq!(k.state(), KeyState::Revoked);
+    }
+
+    #[test]
+    fn provider_key_view_parses_old_rows_without_additive_fields() {
+        let parsed: ProviderKeyView =
+            serde_json::from_str(r#"{"id":"h1","masked":"sk-…abcd","enabled":true}"#)
+                .expect("old key row");
+        assert!(parsed.enabled);
+        assert!(!parsed.default);
+        assert!(parsed.proxy.is_empty());
+
+        let with_default: ProviderKeyView = serde_json::from_str(
+            r#"{"id":"h2","masked":"sk-…efgh","enabled":true,"default":true,
+                "proxy":"http://127.0.0.1:8118","future":1}"#,
+        )
+        .expect("new key row");
+        assert!(with_default.default);
+        assert_eq!(with_default.proxy, "http://127.0.0.1:8118");
     }
 
     #[test]

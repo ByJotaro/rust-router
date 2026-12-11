@@ -67,6 +67,7 @@ async fn stand() -> Stand {
                 "mock-reasoning",
                 "mock-empty",
                 "mock-redirect",
+                "mock-429",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -83,6 +84,7 @@ async fn stand() -> Stand {
         pool_token: None,
         prices: Default::default(),
         pool_static: Vec::new(),
+        ..Default::default()
     };
     let ledger = Arc::new(MemoryLedger::new());
     let gateway = Gateway::new(cfg, ledger.clone());
@@ -160,6 +162,25 @@ async fn post_path_auth(
     (status, bytes)
 }
 
+async fn post_path_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: Value,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}{path}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
 async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64) -> SocketAddr {
     let mock_addr = spawn(mock::mock_app()).await;
     let cfg = Config {
@@ -174,6 +195,7 @@ async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64)
             requests_per_day: Some(requests_per_day),
             tokens_per_day: None,
             max_concurrency: None,
+            budget_cents: 0,
         }],
         control: rr_gateway::router::ControlConfig {
             idempotency_ttl_seconds,
@@ -197,6 +219,7 @@ async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64)
         pool_token: None,
         prices: Default::default(),
         pool_static: Vec::new(),
+        ..Default::default()
     };
     let gateway = Gateway::new(cfg, Arc::new(MemoryLedger::new()));
     spawn(gateway.app()).await
@@ -443,6 +466,47 @@ async fn stream_undeclared_tool_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_upstream_429_keeps_the_real_status_and_retry_after() {
+    let s = stand().await;
+    let (status, headers, body) = post_path_headers(
+        s.gateway,
+        "/v1/chat/completions",
+        json!({
+            "model": "mock-429",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("30")
+    );
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert!(doc["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("mock free usage limit"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_routes_require_admin_and_report_pool_honestly() {
+    let s = stand().await;
+    let (status, headers, body) =
+        post_path_headers(s.gateway, "/admin/pool/rotate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "open stand has no auth");
+    let rotate: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rotate["rotated"], false);
+    let _ = headers;
+
+    let (status, body) = post_path(s.gateway, "/admin/bypass/run", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["error"]["code"], "not_implemented");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirect_is_followed_with_the_post_body() {
     let s = stand().await;
     let (status, body) = post(
@@ -578,4 +642,173 @@ async fn ui_api_authenticates_and_reports_real_stats() {
     assert_eq!(status, StatusCode::OK);
     let result: rr_gateway::ui_api::ActionResult = serde_json::from_slice(&body).unwrap();
     assert!(result.ok);
+}
+
+async fn failing_upstream(calls: Arc<std::sync::atomic::AtomicU64>) -> SocketAddr {
+    use std::sync::atomic::Ordering;
+
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (StatusCode::INTERNAL_SERVER_ERROR, "primary lane is down")
+            }
+        }),
+    );
+    spawn(app).await
+}
+
+fn provider(name: &str, addr: SocketAddr, model: &str) -> ProviderConfig {
+    ProviderConfig {
+        name: name.into(),
+        base_url: format!("http://{addr}/v1"),
+        models: vec![model.into()],
+        api_keys: Vec::new(),
+        transport: "direct".into(),
+        proxy: None,
+        ..ProviderConfig::default()
+    }
+}
+
+async fn spawn_gateway(cfg: Config) -> SocketAddr {
+    let gateway = Gateway::new(cfg, Arc::new(MemoryLedger::new()));
+    spawn(gateway.app()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_model_alias_reaches_the_provider() {
+    let mock_addr = spawn(mock::mock_app()).await;
+    let mut aliases = std::collections::HashMap::new();
+    aliases.insert("client-alias".to_string(), "mock-text".to_string());
+    let cfg = Config {
+        providers: vec![provider("mock", mock_addr, "mock-text")],
+        model_aliases: aliases,
+        retired_models: Vec::new(),
+        ..Config::default()
+    };
+    let addr = spawn_gateway(cfg).await;
+
+    let (status, body) = post_path(
+        addr,
+        "/v1/chat/completions",
+        json!({
+            "model": "client-alias",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["model"], "mock-text");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_serves_when_primary_is_retryable() {
+    let primary_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let primary = failing_upstream(primary_calls.clone()).await;
+    let backup = spawn(mock::mock_app()).await;
+    let mut fallbacks = std::collections::HashMap::new();
+    fallbacks.insert(
+        "primary-model".to_string(),
+        vec!["backup-model".to_string()],
+    );
+    let cfg = Config {
+        providers: vec![
+            provider("primary", primary, "primary-model"),
+            provider("backup", backup, "backup-model"),
+        ],
+        fallbacks,
+        ..Config::default()
+    };
+    let addr = spawn_gateway(cfg).await;
+
+    let (status, body) = post_path(
+        addr,
+        "/v1/chat/completions",
+        json!({
+            "model": "primary-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["model"], "backup-model");
+    assert_eq!(
+        primary_calls.load(std::sync::atomic::Ordering::Relaxed),
+        4,
+        "the primary lane is tried to exhaustion once, not retried forever"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_primary_never_touches_the_fallback() {
+    let primary = spawn(mock::mock_app()).await;
+    let backup_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let backup = failing_upstream(backup_calls.clone()).await;
+    let mut fallbacks = std::collections::HashMap::new();
+    fallbacks.insert(
+        "primary-model".to_string(),
+        vec!["backup-model".to_string()],
+    );
+    let cfg = Config {
+        providers: vec![
+            provider("primary", primary, "primary-model"),
+            provider("backup", backup, "backup-model"),
+        ],
+        fallbacks,
+        ..Config::default()
+    };
+    let addr = spawn_gateway(cfg).await;
+
+    let (status, body) = post_path(
+        addr,
+        "/v1/chat/completions",
+        json!({
+            "model": "primary-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["model"], "primary-model");
+    assert_eq!(
+        backup_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a configured fallback must not run while the primary serves"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_echoes_the_callers_request_id() {
+    let stand = stand().await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}/v1/chat/completions", stand.gateway))
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-request-id", "rid-echo-test")
+        .body(Full::new(Bytes::from(
+            json!({
+                "model": "mock-text",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("rid-echo-test")
+    );
 }

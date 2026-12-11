@@ -289,7 +289,8 @@ async fn main() -> ExitCode {
         file_config.server.scan_max_rtt_ms,
         probe,
     ));
-    let manager = PoolManager::new(options, driver);
+    let manager =
+        PoolManager::with_state_path(options, driver, Some(cli.data_root.join("state.json")));
     let lanes = manager.lane_count();
     // Bind and serve the control API immediately: a full static fleet probes
     // hundreds of fronts and must not hold the listener down while it starts.

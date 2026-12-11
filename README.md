@@ -53,10 +53,10 @@ as pending, do not assume it exists because a route or struct is present.
 
 | Component | Implemented now | Pending / not wired |
 |---|---|---|
-| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint | Per-key cost budget, durable (cross-restart) quota/idempotency state, Go admin-API breadth, full Responses input-item coverage |
-| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool measured at 230 lanes / 164 distinct `/64` | MASQUE/TUN modes, SOCKS5 UDP, full AS13335 sweep, Go admin-API breadth, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Reasoning-policy and in-panel key-rotation editors; Linux tray |
-| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, tests | arouter opens SQLite by default; wrouter does not use the SQLite store yet |
+| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint; per-key lifetime USD budget; durable SQLite control plane (keys, quotas, idempotency); Go admin routes `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` (honest book answer) | Go admin/UI breadth beyond those routes, full Responses input-item coverage |
+| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool observed on the dev machine (230 lanes / 164 distinct `/64`; no retained artifact) | MASQUE/TUN modes, SOCKS5 UDP, full AS13335 sweep, Go admin-API breadth, child-process supervision |
+| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Provider-key add/enable/default/proxy editing (in progress); config editor; reasoning-policy editor; combos/usage tabs |
+| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, durable control store, tests | wrouter does not use the SQLite store yet |
 | `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
 | `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
 | `crates/warp` | One-process WARP tunnels (boringtun + smoltcp), HTTP/SOCKS5 CONNECT fronts, registration, retunnel/redraw, spare-account rotation; live-verified | MASQUE, SOCKS5 UDP, TUN/VPN, separate activation slots |
@@ -159,10 +159,11 @@ Runtime state is per-process and disposable for tests:
   docs-.../                    # example stand roots created by the runbook
 ```
 
-`arouter --ledger sqlite|jsonl|both|none` selects persistence; the default is
-SQLite at `<data-root>/arouter.db`. Virtual-key quota and idempotency state are
-in-process and reset on restart. The wrouter SQLite/state importer is available
-as a library, not as a daemon migration path yet.
+`arouter --ledger sqlite|jsonl|both|none` selects the request ledger; the
+default is SQLite at `<data-root>/arouter.db`. Virtual-key quota, spend and
+idempotency state live in the default SQLite control store and survive a
+restart. The wrouter SQLite/state importer is available as a library, not as a
+daemon migration path yet.
 
 ## Repository layout
 

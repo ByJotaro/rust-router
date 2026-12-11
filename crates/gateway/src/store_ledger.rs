@@ -153,13 +153,20 @@ impl StoreLedger {
         } else {
             pending.provider
         };
-        let cost_cents = self
-            .prices
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&provider)
-            .map(|price| price.cents(usage.prompt_tokens, usage.completion_tokens))
-            .unwrap_or(0);
+        // Go resolves a price by the actual model id first and falls back to
+        // the provider row; keep that order so a provider serving several
+        // priced models records the right cost.
+        let cost_cents = {
+            let prices = self
+                .prices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            prices
+                .get(&model)
+                .or_else(|| prices.get(&provider))
+                .map(|price| price.cents(usage.prompt_tokens, usage.completion_tokens))
+                .unwrap_or(0)
+        };
         Some(NewRequest {
             ts: None,
             rid: pending
@@ -305,7 +312,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.run");
+        let root = std::env::temp_dir().join("rust-router-tests");
         let _ = std::fs::create_dir_all(&root);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -283,6 +283,123 @@ impl UiApi for DemoApi {
                     ActionResult::ok(format!("provider {name} deleted"))
                 }
             }
+            UiAction::AddProviderKeys { provider, keys } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    let mut added = 0usize;
+                    for raw in keys {
+                        for piece in raw.split([',', '\n', '\r']) {
+                            let piece = piece.trim();
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            let id = demo_key_id(piece);
+                            if let Some(key) = row.keys.iter_mut().find(|key| key.id == id) {
+                                key.enabled = true;
+                                continue;
+                            }
+                            row.keys.push(ProviderKeyView {
+                                id,
+                                masked: demo_mask(piece),
+                                enabled: true,
+                                default: false,
+                                proxy: String::new(),
+                                requests: 0,
+                                errors: 0,
+                                last_used_ms: None,
+                            });
+                            added += 1;
+                        }
+                    }
+                    demo_recount_keys(row);
+                    DemoApi::push_log(
+                        &mut st,
+                        LogLevel::Info,
+                        "providers",
+                        format!("provider {provider}: added {added} key(s)"),
+                    );
+                    ActionResult::ok(format!("{provider}: added {added}"))
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
+            UiAction::SetProviderKeyEnabled {
+                provider,
+                key_id,
+                enabled,
+            } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    if let Some(key) = row.keys.iter_mut().find(|key| &key.id == key_id) {
+                        key.enabled = *enabled;
+                        if !*enabled && key.default {
+                            key.default = false;
+                        }
+                        demo_recount_keys(row);
+                        DemoApi::push_log(
+                            &mut st,
+                            LogLevel::Info,
+                            "providers",
+                            format!(
+                                "provider {provider}: key {key_id} {}",
+                                if *enabled { "enabled" } else { "disabled" }
+                            ),
+                        );
+                        ActionResult::ok(format!(
+                            "{provider}: key {key_id} {}",
+                            if *enabled { "enabled" } else { "disabled" }
+                        ))
+                    } else {
+                        ActionResult::err(format!("provider {provider}: unknown key {key_id}"))
+                    }
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
+            UiAction::SetProviderKeyDefault { provider, key_id } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    let enabled = row
+                        .keys
+                        .iter()
+                        .find(|key| &key.id == key_id)
+                        .map(|key| key.enabled);
+                    match enabled {
+                        Some(true) => {
+                            for key in &mut row.keys {
+                                key.default = &key.id == key_id;
+                            }
+                            DemoApi::push_log(
+                                &mut st,
+                                LogLevel::Info,
+                                "providers",
+                                format!("provider {provider}: key {key_id} is the default"),
+                            );
+                            ActionResult::ok(format!("{provider}: key {key_id} is the default"))
+                        }
+                        Some(false) => ActionResult::err(format!(
+                            "provider {provider}: key {key_id} is disabled"
+                        )),
+                        None => {
+                            ActionResult::err(format!("provider {provider}: unknown key {key_id}"))
+                        }
+                    }
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
             UiAction::ClearLogs => {
                 st.snapshot.logs.clear();
                 st.snapshot.generated_at_ms = DEMO_EPOCH_MS + 9 * 3_600_000;
@@ -805,12 +922,39 @@ fn provider_keys(
                 id: format!("{prefix}-k{:02}", i + 1),
                 masked: format!("sk-…{:04x}", 0x4100 + i * 17),
                 enabled,
+                default: enabled && i == 0,
+                proxy: String::new(),
                 requests: base_req / (i as u64 + 1),
                 errors: if enabled { (i as u64) % 4 } else { 0 },
                 last_used_ms: Some(DEMO_EPOCH_MS + 8 * 3_600_000 - (i as i64) * 21_000),
             }
         })
         .collect()
+}
+
+fn demo_key_id(secret: &str) -> String {
+    // FNV-1a keeps the demo key ids deterministic without a hash dependency.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in secret.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("demo-{hash:016x}")
+}
+
+fn demo_mask(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".into();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+fn demo_recount_keys(provider: &mut ProviderView) {
+    provider.keys_total = provider.keys.len();
+    provider.keys_healthy = provider.keys.iter().filter(|key| key.enabled).count();
 }
 
 fn build_providers() -> Vec<ProviderView> {
@@ -1144,6 +1288,55 @@ mod tests {
             }
         }
         assert!(got_log, "rotate should emit a log event");
+    }
+
+    #[test]
+    fn provider_key_actions_mutate_the_demo_snapshot() {
+        let api = DemoApi::new(5);
+        let before = api.snapshot().unwrap();
+        let provider = before.providers[0].clone();
+        let name = provider.name.clone();
+
+        let added = api
+            .action(&UiAction::AddProviderKeys {
+                provider: name.clone(),
+                keys: vec!["sk-demo-new-1, sk-demo-new-2".into()],
+            })
+            .unwrap();
+        assert!(added.ok, "{added:?}");
+        let snap = api.snapshot().unwrap();
+        let row = snap.provider(&name).expect("provider");
+        assert_eq!(row.keys.len(), provider.keys.len() + 2);
+        assert_eq!(row.keys_total, row.keys.len());
+        let new_key = row.keys.last().expect("new key").clone();
+        assert!(new_key.enabled && !new_key.default);
+
+        let default = api
+            .action(&UiAction::SetProviderKeyDefault {
+                provider: name.clone(),
+                key_id: new_key.id.clone(),
+            })
+            .unwrap();
+        assert!(default.ok, "{default:?}");
+        let snap = api.snapshot().unwrap();
+        let row = snap.provider(&name).expect("provider");
+        let starred = row.keys.iter().find(|key| key.id == new_key.id).unwrap();
+        assert!(starred.default);
+        assert_eq!(row.keys.iter().filter(|key| key.default).count(), 1);
+
+        let disabled = api
+            .action(&UiAction::SetProviderKeyEnabled {
+                provider: name.clone(),
+                key_id: new_key.id.clone(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(disabled.ok, "{disabled:?}");
+        let snap = api.snapshot().unwrap();
+        let row = snap.provider(&name).expect("provider");
+        let key = row.keys.iter().find(|key| key.id == new_key.id).unwrap();
+        assert!(!key.enabled && !key.default);
+        assert_eq!(row.keys_healthy, provider.keys_healthy + 1);
     }
 
     #[test]

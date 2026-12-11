@@ -51,6 +51,10 @@ pub struct AppState {
     pub jobs: Arc<JobStore>,
     pub proxy_auth_mode: String,
     pub ui: Arc<dyn UiHost>,
+    /// Active egress mode. This build implements the per-app `proxy` mode;
+    /// `vpn` (system TUN) is refused with 501 instead of being silently
+    /// reported as connected.
+    pub mode: Arc<std::sync::Mutex<String>>,
 }
 
 /// One registered WARP account as the control API reports it (Go
@@ -275,12 +279,16 @@ pub fn router_services_with_ui(
             services.proxy_auth_mode
         },
         ui,
+        mode: Arc::new(std::sync::Mutex::new("proxy".to_string())),
     };
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(healthz))
         .route("/api/v1/health", get(health))
         .route("/api/v1/status", get(v1_status))
+        .route("/api/v1/connect", post(v1_connect))
+        .route("/api/v1/disconnect", post(v1_disconnect))
+        .route("/api/v1/mode", get(v1_mode).post(v1_mode_set))
         .route(
             "/api/v1/accounts",
             get(v1_accounts).post(v1_accounts_create),
@@ -533,7 +541,11 @@ fn status_snapshot(state: &AppState) -> StatusBody {
         colo: String::new(),
         rotate_mode,
         rotate_interval_s,
-        mode: "proxy".to_string(),
+        mode: state
+            .mode
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|p| p.into_inner().clone()),
         tun_up: false,
         tun_adapter: String::new(),
         connecting: false,
@@ -571,6 +583,84 @@ fn server_error(message: impl Into<String>) -> Response {
         "Internal Server Error",
         message,
     )
+}
+
+/// `POST /api/v1/connect` is part of the frozen Go contract, where it starts
+/// a single tunnel (and optional TUN). This daemon's WARP lanes are in-process
+/// and already serving; there is no separate connect step, so the route exists
+/// and answers honestly instead of returning 404.
+async fn v1_connect(State(state): State<AppState>) -> Response {
+    if state.pool.status().enabled && state.pool.status().backends.iter().any(|b| b.state == "up") {
+        return json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "status": "connected",
+                "detail": "the in-process WARP pool is already serving; connect is not a separate tunnel in this build"
+            }),
+        );
+    }
+    error_response(
+        StatusCode::NOT_IMPLEMENTED,
+        "NOT_IMPLEMENTED",
+        "connect is unavailable: this build serves an in-process WARP pool and does not create a separate tunnel",
+    )
+}
+
+/// `POST /api/v1/disconnect` has a real effect in this build: it disables the
+/// in-process pool (stops every lane) instead of answering a dead 501. There
+/// is no separate system tunnel to tear down.
+async fn v1_disconnect(State(state): State<AppState>) -> Response {
+    match state.pool.set_enabled(false) {
+        Ok(_) => {
+            state
+                .control
+                .record_activity("pool.disconnect", "enabled=false", true, "");
+            json_response(StatusCode::OK, &json!({ "status": "disconnected" }))
+        }
+        Err(err) => {
+            state
+                .control
+                .record_activity("pool.disconnect", "enabled=false", false, &err.message);
+            v1_error(err)
+        }
+    }
+}
+
+async fn v1_mode(State(state): State<AppState>) -> Response {
+    let mode = state
+        .mode
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|p| p.into_inner().clone());
+    json_response(StatusCode::OK, &json!({ "mode": mode }))
+}
+
+#[derive(Deserialize)]
+struct ModeReq {
+    mode: String,
+}
+
+async fn v1_mode_set(State(state): State<AppState>, body: Bytes) -> Response {
+    let req: ModeReq = match decode_required(&body) {
+        Ok(req) => req,
+        Err(err) => return v1_error(err),
+    };
+    match req.mode.as_str() {
+        "proxy" => {
+            if let Ok(mut mode) = state.mode.lock() {
+                *mode = "proxy".to_string();
+            }
+            json_response(StatusCode::OK, &json!({ "mode": "proxy" }))
+        }
+        "vpn" => error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "NOT_IMPLEMENTED",
+            "vpn/tun mode is not implemented by this daemon build; proxy is the only mode",
+        ),
+        other => v1_error(PoolError::bad_request(format!(
+            "invalid mode {other:?} (want proxy|vpn)"
+        ))),
+    }
 }
 
 async fn v1_accounts(State(state): State<AppState>) -> Response {
@@ -776,7 +866,7 @@ async fn v1_accounts_rotate(State(state): State<AppState>, body: Bytes) -> Respo
     }
 }
 
-async fn swap_ip_common(state: &AppState) -> Result<String, Response> {
+async fn swap_ip_common(state: &AppState) -> Result<(String, usize), Response> {
     let Some(registry) = &state.accounts else {
         let message = "need at least 2 accounts to swap IP".to_string();
         state
@@ -792,27 +882,69 @@ async fn swap_ip_common(state: &AppState) -> Result<String, Response> {
                 .record_activity("accounts.swap_ip", "", false, &message);
             Err(error_response(StatusCode::CONFLICT, "Conflict", message))
         }
-        Ok(_) => match registry.swap_next() {
-            Ok(id) => {
-                state
-                    .control
-                    .record_activity("accounts.swap_ip", format!("active={id}"), true, "");
-                Ok(id)
+        Ok(_) => {
+            // Go `SwapIP`: activate the next account, then re-establish the
+            // serving data plane so the operator-visible egress actually
+            // changes. A bare `active_account_id` flip is not a swap.
+            let previous = registry.active();
+            match registry.swap_next() {
+                Ok(id) if id == previous => {
+                    let message =
+                        format!("no alternative account to swap IP: {id} is still active");
+                    state.control.record_activity(
+                        "accounts.swap_ip",
+                        format!("active={id}"),
+                        false,
+                        &message,
+                    );
+                    Err(error_response(StatusCode::CONFLICT, "Conflict", message))
+                }
+                Ok(id) => {
+                    let redrawn = match state.pool.retunnel() {
+                        Ok(count) => count,
+                        // A disabled pool has no serving lanes to redraw; the
+                        // account change still applies to the next enable.
+                        Err(err) if err.kind == PoolErrorKind::PoolDisabled => 0,
+                        Err(err) => {
+                            let message = format!(
+                                "account {id} is active but the pool lane redraw failed: {}",
+                                err.message
+                            );
+                            state.control.record_activity(
+                                "accounts.swap_ip",
+                                format!("active={id}"),
+                                false,
+                                &message,
+                            );
+                            return Err(error_response(StatusCode::CONFLICT, "Conflict", message));
+                        }
+                    };
+                    state.control.record_activity(
+                        "accounts.swap_ip",
+                        format!("active={id} redrawn={redrawn}"),
+                        true,
+                        "",
+                    );
+                    Ok((id, redrawn))
+                }
+                Err(err) => {
+                    state
+                        .control
+                        .record_activity("accounts.swap_ip", "", false, &err);
+                    // No usable next account (deleted between list and swap,
+                    // concurrent wrap, single account): never report a
+                    // success for a no-op swap.
+                    Err(error_response(StatusCode::CONFLICT, "Conflict", err))
+                }
             }
-            Err(err) => {
-                state
-                    .control
-                    .record_activity("accounts.swap_ip", "", false, &err);
-                Err(v1_error(PoolError::bad_request(err)))
-            }
-        },
+        }
         Err(err) => Err(server_error(format!("list accounts: {err}"))),
     }
 }
 
 async fn v1_swap_ip(State(state): State<AppState>) -> Response {
     match swap_ip_common(&state).await {
-        Ok(id) => json_response(StatusCode::OK, &json!({ "swapped": true, "active": id })),
+        Ok((id, _)) => json_response(StatusCode::OK, &json!({ "swapped": true, "active": id })),
         Err(response) => response,
     }
 }
@@ -1567,11 +1699,12 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::MockDriver;
+    use crate::driver::{LaneDriver, LaneRuntime, MockDriver, ProbeInfo};
     use crate::manager::{LaneTemplate, PoolOptions};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicU64 as TestAtomicU64, AtomicUsize as TestAtomicUsize};
     use tower::ServiceExt;
 
     fn test_app() -> (Router, Arc<PoolManager>) {
@@ -2123,23 +2256,78 @@ mod tests {
         assert_eq!(body["error"]["code"], "POOL_NOT_ENABLED");
     }
 
+    #[derive(Default)]
+    struct CountingDriver {
+        starts: TestAtomicUsize,
+        stops: TestAtomicUsize,
+        seq: TestAtomicU64,
+    }
+
+    impl CountingDriver {
+        fn mint(&self, slot: usize) -> String {
+            let n = self.seq.fetch_add(1, Ordering::SeqCst);
+            format!("2a09:bac:{n:x}::{slot:x}")
+        }
+    }
+
+    impl LaneDriver for CountingDriver {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(ProbeInfo {
+                public_ip: Some(self.mint(lane.slot)),
+                colo: Some("MOCK".into()),
+                country: Some("MD".into()),
+                endpoint: Some(format!("mock:{}", lane.slot)),
+            })
+        }
+
+        fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            Ok(ProbeInfo {
+                public_ip: Some(self.mint(lane.slot)),
+                colo: Some("MOCK".into()),
+                country: Some("MD".into()),
+                endpoint: Some(format!("mock:{}", lane.slot)),
+            })
+        }
+
+        fn stop(&self, _lane: &LaneRuntime) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     struct FakeRegistry {
         accounts: Mutex<Vec<AccountView>>,
         active: Mutex<String>,
         rotate: Mutex<(String, i64)>,
+        /// Simulates a registry whose next-account pick loops back to the
+        /// currently active id (the swap must not report success).
+        stuck: Mutex<bool>,
     }
 
     impl FakeRegistry {
         fn new() -> Self {
+            Self::with_ids(&["acct-1"])
+        }
+
+        fn with_ids(ids: &[&str]) -> Self {
             Self {
-                accounts: Mutex::new(vec![AccountView {
-                    id: "acct-1".into(),
-                    created_at: "2026-12-11T00:00:00Z".into(),
-                    virtual_ip: "172.16.0.2".into(),
-                    active: false,
-                }]),
+                accounts: Mutex::new(
+                    ids.iter()
+                        .map(|id| AccountView {
+                            id: (*id).into(),
+                            created_at: "2026-12-11T00:00:00Z".into(),
+                            virtual_ip: "172.16.0.2".into(),
+                            active: false,
+                        })
+                        .collect(),
+                ),
                 active: Mutex::new(String::new()),
                 rotate: Mutex::new(("manual".into(), 0)),
+                stuck: Mutex::new(false),
             }
         }
     }
@@ -2238,9 +2426,13 @@ mod tests {
             let mut ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
             ids.sort();
             let active = self.active();
-            let next = match ids.iter().position(|id| id == &active) {
-                Some(index) if index + 1 < ids.len() => ids[index + 1].clone(),
-                _ => ids[0].clone(),
+            let next = if *self.stuck.lock().unwrap() {
+                active.clone()
+            } else {
+                match ids.iter().position(|id| id == &active) {
+                    Some(index) if index + 1 < ids.len() => ids[index + 1].clone(),
+                    _ => ids[0].clone(),
+                }
             };
             *self.active.lock().unwrap() = next.clone();
             Ok(next)
@@ -2310,6 +2502,14 @@ mod tests {
         accounts: Arc<dyn AccountRegistry>,
         scanner: Arc<dyn ServerScanner>,
     ) -> Router {
+        test_app_with_services_driver(accounts, scanner, Arc::new(MockDriver::new())).0
+    }
+
+    fn test_app_with_services_driver(
+        accounts: Arc<dyn AccountRegistry>,
+        scanner: Arc<dyn ServerScanner>,
+        driver: Arc<dyn LaneDriver>,
+    ) -> (Router, Arc<PoolManager>) {
         let options = PoolOptions {
             enabled: true,
             size: 2,
@@ -2321,10 +2521,10 @@ mod tests {
             }),
             ..PoolOptions::default()
         };
-        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        let manager = PoolManager::new(options, driver);
         manager.start();
-        router_services(
-            manager,
+        let app = router_services(
+            manager.clone(),
             "test-token",
             Arc::new(Control::new()),
             None,
@@ -2333,7 +2533,8 @@ mod tests {
                 scanner: Some(scanner),
                 proxy_auth_mode: "token".into(),
             },
-        )
+        );
+        (app, manager)
     }
 
     async fn wait_job(app: &Router, id: &str) -> serde_json::Value {
@@ -2502,6 +2703,95 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "Conflict");
+    }
+
+    #[tokio::test]
+    async fn swap_ip_activates_next_account_and_redraws_serving_lanes() {
+        let registry = Arc::new(FakeRegistry::with_ids(&["acct-a", "acct-b"]));
+        registry.activate("acct-a").unwrap();
+        let driver = Arc::new(CountingDriver::default());
+        let (app, _manager) = test_app_with_services_driver(
+            registry.clone(),
+            Arc::new(FakeScanner::new()),
+            driver.clone(),
+        );
+        let starts_before = driver.starts.load(Ordering::SeqCst);
+        let stops_before = driver.stops.load(Ordering::SeqCst);
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["swapped"], true);
+        assert_eq!(body["active"], "acct-b");
+        assert_eq!(registry.active(), "acct-b");
+        assert!(
+            driver.starts.load(Ordering::SeqCst) >= starts_before + 2,
+            "swap must restart the serving lanes, not only flip the active id"
+        );
+        assert!(driver.stops.load(Ordering::SeqCst) >= stops_before + 2);
+    }
+
+    #[tokio::test]
+    async fn swap_ip_without_an_alternative_is_a_conflict_not_a_success() {
+        let registry = Arc::new(FakeRegistry::with_ids(&["acct-a", "acct-b"]));
+        registry.activate("acct-a").unwrap();
+        *registry.stuck.lock().unwrap() = true;
+        let driver = Arc::new(CountingDriver::default());
+        let (app, _manager) = test_app_with_services_driver(
+            registry.clone(),
+            Arc::new(FakeScanner::new()),
+            driver.clone(),
+        );
+        let starts_before = driver.starts.load(Ordering::SeqCst);
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "Conflict");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no alternative account"),
+            "{body}"
+        );
+        assert_eq!(registry.active(), "acct-a");
+        assert_eq!(
+            driver.starts.load(Ordering::SeqCst),
+            starts_before,
+            "a refused swap must not redraw the lanes"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_disables_the_pool() {
+        let (app, manager) = test_app();
+        assert!(manager.enabled());
+        let (status, body) =
+            call(&app, "POST", "/api/v1/disconnect", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "disconnected");
+        assert!(!manager.enabled());
+        assert_eq!(manager.lane_count(), 0);
+
+        // Go disconnect is idempotent; a second call still reports success.
+        let (status, body) =
+            call(&app, "POST", "/api/v1/disconnect", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "disconnected");
+        assert!(!manager.enabled());
     }
 
     #[tokio::test]

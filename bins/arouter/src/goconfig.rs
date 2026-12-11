@@ -99,11 +99,9 @@ pub fn convert(go: &ArouterConfig) -> Converted {
             requests_per_day: (k.quota_reqs > 0).then_some(k.quota_reqs as u64),
             tokens_per_day: (k.quota_tokens > 0).then_some(k.quota_tokens as u64),
             max_concurrency: None,
+            budget_cents: k.budget_usd.max(0),
         })
         .collect::<Vec<_>>();
-    if go.keys.iter().any(|k| k.budget_usd > 0) {
-        warnings.push("keys: monthly budget_usd is not enforced (no price table)".into());
-    }
     if !go.egress.base_url.trim().is_empty() || go.egress.enabled {
         warnings.push(
             "egress: global egress manager is not used; set per-provider transport.proxy_url/egress"
@@ -144,6 +142,7 @@ pub fn convert(go: &ArouterConfig) -> Converted {
         pool_url,
         pool_token,
         pool_static: Vec::new(),
+        ..Default::default()
     };
     Converted { config, warnings }
 }

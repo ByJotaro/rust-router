@@ -7,7 +7,7 @@
 //! Streaming responses are relayed as they arrive; only the non-stream tool
 //! filter and the think-only retry read a full upstream body.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
@@ -25,7 +26,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use rr_control::{
     data_plane_scopes, ControlStore, GlobalLimits, Idempotency, IdempotencyLookup, KeyAuthError,
-    KeyRecord, KeyService, MemoryControlStore, NewKey, QuotaConfig, QuotaGate, QuotaGrant,
+    KeyId, KeyRecord, KeyService, MemoryControlStore, NewKey, QuotaConfig, QuotaGate, QuotaGrant,
     QuotaLimits, Scope, SystemClock,
 };
 use serde::Deserialize;
@@ -33,10 +34,10 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::error::GatewayError;
-use crate::ledger::{Ledger, RequestRecord, ResponseRecord};
+use crate::ledger::{Ledger, Price, RequestRecord, ResponseRecord};
 use crate::pool_client::PoolClient;
 use crate::router::{
-    usage_from_body, Config, ControlConfig, Router, UpstreamBody, UpstreamResponse,
+    usage_from_body, Config, ControlConfig, PriceConfig, Router, UpstreamBody, UpstreamResponse,
     VirtualKeyConfig,
 };
 use crate::store_ledger::StoreLedger;
@@ -66,6 +67,43 @@ pub struct ControlPlane {
     pub quota: QuotaGate,
     pub idempotency: Option<Idempotency>,
     pub virtual_keys: usize,
+    /// USD price per provider million tokens, copied from `Config.prices`.
+    /// Used only to charge the per-key spend budget; the ledger owns the
+    /// authoritative request cost.
+    prices: HashMap<String, Price>,
+    /// Serializes the read-modify-write of a key's lifetime spend counter.
+    /// The gateway is one process; the SQLite record remains the source of
+    /// truth across restarts.
+    spend_lock: Mutex<()>,
+}
+
+impl ControlPlane {
+    fn charge_key(&self, key: &KeyId, cents: i64) {
+        if cents <= 0 {
+            return;
+        }
+        let _guard = self
+            .spend_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.store.key_get(key) {
+            Ok(Some(mut record)) => {
+                record.spent_cents = record.spent_cents.saturating_add(cents);
+                if let Err(e) = self.store.key_put(record) {
+                    tracing::warn!(error = %e, key = %key, "key spend update failed");
+                }
+            }
+            Ok(None) => tracing::warn!(key = %key, "key spend update: key disappeared"),
+            Err(e) => tracing::warn!(error = %e, key = %key, "key spend read failed"),
+        }
+    }
+
+    fn cost_cents(&self, provider: &str, prompt_tokens: i64, completion_tokens: i64) -> i64 {
+        self.prices
+            .get(provider)
+            .map(|price| price.cents(prompt_tokens, completion_tokens))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +155,7 @@ pub struct Gateway {
 fn build_control(
     cfg: &ControlConfig,
     virtual_keys: &[VirtualKeyConfig],
+    prices: &HashMap<String, PriceConfig>,
     durable: Option<Arc<dyn ControlStore>>,
 ) -> Option<Arc<ControlPlane>> {
     let has_limits = cfg.global_requests_per_day.is_some()
@@ -151,6 +190,7 @@ fn build_control(
                 tokens_per_day: vk.tokens_per_day,
                 max_concurrency: vk.max_concurrency,
             },
+            budget_cents: vk.budget_cents,
             ..NewKey::default()
         };
         if let Err(e) = keys.register(vk.secret.clone(), spec) {
@@ -187,6 +227,19 @@ fn build_control(
         quota,
         idempotency,
         virtual_keys: virtual_keys.len(),
+        prices: prices
+            .iter()
+            .map(|(name, price)| {
+                (
+                    name.clone(),
+                    Price {
+                        input_per_1m: price.cost_per_1m_in,
+                        output_per_1m: price.cost_per_1m_out,
+                    },
+                )
+            })
+            .collect(),
+        spend_lock: Mutex::new(()),
     }))
 }
 
@@ -234,7 +287,7 @@ impl Gateway {
     ) -> Arc<Self> {
         let admin_token = cfg.admin_token.clone().filter(|t| !t.trim().is_empty());
         let api_keys = cfg.api_keys.clone();
-        let control = build_control(&cfg.control, &cfg.virtual_keys, control_store);
+        let control = build_control(&cfg.control, &cfg.virtual_keys, &cfg.prices, control_store);
         let ui_token = cfg
             .ui_token
             .clone()
@@ -302,7 +355,15 @@ impl Gateway {
             // Go serves the Responses API on both paths (gateway.go).
             .route("/responses", post(responses))
             .route("/v1/models", get(models))
+            .route("/admin/pool", get(admin_pool))
+            .route("/admin/pool/rotate", post(admin_pool_rotate))
+            .route("/admin/reload-book", post(admin_reload_book))
+            .route("/admin/bypass", get(admin_bypass_unavailable))
+            .route("/admin/bypass/run", post(admin_bypass_unavailable))
+            .route("/admin/bypass/apply", post(admin_bypass_unavailable))
+            .route("/admin/bypass/reset", post(admin_bypass_unavailable))
             .route("/healthz", get(|| async { "ok" }))
+            .layer(middleware::from_fn(echo_request_id))
             .with_state(self.clone())
     }
 
@@ -344,7 +405,11 @@ impl Gateway {
         }
         let token = Self::bearer(headers)
             .ok_or_else(|| GatewayError::Unauthorized("missing bearer token".into()))?;
-        if self.admin_token.as_deref() == Some(token) {
+        if self
+            .admin_token
+            .as_deref()
+            .is_some_and(|expected| secrets_equal(expected, token))
+        {
             return Ok(AuthKind::Admin);
         }
         let revoked = self
@@ -354,7 +419,7 @@ impl Gateway {
         if self
             .api_keys
             .iter()
-            .any(|k| k == token && !revoked.contains(k))
+            .any(|k| secrets_equal(k, token) && !revoked.contains(k))
         {
             return Ok(AuthKind::Admin);
         }
@@ -373,6 +438,13 @@ impl Gateway {
             Err(KeyAuthError::Scope { .. } | KeyAuthError::Model { .. }) => Err(
                 GatewayError::Forbidden("API key cannot use this endpoint/model".into()),
             ),
+            Err(KeyAuthError::Budget { limit, used }) => Err(GatewayError::Upstream {
+                status: 429,
+                message: format!("account spend budget reached: used {used} of {limit} cents"),
+                retry_after: None,
+                attempts: 0,
+                retry_ms: 0,
+            }),
             Err(KeyAuthError::Control(e)) => Err(GatewayError::Transport(format!(
                 "control store failed: {e}"
             ))),
@@ -501,7 +573,7 @@ fn estimate_tokens(body: &[u8]) -> u64 {
 }
 
 impl ControlRequest {
-    fn commit(&self, usage: &crate::stream::Usage) {
+    fn commit(&self, usage: &crate::stream::Usage, provider: &str) {
         if let Some(grant) = &self.grant {
             let actual = usage
                 .prompt_tokens
@@ -510,6 +582,10 @@ impl ControlRequest {
             if let Err(e) = self.control.quota.commit(grant, actual) {
                 tracing::warn!(error = %e, "quota commit failed");
             }
+            let cents =
+                self.control
+                    .cost_cents(provider, usage.prompt_tokens, usage.completion_tokens);
+            self.control.charge_key(&grant.key, cents);
         }
     }
 
@@ -861,7 +937,7 @@ fn stream_response(
             if errored {
                 control.release();
             } else {
-                control.commit(&usage);
+                control.commit(&usage, &provider);
             }
         }
         drop(active);
@@ -1001,7 +1077,7 @@ async fn non_stream_response(
             usage.completion_tokens.max(0) as u64,
         );
         if let Some(control) = &control {
-            control.commit(&usage);
+            control.commit(&usage, &resp.provider);
             control.remember(resp.status, "application/json", &data);
         }
         gw.metrics
@@ -1355,7 +1431,7 @@ fn responses_stream(
             if errored {
                 control.release();
             } else {
-                control.commit(&usage);
+                control.commit(&usage, &provider);
             }
         }
         drop(active);
@@ -1514,7 +1590,7 @@ async fn responses_non_stream(
             usage.completion_tokens.max(0) as u64,
         );
         if let Some(control) = &control {
-            control.commit(&usage);
+            control.commit(&usage, &resp.provider);
             control.remember(resp.status, "application/json", out.as_bytes());
         }
         gw.metrics
@@ -1640,6 +1716,169 @@ fn record_error(gw: &Gateway, id: &str, err: &GatewayError) {
             body: Bytes::from(err.message()),
         },
     );
+}
+
+/// Length-checked constant-time comparison for legacy static secrets.
+fn secrets_equal(expected: &str, got: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = got.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Every data-plane response echoes the caller's `X-Request-ID`, matching the
+/// Go gateway contract. A missing id is not invented here; the handler's own
+/// id remains in the ledger.
+async fn echo_request_id(req: Request, next: Next) -> Response {
+    let rid = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut response = next.run(req).await;
+    if let Some(rid) = rid {
+        if let Ok(value) = http::HeaderValue::from_str(&rid) {
+            response.headers_mut().insert("x-request-id", value);
+        }
+    }
+    response
+}
+
+fn admin_json(status: StatusCode, value: &serde_json::Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Go's admin surface requires the admin token (or a static API key), never a
+/// virtual key. Mirrors `Server.authenticate` + `admin` in Go.
+fn admin_guard(gw: &Gateway, headers: &HeaderMap) -> Result<(), Response> {
+    if !gw.auth_required() {
+        return Ok(());
+    }
+    let Some(token) = Gateway::bearer(headers) else {
+        return Err(error_response(&GatewayError::Unauthorized(
+            "missing bearer token".into(),
+        )));
+    };
+    if gw
+        .admin_token
+        .as_deref()
+        .is_some_and(|expected| secrets_equal(expected, token))
+        || gw.api_keys.iter().any(|k| secrets_equal(k, token))
+    {
+        Ok(())
+    } else {
+        Err(error_response(&GatewayError::Forbidden(
+            "admin token required".into(),
+        )))
+    }
+}
+
+async fn admin_pool(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let Some(pool) = &gw.pool else {
+        return admin_json(
+            StatusCode::OK,
+            &json!({"pool": null, "recent_calls": [], "detail": "pool is not configured"}),
+        );
+    };
+    match pool.status_json().await {
+        Ok(value) => admin_json(StatusCode::OK, &json!({"pool": value, "recent_calls": []})),
+        Err(err) => error_response(&GatewayError::Upstream {
+            status: 502,
+            message: err,
+            retry_after: None,
+            attempts: 0,
+            retry_ms: 0,
+        }),
+    }
+}
+
+async fn admin_pool_rotate(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let provider = req
+        .uri()
+        .query()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("provider=")))
+        .unwrap_or("")
+        .to_string();
+    if !provider.is_empty() {
+        return admin_json(
+            StatusCode::NOT_IMPLEMENTED,
+            &json!({
+                "error": {
+                    "message": "provider-scoped rotation is not implemented; the Rust pool is a single shared egress set",
+                    "type": "server_error",
+                    "code": "not_implemented"
+                }
+            }),
+        );
+    }
+    let rotated = match &gw.pool {
+        Some(pool) => match pool.rotate().await {
+            Ok(()) => true,
+            Err(err) => {
+                return error_response(&GatewayError::Upstream {
+                    status: 502,
+                    message: err,
+                    retry_after: None,
+                    attempts: 0,
+                    retry_ms: 0,
+                })
+            }
+        },
+        None => false,
+    };
+    admin_json(
+        StatusCode::OK,
+        &json!({"rotated": rotated, "provider": provider}),
+    )
+}
+
+async fn admin_reload_book(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    // The Rust daemon does not hold a file-backed lane book: wrouter owns the
+    // live lanes behind `/api/v1/pool`. Reload is a pool redraw, not a file
+    // re-read, so report honestly instead of pretending lanes were reloaded.
+    admin_json(
+        StatusCode::OK,
+        &json!({
+            "reloaded": false,
+            "lanes": null,
+            "detail": "no file-backed live book in rust-router; use POST /api/v1/pool/redraw on wrouter"
+        }),
+    )
+}
+
+async fn admin_bypass_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_json(
+        StatusCode::NOT_IMPLEMENTED,
+        &json!({
+            "error": {
+                "message": "manual bypass enumeration is not implemented in rust-router; it needs the captured CLI template, UA/param permutations and a validating sweep",
+                "type": "server_error",
+                "code": "not_implemented"
+            }
+        }),
+    )
 }
 
 fn error_response(err: &GatewayError) -> Response {

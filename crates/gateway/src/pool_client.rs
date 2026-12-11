@@ -99,6 +99,19 @@ impl PoolClient {
         Ok((status, body))
     }
 
+    /// Raw pool status as served by wrouter (v1 `/api/v1/pool`). Used by the
+    /// Go-compatible `/admin/pool` endpoint; the panel has its own view.
+    pub async fn status_json(&self) -> Result<serde_json::Value, String> {
+        let (status, body) = self.call("GET", "/api/v1/pool", None).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "pool status HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|e| format!("pool status is not JSON: {e}"))
+    }
+
     pub async fn acquire(&self) -> Result<PoolLane, String> {
         let (status, body) = self.call("POST", "/api/v1/pool/acquire", None).await?;
         if !(200..300).contains(&status) {
@@ -160,6 +173,39 @@ impl PoolClient {
         } else {
             Err(format!(
                 "redraw HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
+    }
+
+    /// Record a lane refusal so the pool stops handing it out before the
+    /// redraw lands. Best effort: the upstream verdict is already known.
+    pub async fn mark_429(&self, lane_id: &str, retry_after_s: u64) -> Result<(), String> {
+        let body = Bytes::from(
+            json!({"lane_id": lane_id, "mark": "429", "retry_after_s": retry_after_s}).to_string(),
+        );
+        let (status, resp) = self.call("POST", "/api/v2/pool/mark", Some(body)).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "mark 429 HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
+    }
+
+    /// Record a transport/probe failure (no gate response) on a lane.
+    pub async fn mark_failure(&self, lane_id: &str, message: &str) -> Result<(), String> {
+        let body = Bytes::from(
+            json!({"lane_id": lane_id, "mark": "error", "message": message}).to_string(),
+        );
+        let (status, resp) = self.call("POST", "/api/v2/pool/mark", Some(body)).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "mark failure HTTP {status}: {}",
                 String::from_utf8_lossy(&resp)
             ))
         }

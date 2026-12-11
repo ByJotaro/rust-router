@@ -6,6 +6,7 @@
 //! wire contracts (`/api/v1`, `/api/v2`) keep the Go shapes.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,55 @@ pub fn now_ms() -> i64 {
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Top-level key this manager owns in the shared `<data-root>/state.json`.
+pub const POOL_STATE_KEY: &str = "pool";
+
+static STATE_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Merge top-level `updates` into the JSON object at `path` and replace it
+/// atomically. Keys the caller does not touch (the account registry owns
+/// `active_account_id`, `rotate_mode`, `rotate_interval_s`) are preserved, so
+/// both writers can share one state file.
+pub fn update_state_file(path: &Path, updates: &[(&str, Value)]) -> Result<(), String> {
+    let _guard = STATE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut root = match std::fs::read(path) {
+        Ok(raw) if !raw.is_empty() => serde_json::from_slice::<Value>(&raw)
+            .map_err(|err| format!("parse state file {}: {err}", path.display()))?,
+        _ => Value::Object(serde_json::Map::new()),
+    };
+    let Some(object) = root.as_object_mut() else {
+        return Err(format!(
+            "state file {} is not a JSON object",
+            path.display()
+        ));
+    };
+    for (key, value) in updates {
+        object.insert((*key).to_string(), value.clone());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create state dir {}: {err}", parent.display()))?;
+        }
+    }
+    let data =
+        serde_json::to_vec_pretty(&root).map_err(|err| format!("serialize state file: {err}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|err| format!("rename {}: {err}", path.display()))?;
+    Ok(())
+}
+
+/// Read one top-level value from a state file. A missing or malformed file is
+/// treated as "no persisted value": the caller keeps its configured default.
+pub fn state_file_value(path: &Path, key: &str) -> Option<Value> {
+    let raw = std::fs::read(path).ok()?;
+    let root: Value = serde_json::from_slice(&raw).ok()?;
+    root.get(key).cloned()
 }
 
 /// Slot template for pools that grow lanes from a port block.
@@ -305,12 +355,73 @@ pub struct PoolManager {
     inner: Mutex<Inner>,
     driver: Arc<dyn LaneDriver>,
     rotate_busy: AtomicBool,
+    /// Shared `<data-root>/state.json` when the daemon runs this pool live.
+    /// Tests and library callers leave it `None`, so nothing is written.
+    state_path: Option<PathBuf>,
+}
+
+/// Operator overrides persisted in `state.json` under [`POOL_STATE_KEY`].
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct PersistedPoolOptions {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    size: Option<usize>,
+    #[serde(default)]
+    rotation: Option<String>,
 }
 
 impl PoolManager {
     pub fn new(options: PoolOptions, driver: Arc<dyn LaneDriver>) -> Arc<Self> {
+        Self::with_state_path(options, driver, None)
+    }
+
+    /// Build a manager that loads operator overrides (`enabled`, `size`,
+    /// `rotation`) from `state_path` and persists every later change there.
+    /// Only these three settings are stored; lanes are transient and are
+    /// rebuilt from the template on the next start.
+    pub fn with_state_path(
+        options: PoolOptions,
+        driver: Arc<dyn LaneDriver>,
+        state_path: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let mut options = options;
+        if let Some(path) = &state_path {
+            if let Some(value) = state_file_value(path, POOL_STATE_KEY) {
+                match serde_json::from_value::<PersistedPoolOptions>(value) {
+                    Ok(persisted) => {
+                        if let Some(enabled) = persisted.enabled {
+                            options.enabled = enabled;
+                        }
+                        if let Some(size) = persisted.size {
+                            if (1..=600).contains(&size) {
+                                options.size = size;
+                            }
+                        }
+                        if let Some(rotation) = persisted.rotation {
+                            if !rotation.is_empty() {
+                                options.rotation = rotation;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            state = %path.display(),
+                            error = %err,
+                            "ignoring malformed persisted pool settings"
+                        );
+                    }
+                }
+            }
+        }
         let mut accounts = build_accounts(&options);
-        let lanes = build_initial_lanes(&options, &mut accounts, now_ms());
+        // A disabled pool has no serving lanes (Go `Stop` clears backends);
+        // enabling rebuilds them from the template at the persisted size.
+        let lanes = if options.enabled {
+            build_initial_lanes(&options, &mut accounts, now_ms())
+        } else {
+            Vec::new()
+        };
         let enabled = options.enabled;
         let inner = Inner {
             options,
@@ -343,6 +454,7 @@ impl PoolManager {
             inner: Mutex::new(inner),
             driver,
             rotate_busy: AtomicBool::new(false),
+            state_path,
         })
     }
 
@@ -390,12 +502,24 @@ impl PoolManager {
             });
         }
         ok += ok_static.load(Ordering::Relaxed);
-        for runtime in warp_lanes {
-            let res = self.driver.start(runtime);
-            if self.apply_start(runtime, res) {
-                ok += 1;
-            }
+        // WARP start is network-bound, not state-bound: the driver owns its
+        // account and tunnel registry behind locks. Eight in flight keeps a
+        // 200-lane cold start at tens of seconds instead of minutes.
+        let ok_warp = AtomicUsize::new(0);
+        for chunk in warp_lanes.chunks(8) {
+            std::thread::scope(|scope| {
+                for runtime in chunk {
+                    let ok_warp = &ok_warp;
+                    scope.spawn(move || {
+                        let res = self.driver.start(runtime);
+                        if self.apply_start(runtime, res) {
+                            ok_warp.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
         }
+        ok += ok_warp.load(Ordering::Relaxed);
         tracing::info!(
             driver = self.driver.name(),
             lanes = runtimes.len(),
@@ -896,20 +1020,26 @@ impl PoolManager {
                 }
             }
         }
-        for (runtime, restart) in tasks {
-            let res = if restart {
-                self.driver.start(&runtime)
-            } else {
-                self.driver.probe(&runtime)
-            };
-            match res {
-                Ok(info) => {
-                    self.apply_ok(&runtime, info);
+        // Probe/restart in bounded parallel waves. A serial pass over the
+        // live fleet spends one handshake per lane and makes the monitor lag
+        // minutes behind its own 5 s cadence.
+        for chunk in tasks.chunks(8) {
+            std::thread::scope(|scope| {
+                for (runtime, restart) in chunk {
+                    let restart = *restart;
+                    scope.spawn(move || {
+                        let res = if restart {
+                            self.driver.start(runtime)
+                        } else {
+                            self.driver.probe(runtime)
+                        };
+                        match res {
+                            Ok(info) => self.apply_ok(runtime, info),
+                            Err(err) => self.apply_probe_failure(runtime, err),
+                        }
+                    });
                 }
-                Err(err) => {
-                    self.apply_probe_failure(&runtime, err);
-                }
-            }
+            });
         }
     }
 
@@ -1124,6 +1254,32 @@ impl PoolManager {
         Ok(count)
     }
 
+    /// Persist the operator-visible pool settings (`enabled`, `size`,
+    /// `rotation`) into the shared state file. Lanes stay transient. A write
+    /// failure is logged, not turned into a fake "nothing changed": the
+    /// in-memory action already happened.
+    fn persist_pool_state(&self) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let (enabled, size, rotation) = {
+            let inner = lock(&self.inner);
+            (
+                inner.enabled,
+                inner.options.size,
+                inner.options.rotation.clone(),
+            )
+        };
+        let value = json!({
+            "enabled": enabled,
+            "size": size,
+            "rotation": rotation,
+        });
+        if let Err(err) = update_state_file(path, &[(POOL_STATE_KEY, value)]) {
+            tracing::warn!(state = %path.display(), error = %err, "persist pool settings");
+        }
+    }
+
     /// Enable/disable the pool. Disabling stops every driver and clears the
     /// lane table (Go `Stop` clears backends); enabling rebuilds and starts.
     pub fn set_enabled(&self, enabled: bool) -> Result<usize, PoolError> {
@@ -1160,6 +1316,7 @@ impl PoolManager {
                     ok += 1;
                 }
             }
+            self.persist_pool_state();
             Ok(ok)
         } else {
             let runtimes = {
@@ -1177,6 +1334,7 @@ impl PoolManager {
             for runtime in &runtimes {
                 self.driver.stop(runtime);
             }
+            self.persist_pool_state();
             Ok(0)
         }
     }
@@ -1193,53 +1351,59 @@ impl PoolManager {
         }
         let mut to_start: Vec<LaneRuntime> = Vec::new();
         let mut to_stop: Vec<LaneRuntime> = Vec::new();
+        let was_enabled;
         {
             let mut inner = lock(&self.inner);
+            was_enabled = inner.enabled;
             if !inner.enabled {
                 inner.options.size = size;
-                return Ok(size);
-            }
-            let managed_before = inner.lanes.iter().filter(|lane| lane.managed).count();
-            if size < managed_before {
-                // Remove managed lanes from the tail; static fronts are not
-                // part of `size` and stay untouched.
-                let mut removed = 0usize;
-                let mut i = inner.lanes.len();
-                while i > 0 && removed < managed_before - size {
-                    i -= 1;
-                    if inner.lanes[i].managed {
-                        let lane = inner.lanes.remove(i);
-                        to_stop.push(runtime_of(&lane));
-                        removed += 1;
+            } else {
+                let managed_before = inner.lanes.iter().filter(|lane| lane.managed).count();
+                if size < managed_before {
+                    // Remove managed lanes from the tail; static fronts are not
+                    // part of `size` and stay untouched.
+                    let mut removed = 0usize;
+                    let mut i = inner.lanes.len();
+                    while i > 0 && removed < managed_before - size {
+                        i -= 1;
+                        if inner.lanes[i].managed {
+                            let lane = inner.lanes.remove(i);
+                            to_stop.push(runtime_of(&lane));
+                            removed += 1;
+                        }
+                    }
+                } else if size > managed_before {
+                    let Some(template) = inner.options.template.clone() else {
+                        return Err(PoolError::bad_request(
+                            "size exceeds configured static lanes",
+                        ));
+                    };
+                    let now = now_ms();
+                    let mut next_slot = inner
+                        .lanes
+                        .iter()
+                        .map(|lane| lane.slot)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    for managed_index in managed_before..size {
+                        let mut seed = template.seed(managed_index);
+                        seed.account = pick_account_locked(&mut inner.accounts, now);
+                        let mut lane = Lane::new(next_slot, seed);
+                        lane.generation = 1;
+                        lane.state = LaneState::Starting;
+                        let runtime = runtime_of(&lane);
+                        inner.lanes.push(lane);
+                        to_start.push(runtime);
+                        next_slot = next_slot.saturating_add(1);
                     }
                 }
-            } else if size > managed_before {
-                let Some(template) = inner.options.template.clone() else {
-                    return Err(PoolError::bad_request(
-                        "size exceeds configured static lanes",
-                    ));
-                };
-                let now = now_ms();
-                let mut next_slot = inner
-                    .lanes
-                    .iter()
-                    .map(|lane| lane.slot)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                for managed_index in managed_before..size {
-                    let mut seed = template.seed(managed_index);
-                    seed.account = pick_account_locked(&mut inner.accounts, now);
-                    let mut lane = Lane::new(next_slot, seed);
-                    lane.generation = 1;
-                    lane.state = LaneState::Starting;
-                    let runtime = runtime_of(&lane);
-                    inner.lanes.push(lane);
-                    to_start.push(runtime);
-                    next_slot = next_slot.saturating_add(1);
-                }
+                inner.options.size = size;
             }
-            inner.options.size = size;
+        }
+        if !was_enabled {
+            self.persist_pool_state();
+            return Ok(size);
         }
         for runtime in &to_stop {
             self.driver.stop(runtime);
@@ -1248,6 +1412,7 @@ impl PoolManager {
             let res = self.driver.start(runtime);
             self.apply_start(runtime, res);
         }
+        self.persist_pool_state();
         Ok(lock(&self.inner).lanes.len())
     }
 
@@ -1821,8 +1986,9 @@ pub fn port_of(addr: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::MockDriver;
+    use crate::driver::{LaneDriver, MockDriver, ProbeInfo};
     use crate::lane::group64;
+    use std::time::Instant;
 
     fn mock_manager(size: usize) -> Arc<PoolManager> {
         let options = PoolOptions {
@@ -1839,6 +2005,158 @@ mod tests {
         let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
         manager.start();
         manager
+    }
+
+    fn pool_options(size: usize) -> PoolOptions {
+        PoolOptions {
+            enabled: true,
+            size,
+            rotate_stagger_ms: 0,
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        }
+    }
+
+    fn test_scratch(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from("D:/OMP_TMP")
+            .join(format!("rr-pool-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Network-free driver with a controllable per-lane delay, used to prove
+    /// start/health parallelism without touching a real WARP tunnel.
+    struct SlowDriver {
+        delay: Duration,
+        starts: AtomicUsize,
+        probes: AtomicUsize,
+    }
+
+    impl SlowDriver {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                starts: AtomicUsize::new(0),
+                probes: AtomicUsize::new(0),
+            }
+        }
+
+        fn info(&self, lane: &LaneRuntime) -> ProbeInfo {
+            ProbeInfo {
+                public_ip: Some(format!("2a09:bac:0:0::{:x}", lane.slot + 1)),
+                colo: Some("MOCK".into()),
+                country: Some("MD".into()),
+                endpoint: Some(format!("slow:{}", lane.slot)),
+            }
+        }
+    }
+
+    impl LaneDriver for SlowDriver {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(self.info(lane))
+        }
+
+        fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(self.info(lane))
+        }
+    }
+
+    #[test]
+    fn pool_settings_survive_a_restart_equivalent_reload() {
+        let dir = test_scratch("state");
+        let path = dir.join("state.json");
+        // The account registry shares this file; its keys must survive.
+        std::fs::write(
+            &path,
+            r#"{"active_account_id":"acct-9","rotate_mode":"interval","rotate_interval_s":120}"#,
+        )
+        .unwrap();
+
+        let options = PoolOptions {
+            rotation: "sticky_slot".into(),
+            ..pool_options(2)
+        };
+        let manager = PoolManager::with_state_path(
+            options.clone(),
+            Arc::new(MockDriver::new()),
+            Some(path.clone()),
+        );
+        assert!(manager.enabled());
+        assert_eq!(manager.lane_count(), 2);
+        manager.set_size(3).unwrap();
+        manager.set_enabled(false).unwrap();
+
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["pool"]["enabled"], false);
+        assert_eq!(saved["pool"]["size"], 3);
+        assert_eq!(saved["pool"]["rotation"], "sticky_slot");
+        assert_eq!(saved["active_account_id"], "acct-9");
+        assert_eq!(saved["rotate_mode"], "interval");
+        assert_eq!(saved["rotate_interval_s"], 120);
+        assert!(
+            saved["pool"].get("lanes").is_none(),
+            "transient lanes must not be persisted"
+        );
+
+        let reloaded = PoolManager::with_state_path(
+            PoolOptions {
+                rotation: DEFAULT_ROTATION.to_string(),
+                ..pool_options(2)
+            },
+            Arc::new(MockDriver::new()),
+            Some(path),
+        );
+        assert!(!reloaded.enabled(), "disabled pool must stay disabled");
+        assert_eq!(reloaded.lane_count(), 0);
+        assert_eq!(reloaded.status().size, 3);
+        assert_eq!(reloaded.rotation(), "sticky_slot");
+        // Enabling rebuilds at the persisted size, not the stale config size.
+        reloaded.set_enabled(true).unwrap();
+        assert_eq!(reloaded.lane_count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_lanes_start_and_probe_in_parallel() {
+        let driver = Arc::new(SlowDriver::new(Duration::from_millis(250)));
+        let manager = PoolManager::new(pool_options(8), driver.clone());
+        let started = Instant::now();
+        manager.start();
+        let start_elapsed = started.elapsed();
+        assert_eq!(manager.health().up, 8);
+        assert_eq!(driver.starts.load(Ordering::SeqCst), 8);
+
+        let probed = Instant::now();
+        manager.health_tick();
+        let health_elapsed = probed.elapsed();
+        assert_eq!(driver.probes.load(Ordering::SeqCst), 8);
+
+        // Eight lanes x 250 ms serial is 2 s; the bounded parallel waves must
+        // stay well below that even on a loaded machine.
+        assert!(
+            start_elapsed < Duration::from_millis(1400),
+            "slow lane serialized pool start: {start_elapsed:?}"
+        );
+        assert!(
+            health_elapsed < Duration::from_millis(1400),
+            "slow lane serialized health tick: {health_elapsed:?}"
+        );
     }
 
     #[test]

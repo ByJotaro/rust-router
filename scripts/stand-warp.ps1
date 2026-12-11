@@ -22,7 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if (-not $DataRoot) { $DataRoot = Join-Path $root ".run\warp-stand" }
+if (-not $DataRoot) { $DataRoot = 'D:\OMP_TMP\rust-router-warp-stand' }
 $DataRoot = [IO.Path]::GetFullPath($DataRoot)
 $pidFile = Join-Path $DataRoot "pids.json"
 
@@ -63,6 +63,12 @@ if ($Stop) {
 }
 
 if ($Size -lt 1 -or $Size -gt 100) { throw "Size must be 1..100" }
+$livePorts = @(9001, 9002, 8787, 17890, 1080, 8118) + (8750..8769) + (8250..8269)
+foreach ($port in @($WrouterPort, $ArouterPort, $UiPort)) {
+    if ($livePorts -contains $port -or ($port -ge 8060 -and $port -le 9000)) {
+        throw "refusing live port $port; the stand must use the test block (docs/PORTS.md)"
+    }
+}
 if (-not (Test-Path $AccountsDir)) { throw "WARP accounts directory not found: $AccountsDir" }
 if (-not (Test-Path $pidFile) -and (Get-NetTCPConnection -State Listen -LocalPort $WrouterPort -ErrorAction SilentlyContinue)) {
     throw "port $WrouterPort is already in use; pass -WrouterPort"

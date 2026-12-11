@@ -90,6 +90,7 @@ fn config(mock_addr: SocketAddr, root: &Path) -> Config {
         pool_token: None,
         prices: Default::default(),
         pool_static: Vec::new(),
+        ..Default::default()
     }
 }
 

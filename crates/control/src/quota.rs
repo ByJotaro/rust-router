@@ -360,6 +360,8 @@ mod tests {
             expires_at: None,
             created_at: 0,
             quota,
+            budget_cents: 0,
+            spent_cents: 0,
             no_log: false,
         }
     }

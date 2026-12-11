@@ -41,7 +41,7 @@ panel (local client) ---> arouter UI API
 |---|---|---|
 | `wrouter` `/health`, `/healthz`, `/api/v1/health` | loopback | unauthenticated liveness only |
 | `wrouter` `/api/v1/*`, `/api/v2/*` | loopback (`api.allow_lan` explicit opt-in) | `Authorization: Bearer <api token>` |
-| `wrouter` optional HTTP/SOCKS proxy front | loopback by default | **no client authentication in this build** |
+| `wrouter` optional HTTP/SOCKS proxy front | loopback by default; `allow_lan` opt-in needs token auth | `auth_mode: token` (Go default; RFC 1929 / HTTP Basic / Bearer) or `auth_mode: loopback` (no credentials, loopback-only ACL). There is no open mode |
 | `arouter` `/healthz` | loopback intended | unauthenticated liveness only |
 | `arouter` `/v1/*` | loopback intended | bearer when `admin_token`, `api_keys` or `virtual_keys` are configured; otherwise open by design for local mock. Virtual keys are scope/model checked and quota-admitted; legacy `admin_token`/`api_keys` compare directly |
 | `arouter` `/api/v1/ui/*` | loopback intended | `ui_token`, falling back to `admin_token`; if neither exists the listener is disabled with `503` |
@@ -59,12 +59,13 @@ panel (local client) ---> arouter UI API
   flag is deliberately opt-in. The listener also refuses the live ports
   encoded in the binary.
 - `healthz` reports proxy counters but not pool topology or credentials.
-- **Current gap:** the optional HTTP/SOCKS proxy front (`proxy.enabled`) has
-  no client authentication and no token check; it is an open loopback proxy.
-  The parser enables it by default, so a config that omits `proxy` starts the
-  front. The examples disable it. Never combine an enabled front with
-  `api.allow_lan: true`, and keep `proxy.http_listen`/`socks_listen` on
-  loopback test ports. The Go token/Basic proxy-auth mode is not parity yet.
+- The proxy front authenticates every CONNECT/SOCKS dial. `auth_mode: token`
+  requires `auth_token` (>= 8 chars) and accepts SOCKS5 username/password,
+  HTTP Basic or Bearer. `auth_mode: loopback` allows credential-free use only
+  from loopback listeners and is refused with `allow_lan`. An unknown or
+  empty mode is an error, never an open proxy.
+- A generated proxy token is written to `<data-root>/proxy.token` with the
+  same CSPRNG helper as the API token.
 
 ### arouter
 
@@ -73,28 +74,29 @@ panel (local client) ---> arouter UI API
   a loopback mock stand works without setup. This is safe only on a loopback
   test listener.
 - Virtual keys are stored hashed, resolved by hash, checked for scope, model
-  allow-list, daily request/token quota and concurrency, and never returned by
-  the control plane. Quota and idempotency admission is in-process; a restart
-  resets it. That is acceptable for the local stand and must be durable before
-  charging money or exposing the gateway beyond loopback.
+  allow-list, daily request/token quota, concurrency and lifetime USD budget,
+  and never returned by the control plane. The default control store is SQLite
+  (`<data-root>/arouter.db`): key records, quota reservations and idempotency
+  survive a restart. `--ledger jsonl|none` keeps only the request ledger
+  non-SQLite; it does not make the control plane in-process.
 - The UI listener always requires a bearer; without a configured
   `ui_token`/`admin_token` it returns `503` rather than serving an open panel.
   The UI token comparison uses the constant-time helper.
-- **Current gap:** the legacy `admin_token` and `api_keys` comparisons are
-  direct string equality, not constant-time. Virtual-key verification is not
-  affected: it hashes the presented secret and resolves a stored hash. Replace
-  the legacy comparisons before a non-loopback or production-facing
-  deployment.
-- **Current gap:** the arouter binary does not itself enforce the test-port
-  denylist or a loopback bind. The launch scripts and operator must. The
-  target is the same rule as wrouter.
+- Legacy `admin_token` and `api_keys` comparisons use a length-checked
+  constant-time byte diff. Virtual-key verification hashes the presented
+  secret and resolves a stored hash.
+- The arouter binary refuses the live ports (9001/9002/8787/17890/1080/8118,
+  8060-9000, the 8750-8769 and 8250-8269 lane blocks) unless
+  `--allow-live-ports` or `AROUTER_ALLOW_LIVE_PORTS=1`, and refuses a
+  non-loopback bind unless `AROUTER_ALLOW_LAN=1`. The cutover script is the only
+  launcher that sets the live opt-in.
 
 ### Token generation and rotation
 
-- `wrouter` generated tokens are 64 lowercase hex characters. The generator
-  uses `RandomState`/time/PID, not a dedicated CSPRNG API.
-- `arouter`'s last-resort per-process UI token is also a hash-derived value,
-  not a CSPRNG token.
+- `wrouter` generated tokens are 64 lowercase hex characters from
+  `rand::rngs::OsRng`.
+- `arouter`'s last-resort per-process UI token is 32 bytes from `getrandom`
+  and the process exits if the OS RNG is unavailable.
 - **Policy:** generate production tokens with a CSPRNG (for example 32 random
   bytes encoded as hex) and supply them explicitly through config or
   environment. Never rely on the generated fallback for a non-loopback
@@ -114,9 +116,8 @@ panel (local client) ---> arouter UI API
   `Content-Length` over the cap is rejected with `413` and a structured error;
   `DefaultBodyLimit` covers chunked bodies as well. JSON decode errors are
   `400`.
-- **arouter UI actions:** the current handler reads the action body without a
-  size limit (`to_bytes(..., usize::MAX)`). **Current gap:** add the 1 MiB cap
-  before exposing the UI API beyond the local test stand.
+- **arouter UI actions:** capped at 1 MiB (`ui_api.rs`); a larger body is
+  `413`. JSON decode errors are `400` with the supported action list.
 - **arouter `/v1/*`:** the request is read whole and forwarded whole so raw
   OpenAI/tool bytes are preserved. It is intentionally **not** a 1 MiB
   control path and is not silently truncated. Any public deployment must put a

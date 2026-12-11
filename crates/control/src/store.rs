@@ -567,6 +567,8 @@ mod tests {
             expires_at: None,
             created_at: 0,
             quota: QuotaLimits::default(),
+            budget_cents: 0,
+            spent_cents: 0,
             no_log: false,
         }
     }

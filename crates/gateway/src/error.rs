@@ -191,6 +191,12 @@ impl GatewayError {
                     408 | 524 => (504, "gateway_timeout", "timeout_error"),
                     401 => (401, "unauthorized", "invalid_request_error"),
                     404 => (404, "model_not_found", "invalid_request_error"),
+                    400 if lower.contains("context_length_exceeded")
+                        || lower.contains("maximum context length")
+                        || lower.contains("context window") =>
+                    {
+                        (400, "context_length_exceeded", "invalid_request_error")
+                    }
                     s if (500..600).contains(&s) => (*status, "upstream_error", "server_error"),
                     s if (400..500).contains(&s) => {
                         (*status, "upstream_error", "invalid_request_error")
@@ -299,6 +305,15 @@ mod tests {
         assert_eq!(
             e.http_parts(),
             (403, "region_error", "invalid_request_error")
+        );
+    }
+
+    #[test]
+    fn context_overflow_maps_to_openai_code() {
+        let e = GatewayError::upstream(400, "maximum context length is 32768 tokens");
+        assert_eq!(
+            e.http_parts(),
+            (400, "context_length_exceeded", "invalid_request_error")
         );
     }
 

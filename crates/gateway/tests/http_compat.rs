@@ -78,6 +78,7 @@ async fn stand(admin_token: Option<&str>) -> (SocketAddr, Arc<MemoryLedger>) {
         pool_token: None,
         prices: Default::default(),
         pool_static: Vec::new(),
+        ..Default::default()
     };
     let ledger = Arc::new(MemoryLedger::new());
     let gateway = Gateway::new(cfg, ledger.clone());

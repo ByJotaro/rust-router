@@ -18,6 +18,11 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    port = urllib.parse.urlsplit(args.url).port
+    if port in {9001, 9002, 8787, 17890, 1080, 8118} or (
+        port is not None and (8750 <= port <= 8769 or 8250 <= port <= 8269)
+    ):
+        raise SystemExit(f"refusing live port {port}; use a test endpoint (docs/PORTS.md)")
 
     u = urllib.parse.urlsplit(args.url)
     conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection

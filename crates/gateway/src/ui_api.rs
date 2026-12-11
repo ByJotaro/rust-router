@@ -10,7 +10,7 @@
 //! * `GET  /api/v1/ui/events`  (SSE: `UiEvent` JSON in `data:` frames)
 //! * `POST /api/v1/ui/actions` (`UiAction` JSON -> `ActionResult` JSON)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -161,6 +161,12 @@ pub struct ProviderKeyView {
     pub id: String,
     pub masked: String,
     pub enabled: bool,
+    /// True when this key is the provider default: `Router::call` tries it
+    /// first. Exactly one key carries the flag while the provider has keys.
+    pub default: bool,
+    /// Per-key proxy. Empty when the runtime has no per-key proxy hop (the
+    /// provider-level gate proxy remains the only applied egress).
+    pub proxy: String,
     pub requests: u64,
     pub errors: u64,
     pub last_used_ms: Option<i64>,
@@ -540,6 +546,33 @@ pub enum UiAction {
     DeleteProvider {
         name: String,
     },
+    /// Append API keys to a provider pool. `keys` accepts the panel's raw
+    /// text too: entries may hold newlines or commas and are split, trimmed
+    /// and deduplicated before they reach the config.
+    AddProviderKeys {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// Include or exclude one pool key without deleting it. The value of a
+    /// disabled key is kept in the gateway key sidecar so it can be restored.
+    SetProviderKeyEnabled {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// Make one key the provider default: it moves to the front of
+    /// `api_keys`, which is the order `Router::call` tries keys in.
+    SetProviderKeyDefault {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+    },
     ClearLogs,
 }
 
@@ -555,6 +588,9 @@ impl UiAction {
             Self::CreateKey { .. } => "create_key",
             Self::UpsertProvider { .. } => "upsert_provider",
             Self::DeleteProvider { .. } => "delete_provider",
+            Self::AddProviderKeys { .. } => "add_provider_keys",
+            Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
+            Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
             Self::ClearLogs => "clear_logs",
         }
     }
@@ -979,7 +1015,8 @@ async fn actions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
                     "supported": [
                         "rotate_pool", "redraw_pool", "reload_book", "test_provider",
                         "revoke_key", "set_key_quota", "create_key", "upsert_provider",
-                        "delete_provider", "clear_logs"
+                        "delete_provider", "add_provider_keys", "set_provider_key_enabled",
+                        "set_provider_key_default", "clear_logs"
                     ],
                 }),
             )
@@ -1051,7 +1088,297 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
 // Snapshot + actions (Gateway methods live here to keep server.rs focused)
 // ---------------------------------------------------------------------------
 
+/// Per-provider key management that the provider overlay schema cannot carry:
+/// the disabled key values and the explicit default key. `providers.yaml`
+/// owns the live (enabled) key list; this sidecar owns the rest and lives
+/// next to it in `data_root`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProviderKeyState {
+    /// Hash id (`ProviderKeyView::id`) of the key the router tries first.
+    default_key: String,
+    /// Disabled key secrets by hash id. Raw values live only here and in
+    /// `providers.yaml`; snapshots expose just [`mask`].
+    disabled: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProviderKeyOverlay {
+    providers: BTreeMap<String, ProviderKeyState>,
+}
+
+const PROVIDER_KEY_FILE: &str = "provider_keys.yaml";
+
+/// Serializes read-modify-write of the sidecar; provider writes take their
+/// own router lock, so both are only held for the duration of one action.
+static PROVIDER_KEY_LOCK: Mutex<()> = Mutex::new(());
+/// Sidecar state for gateways without `data_root` (process-only, mirroring
+/// the router's in-memory provider table for the same configuration).
+static PROVIDER_KEY_MEMORY: Mutex<Option<ProviderKeyOverlay>> = Mutex::new(None);
+
+fn provider_key_id(key: &str) -> String {
+    rr_control::hash_secret(key).as_str().to_string()
+}
+
 impl Gateway {
+    fn provider_key_path(&self) -> Option<std::path::PathBuf> {
+        let root = self.data_root.trim();
+        (!root.is_empty()).then(|| std::path::Path::new(root).join(PROVIDER_KEY_FILE))
+    }
+
+    fn read_provider_key_overlay(&self) -> Result<ProviderKeyOverlay, String> {
+        let Some(path) = self.provider_key_path() else {
+            return Ok(lock(&PROVIDER_KEY_MEMORY).clone().unwrap_or_default());
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_yaml::from_str(&raw)
+                .map_err(|e| format!("{} is unreadable: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProviderKeyOverlay::default()),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    fn write_provider_key_overlay(&self, overlay: &ProviderKeyOverlay) -> Result<(), String> {
+        let Some(path) = self.provider_key_path() else {
+            *lock(&PROVIDER_KEY_MEMORY) = Some(overlay.clone());
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let raw =
+            serde_yaml::to_string(overlay).map_err(|e| format!("serialize provider keys: {e}"))?;
+        let tmp = path.with_extension(format!("yaml.tmp.{}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, raw.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(rename_err) => {
+                // Windows cannot replace an existing file with rename().
+                if path.exists() {
+                    std::fs::remove_file(&path)
+                        .map_err(|e| format!("replace {}: {e}", path.display()))?;
+                    std::fs::rename(&tmp, &path)
+                        .map_err(|e| format!("write {}: {e}", path.display()))
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!("write {}: {rename_err}", path.display()))
+                }
+            }
+        }
+    }
+
+    /// Append keys to one provider pool through the normal provider overlay
+    /// write path. Adding a value that was previously disabled restores it.
+    fn add_provider_keys(&self, provider: &str, keys: Vec<String>) -> ActionResult {
+        let name = provider.trim();
+        if name.is_empty() {
+            return ActionResult::err("provider name is required");
+        }
+        let mut clean: Vec<String> = Vec::new();
+        for raw in keys {
+            for piece in raw.split([',', '\n', '\r']) {
+                let piece = piece.trim();
+                if !piece.is_empty() && !clean.iter().any(|k| k == piece) {
+                    clean.push(piece.to_owned());
+                }
+            }
+        }
+        if clean.is_empty() {
+            return ActionResult::err("no keys to add");
+        }
+        let _guard = lock(&PROVIDER_KEY_LOCK);
+        let Some(mut provider_cfg) = self.router.provider(name) else {
+            return ActionResult::err(format!("unknown provider {name:?}"));
+        };
+        let mut overlay = match self.read_provider_key_overlay() {
+            Ok(overlay) => overlay,
+            Err(e) => return ActionResult::err(format!("provider keys: {e}")),
+        };
+        let mut added = 0usize;
+        let mut restored = 0usize;
+        {
+            let entry = overlay.providers.entry(name.to_string()).or_default();
+            for secret in clean {
+                let id = provider_key_id(&secret);
+                if entry.disabled.remove(&id).is_some() {
+                    if !provider_cfg
+                        .api_keys
+                        .iter()
+                        .any(|k| k.trim() == secret.as_str())
+                    {
+                        provider_cfg.api_keys.push(secret);
+                    }
+                    restored += 1;
+                    continue;
+                }
+                if provider_cfg
+                    .api_keys
+                    .iter()
+                    .any(|k| k.trim() == secret.as_str())
+                {
+                    continue;
+                }
+                provider_cfg.api_keys.push(secret);
+                added += 1;
+            }
+        }
+        if added == 0 && restored == 0 {
+            return ActionResult::ok(format!("{name}: no new keys"));
+        }
+        if let Err(e) = self.router.upsert_provider(provider_cfg) {
+            return ActionResult::err(format!("{name}: keys not applied: {e}"));
+        }
+        if let Err(e) = self.write_provider_key_overlay(&overlay) {
+            return ActionResult::err(format!("{name}: keys applied but state not saved: {e}"));
+        }
+        let mut message = format!("{name}: added {added}");
+        if restored > 0 {
+            message.push_str(&format!(", restored {restored}"));
+        }
+        ActionResult::ok(message)
+    }
+
+    /// Include/exclude one pool key. A disabled key leaves `api_keys` (so the
+    /// router skips it) but its value stays in the sidecar for re-enabling.
+    fn set_provider_key_enabled(
+        &self,
+        provider: &str,
+        key_id: &str,
+        enabled: bool,
+    ) -> ActionResult {
+        let name = provider.trim();
+        let key_id = key_id.trim();
+        if name.is_empty() || key_id.is_empty() {
+            return ActionResult::err("provider and key id are required");
+        }
+        let _guard = lock(&PROVIDER_KEY_LOCK);
+        let Some(mut provider_cfg) = self.router.provider(name) else {
+            return ActionResult::err(format!("unknown provider {name:?}"));
+        };
+        let mut overlay = match self.read_provider_key_overlay() {
+            Ok(overlay) => overlay,
+            Err(e) => return ActionResult::err(format!("provider keys: {e}")),
+        };
+        let position = provider_cfg
+            .api_keys
+            .iter()
+            .position(|key| provider_key_id(key) == key_id);
+        let changed;
+        {
+            let entry = overlay.providers.entry(name.to_string()).or_default();
+            if enabled {
+                if position.is_some() {
+                    return ActionResult::ok(format!("{name}: key {key_id} is already enabled"));
+                }
+                let Some(secret) = entry.disabled.remove(key_id) else {
+                    return ActionResult::err(format!("{name}: unknown key {key_id}"));
+                };
+                provider_cfg.api_keys.push(secret);
+                changed = true;
+            } else {
+                let Some(position) = position else {
+                    if entry.disabled.contains_key(key_id) {
+                        return ActionResult::ok(format!(
+                            "{name}: key {key_id} is already disabled"
+                        ));
+                    }
+                    return ActionResult::err(format!("{name}: unknown key {key_id}"));
+                };
+                if provider_cfg.api_keys.len() <= 1 {
+                    // `upsert_provider` reads an empty key list as "keep the
+                    // stored keys", so the last key cannot be disabled.
+                    return ActionResult::err(format!(
+                        "{name}: cannot disable the last enabled key; add another key first"
+                    ));
+                }
+                let secret = provider_cfg.api_keys.remove(position);
+                entry.disabled.insert(key_id.to_owned(), secret);
+                if entry.default_key == key_id {
+                    entry.default_key = provider_cfg
+                        .api_keys
+                        .first()
+                        .map(|key| provider_key_id(key))
+                        .unwrap_or_default();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.router.upsert_provider(provider_cfg) {
+                return ActionResult::err(format!("{name}: key state not applied: {e}"));
+            }
+            if let Err(e) = self.write_provider_key_overlay(&overlay) {
+                return ActionResult::err(format!("{name}: key state applied but not saved: {e}"));
+            }
+        }
+        let state = if enabled { "enabled" } else { "disabled" };
+        ActionResult::ok(format!("{name}: key {key_id} {state}"))
+    }
+
+    /// Move one enabled key to the front of `api_keys` and remember it as the
+    /// explicit default for the panel's star.
+    fn set_provider_key_default(&self, provider: &str, key_id: &str) -> ActionResult {
+        let name = provider.trim();
+        let key_id = key_id.trim();
+        if name.is_empty() || key_id.is_empty() {
+            return ActionResult::err("provider and key id are required");
+        }
+        let _guard = lock(&PROVIDER_KEY_LOCK);
+        let Some(mut provider_cfg) = self.router.provider(name) else {
+            return ActionResult::err(format!("unknown provider {name:?}"));
+        };
+        let Some(position) = provider_cfg
+            .api_keys
+            .iter()
+            .position(|key| provider_key_id(key) == key_id)
+        else {
+            return ActionResult::err(format!("{name}: unknown or disabled key {key_id}"));
+        };
+        let mut overlay = match self.read_provider_key_overlay() {
+            Ok(overlay) => overlay,
+            Err(e) => return ActionResult::err(format!("provider keys: {e}")),
+        };
+        if position != 0 {
+            let secret = provider_cfg.api_keys.remove(position);
+            provider_cfg.api_keys.insert(0, secret);
+            if let Err(e) = self.router.upsert_provider(provider_cfg) {
+                return ActionResult::err(format!("{name}: default key not applied: {e}"));
+            }
+        }
+        overlay
+            .providers
+            .entry(name.to_string())
+            .or_default()
+            .default_key = key_id.to_owned();
+        if let Err(e) = self.write_provider_key_overlay(&overlay) {
+            return ActionResult::err(format!("{name}: default applied but not saved: {e}"));
+        }
+        ActionResult::ok(format!("{name}: key {key_id} is now the default"))
+    }
+
+    /// Drop the sidecar record of a provider that no longer exists.
+    fn remove_provider_key_state(&self, provider: &str) -> Result<(), String> {
+        let _guard = lock(&PROVIDER_KEY_LOCK);
+        let mut overlay = self.read_provider_key_overlay()?;
+        if overlay.providers.remove(provider).is_none() {
+            return Ok(());
+        }
+        self.write_provider_key_overlay(&overlay)
+    }
+
     pub fn log(&self, level: LogLevel, target: &str, message: impl Into<String>) {
         let message = message.into();
         let entry = LogEntry {
@@ -1295,6 +1622,13 @@ impl Gateway {
     pub fn snapshot(&self) -> PanelSnapshot {
         let config = self.router.config();
         let stats = self.gateway_stats();
+        let (key_overlay, key_state_error) = match self.read_provider_key_overlay() {
+            Ok(overlay) => (overlay, None),
+            Err(e) => (
+                ProviderKeyOverlay::default(),
+                Some(format!("provider keys: {e}")),
+            ),
+        };
         let usage_by_provider: std::collections::HashMap<String, rr_store::UsageProviderRow> = self
             .store
             .as_ref()
@@ -1328,8 +1662,43 @@ impl Gateway {
             .provider_snapshots()
             .into_iter()
             .map(|p| {
-                let keys_total = p.keys.len();
-                let keys_healthy = p.keys.iter().filter(|k| k.enabled).count();
+                let key_entry = key_overlay.providers.get(&p.name);
+                let mut keys: Vec<ProviderKeyView> = p
+                    .keys
+                    .into_iter()
+                    .map(|k| {
+                        let id = k.id;
+                        let default = key_entry.is_some_and(|entry| {
+                            !entry.default_key.is_empty() && entry.default_key == id
+                        });
+                        ProviderKeyView {
+                            id,
+                            masked: k.masked,
+                            enabled: k.enabled,
+                            default,
+                            proxy: String::new(),
+                            requests: k.requests,
+                            errors: k.errors,
+                            last_used_ms: k.last_used_ms,
+                        }
+                    })
+                    .collect();
+                if let Some(entry) = key_entry {
+                    for (id, secret) in &entry.disabled {
+                        keys.push(ProviderKeyView {
+                            id: id.clone(),
+                            masked: mask(secret),
+                            enabled: false,
+                            default: false,
+                            proxy: String::new(),
+                            requests: 0,
+                            errors: 0,
+                            last_used_ms: None,
+                        });
+                    }
+                }
+                let keys_total = keys.len();
+                let keys_healthy = keys.iter().filter(|k| k.enabled).count();
                 let persisted = usage_by_provider.get(&p.name);
                 let requests = persisted
                     .map(|r| r.requests.max(0) as u64)
@@ -1383,18 +1752,7 @@ impl Gateway {
                     breaker_failures,
                     last_err,
                     disabled_models,
-                    keys: p
-                        .keys
-                        .into_iter()
-                        .map(|k| ProviderKeyView {
-                            id: k.id,
-                            masked: k.masked,
-                            enabled: k.enabled,
-                            requests: k.requests,
-                            errors: k.errors,
-                            last_used_ms: k.last_used_ms,
-                        })
-                        .collect(),
+                    keys,
                 }
             })
             .collect();
@@ -1430,7 +1788,7 @@ impl Gateway {
                                 .requests_per_day
                                 .and_then(|v| i64::try_from(v).ok())
                                 .unwrap_or(0),
-                            budget_cents: 0,
+                            budget_cents: record.budget_cents,
                             usage_tokens: snap
                                 .as_ref()
                                 .map(|s| s.tokens_used.saturating_add(s.tokens_reserved))
@@ -1440,7 +1798,7 @@ impl Gateway {
                                 .as_ref()
                                 .and_then(|s| i64::try_from(s.requests).ok())
                                 .unwrap_or(0),
-                            usage_cents: 0,
+                            usage_cents: record.spent_cents,
                         });
                     }
                 }
@@ -1453,6 +1811,9 @@ impl Gateway {
         let pool_state = lock(&self.pool_state);
         let pool = pool_state.view.clone();
         let mut unavailable = Vec::new();
+        if let Some(error) = key_state_error {
+            unavailable.push(error);
+        }
         if self.store.is_none() {
             unavailable
                 .push("store: SQLite ledger is not configured; totals are process-only".into());
@@ -1594,9 +1955,23 @@ impl Gateway {
                 }
             }
             UiAction::DeleteProvider { name } => match self.router.delete_provider(&name) {
-                Ok(()) => ActionResult::ok("provider deleted and applied"),
+                Ok(()) => match self.remove_provider_key_state(&name) {
+                    Ok(()) => ActionResult::ok("provider deleted and applied"),
+                    Err(e) => ActionResult::ok(format!(
+                        "provider deleted and applied; key sidecar not cleaned: {e}"
+                    )),
+                },
                 Err(e) => ActionResult::err(format!("provider not deleted: {e}")),
             },
+            UiAction::AddProviderKeys { provider, keys } => self.add_provider_keys(&provider, keys),
+            UiAction::SetProviderKeyEnabled {
+                provider,
+                key_id,
+                enabled,
+            } => self.set_provider_key_enabled(&provider, &key_id, enabled),
+            UiAction::SetProviderKeyDefault { provider, key_id } => {
+                self.set_provider_key_default(&provider, &key_id)
+            }
         };
         self.log(
             if result.ok {
@@ -1632,11 +2007,6 @@ impl Gateway {
     }
 
     fn set_key_quota(&self, name: &str, tokens: i64, reqs: i64, budget_cents: i64) -> ActionResult {
-        if budget_cents > 0 {
-            return ActionResult::err(
-                "cost budget is not enforced by this gateway; omit budget_cents",
-            );
-        }
         let Some(control) = &self.control else {
             return ActionResult::err("quota unavailable: control plane is disabled");
         };
@@ -1652,6 +2022,7 @@ impl Gateway {
             tokens_per_day: (tokens > 0).then_some(tokens as u64),
             max_concurrency: record.quota.max_concurrency,
         };
+        record.budget_cents = budget_cents.max(0);
         match control.store.key_put(record) {
             Ok(()) => ActionResult::ok(format!("quota for {name} applied")),
             Err(e) => ActionResult::err(format!("quota for {name} not applied: {e}")),
@@ -1851,6 +2222,7 @@ mod tests {
                 requests_per_day: Some(100),
                 tokens_per_day: Some(10_000),
                 max_concurrency: None,
+                budget_cents: 0,
             }],
             ..Config::default()
         };
@@ -1869,10 +2241,10 @@ mod tests {
 
         let budget = gateway.set_key_quota("client-a", 10, 10, 1);
         assert!(
-            !budget.ok,
-            "an unenforced budget must be rejected, not ignored"
+            budget.ok,
+            "the durable per-key cost budget is enforced: {budget:?}"
         );
-        assert!(budget.message.contains("not enforced"));
+        assert_eq!(gateway.snapshot().keys[0].budget_cents, 1);
         let quota = gateway.set_key_quota("client-a", 20, 3, 0);
         assert!(quota.ok, "{quota:?}");
         let snapshot = gateway.snapshot();
@@ -1898,6 +2270,7 @@ mod tests {
                 requests_per_day: None,
                 tokens_per_day: None,
                 max_concurrency: None,
+                budget_cents: 0,
             }],
             ..Config::default()
         };
@@ -1923,5 +2296,153 @@ mod tests {
         assert_eq!(provider.breaker_failures, 4);
         assert_eq!(provider.last_err, "upstream 503");
         assert_eq!(provider.disabled_models, vec!["hidden".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn provider_key_pool_actions_survive_a_snapshot_round_trip() {
+        use crate::router::{Config, ProviderConfig};
+
+        let dir = std::env::temp_dir().join("rust-router-tests").join(format!(
+            "provider-key-pool-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config {
+            data_root: dir.to_string_lossy().into_owned(),
+            providers: vec![ProviderConfig {
+                name: "p".into(),
+                base_url: "https://example.com/v1".into(),
+                api_keys: vec!["sk-a".into(), "sk-b".into()],
+                ..ProviderConfig::default()
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg.clone(), Arc::new(crate::ledger::NoopLedger));
+        let b = provider_key_id("sk-b");
+        let c = provider_key_id("sk-c");
+        let parsed: UiAction = serde_json::from_str(
+            r#"{"action":"set_provider_key_default","provider":"p","key_id":"abc"}"#,
+        )
+        .expect("new action wire");
+        assert_eq!(parsed.name(), "set_provider_key_default");
+        let old: UiAction =
+            serde_json::from_str(r#"{"action":"clear_logs"}"#).expect("old action wire");
+        assert_eq!(old.name(), "clear_logs");
+
+        let added = gateway
+            .run_action(UiAction::AddProviderKeys {
+                provider: "p".into(),
+                keys: vec!["sk-c\nsk-a".into()],
+            })
+            .await;
+        assert!(added.ok, "{added:?}");
+        assert_eq!(
+            gateway.router.provider("p").unwrap().api_keys,
+            vec!["sk-a".to_string(), "sk-b".to_string(), "sk-c".to_string()]
+        );
+
+        let disabled = gateway
+            .run_action(UiAction::SetProviderKeyEnabled {
+                provider: "p".into(),
+                key_id: b.clone(),
+                enabled: false,
+            })
+            .await;
+        assert!(disabled.ok, "{disabled:?}");
+        assert_eq!(
+            gateway.router.provider("p").unwrap().api_keys,
+            vec!["sk-a".to_string(), "sk-c".to_string()],
+            "a disabled key must leave the live rotation list"
+        );
+        let reenabled = gateway
+            .run_action(UiAction::SetProviderKeyEnabled {
+                provider: "p".into(),
+                key_id: b.clone(),
+                enabled: true,
+            })
+            .await;
+        assert!(reenabled.ok, "{reenabled:?}");
+        assert!(
+            gateway
+                .router
+                .provider("p")
+                .unwrap()
+                .api_keys
+                .iter()
+                .any(|key| key == "sk-b"),
+            "a disabled key must be restorable without re-entering its value"
+        );
+        let disabled_again = gateway
+            .run_action(UiAction::SetProviderKeyEnabled {
+                provider: "p".into(),
+                key_id: b.clone(),
+                enabled: false,
+            })
+            .await;
+        assert!(disabled_again.ok, "{disabled_again:?}");
+
+        let default = gateway
+            .run_action(UiAction::SetProviderKeyDefault {
+                provider: "p".into(),
+                key_id: c.clone(),
+            })
+            .await;
+        assert!(default.ok, "{default:?}");
+        assert_eq!(
+            gateway
+                .router
+                .provider("p")
+                .unwrap()
+                .api_keys
+                .first()
+                .map(String::as_str),
+            Some("sk-c"),
+            "the router tries the default key first"
+        );
+
+        let snapshot = gateway.snapshot();
+        let provider = &snapshot.providers[0];
+        assert_eq!(provider.keys_total, 3);
+        assert_eq!(provider.keys_healthy, 2);
+        assert!(provider
+            .keys
+            .iter()
+            .any(|key| key.id == c && key.enabled && key.default));
+        assert!(provider.keys.iter().any(|key| key.id == b && !key.enabled));
+
+        // The panel wire model round-trips the additive fields and keeps
+        // parsing rows written before they existed.
+        let wire = serde_json::to_string(&snapshot).unwrap();
+        let parsed: PanelSnapshot = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed.providers[0].keys, provider.keys);
+        let old_row: ProviderKeyView =
+            serde_json::from_str(r#"{"id":"h","masked":"sk-…x","enabled":true}"#).unwrap();
+        assert!(!old_row.default && old_row.proxy.is_empty());
+
+        // Restart on the same data root: providers.yaml carries the live
+        // order, provider_keys.yaml the disabled key and the default hash.
+        let restarted = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let restarted_snapshot = restarted.snapshot();
+        let keys = &restarted_snapshot.providers[0].keys;
+        assert_eq!(restarted_snapshot.providers[0].keys_total, 3);
+        assert_eq!(restarted_snapshot.providers[0].keys_healthy, 2);
+        assert_eq!(
+            restarted
+                .router
+                .provider("p")
+                .unwrap()
+                .api_keys
+                .first()
+                .map(String::as_str),
+            Some("sk-c")
+        );
+        assert!(keys.iter().any(|key| key.id == b && !key.enabled));
+        assert!(keys.iter().any(|key| key.id == c && key.default));
+        assert!(keys
+            .iter()
+            .any(|key| key.id == provider_key_id("sk-a") && key.enabled));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

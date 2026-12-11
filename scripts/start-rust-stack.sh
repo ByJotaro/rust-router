@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Start the one-process Rust router stack on Linux.
 #
-#   scripts/start-rust-stack.sh [--no-panel]
+#   RR_LINUX_TAKEOVER=1 scripts/start-rust-stack.sh [--no-panel]
+#
+# This script binds the live ports. It does NOT stop Go daemons, their systemd
+# units or guard timers: the operator must do that first. It refuses to run
+# without RR_LINUX_TAKEOVER=1 so an accidental start cannot race a live stack.
 #
 # Environment overrides:
 #   RR_RELEASE_DIR  directory with wrouter/arouter/panel (default target/release)
@@ -25,10 +29,22 @@ panel=1
 for arg in "$@"; do
   case "$arg" in
     --no-panel) panel=0 ;;
-    *) echo "usage: $0 [--no-panel]" >&2; exit 2 ;;
+    *) echo "usage: RR_LINUX_TAKEOVER=1 $0 [--no-panel]" >&2; exit 2 ;;
   esac
 done
 
+if [ "${RR_LINUX_TAKEOVER:-}" != "1" ]; then
+  echo "refusing to bind live ports: set RR_LINUX_TAKEOVER=1 after stopping the Go stack, its systemd units and guards" >&2
+  exit 2
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  for unit in ai-router warp-router; do
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+      echo "systemd user unit $unit is active; stop it before cutover" >&2
+      exit 2
+    fi
+  done
+fi
 for exe in wrouter arouter; do
   test -x "$release/$exe" || { echo "missing $release/$exe (build: cargo build --release -p wrouter -p arouter -p panel)" >&2; exit 2; }
 done
@@ -68,6 +84,7 @@ done
 curl -fsS -H "Authorization: Bearer $pool_token" http://127.0.0.1:8787/api/v1/health >/dev/null || {
   echo "wrouter did not become ready; see $logs/wrouter.err.log" >&2; exit 2; }
 
+export AROUTER_ALLOW_LIVE_PORTS=1
 export AROUTER_UI_TOKEN=$admin_token AROUTER_ADMIN_TOKEN=$admin_token
 nohup "$release/arouter" --config "$ai_config" --listen 127.0.0.1:9001 --ui-listen 127.0.0.1:9002 \
   --data-root "$ai_state" --pool-url http://127.0.0.1:8787 --pool-token "$pool_token" --no-mock \

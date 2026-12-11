@@ -213,7 +213,7 @@ async fn post_chat(addr: SocketAddr, body: &[u8]) -> (u16, Bytes) {
 }
 
 fn temp_dir(label: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.run");
+    let root = std::env::temp_dir().join("rust-router-tests");
     let _ = std::fs::create_dir_all(&root);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

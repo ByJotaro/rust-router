@@ -13,7 +13,7 @@
 //! legacy redirect codes) are followed with the POST body intact, bounded to
 //! three hops. No request body is ever truncated or capped.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -42,6 +42,10 @@ const DEFAULT_ATTEMPTS: u32 = 4;
 /// redraw+retry rounds cost a few seconds and cover the group space.
 const GATE_ATTEMPTS_DEFAULT: u32 = 12;
 const MAX_REDIRECTS: u32 = 3;
+/// Fallback chains are operator data, so keep a hard depth and a seen set:
+/// two models that fall back to each other must terminate instead of
+/// ping-ponging for every request.
+const MAX_FALLBACK_DEPTH: u8 = 4;
 
 fn gate_attempts() -> u32 {
     std::env::var("AROUTER_GATE_ATTEMPTS")
@@ -59,7 +63,7 @@ pub struct PriceConfig {
     pub cost_per_1m_out: f64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub listen: Option<String>,
@@ -108,6 +112,146 @@ pub struct Config {
     /// Static lane entries, used only when `pool_url` is absent.
     #[serde(default)]
     pub pool_static: Vec<String>,
+    /// Whole-id rewrites applied before candidate resolution. The defaults
+    /// are the Go router's static alias seeds; a config that supplies this
+    /// map replaces them entirely.
+    #[serde(default = "default_model_aliases")]
+    pub model_aliases: HashMap<String, String>,
+    /// Dead upstream ids. Direct requests and alias targets both fail closed
+    /// so a stale model list cannot resurrect a retired integration.
+    #[serde(default = "default_retired_models")]
+    pub retired_models: Vec<String>,
+    /// Ordered fallback targets tried only after the primary candidate set
+    /// is exhausted by a retryable failure. Keys are model ids (the alias
+    /// canonical id and the client-requested id both match); values are
+    /// model ids or `provider/model` pins.
+    #[serde(default)]
+    pub fallbacks: HashMap<String, Vec<String>>,
+    /// Circuit-breaker and model-lockout policy. The defaults mirror the Go
+    /// router; a negative `max_failures` disables either mechanism.
+    #[serde(default)]
+    pub resilience: ResilienceConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            admin_token: None,
+            ui_token: None,
+            api_keys: Vec::new(),
+            virtual_keys: Vec::new(),
+            control: ControlConfig::default(),
+            providers: Vec::new(),
+            prices: HashMap::new(),
+            mock: false,
+            mock_listen: None,
+            ui_listen: None,
+            data_root: String::new(),
+            ledger: String::new(),
+            pool_url: None,
+            pool_token: None,
+            pool_static: Vec::new(),
+            model_aliases: default_model_aliases(),
+            retired_models: default_retired_models(),
+            fallbacks: HashMap::new(),
+            resilience: ResilienceConfig::default(),
+        }
+    }
+}
+
+fn default_model_aliases() -> HashMap<String, String> {
+    [
+        ("deepseek-chat", "deepseek-v4"),
+        ("deepseek-reasoner", "deepseek-v4"),
+        ("gpt-5.6-sol", "gpt-5.6"),
+        ("muse-spark-1.2", "muse-spark-1.2-contributor-free"),
+        ("muse-spark-1.3", "muse-spark-1.3-contributor-free"),
+    ]
+    .into_iter()
+    .map(|(alias, canonical)| (alias.to_string(), canonical.to_string()))
+    .collect()
+}
+
+fn default_retired_models() -> Vec<String> {
+    vec!["gemini-3-pro-preview".into()]
+}
+
+/// Circuit-breaker and model-lockout tuning.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResilienceConfig {
+    pub breaker: BreakerPolicy,
+    pub lockout: LockoutPolicy,
+}
+
+/// Per-provider circuit-breaker policy, in the Go config's units.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BreakerPolicy {
+    /// Consecutive failures that open the circuit. Negative disables it.
+    pub max_failures: i32,
+    /// Seconds an open circuit waits before admitting one probe.
+    pub recovery_seconds: u64,
+    /// Half-open successes needed to close the circuit.
+    pub half_open_successes: u32,
+}
+
+impl Default for BreakerPolicy {
+    fn default() -> Self {
+        Self {
+            max_failures: 5,
+            recovery_seconds: 30,
+            half_open_successes: 2,
+        }
+    }
+}
+
+impl BreakerPolicy {
+    fn control(&self) -> rr_control::BreakerConfig {
+        rr_control::BreakerConfig {
+            max_failures: self.max_failures,
+            recovery: Duration::from_secs(self.recovery_seconds),
+            half_open_successes: self.half_open_successes,
+        }
+    }
+}
+
+/// Per-model lockout policy: repeated failures across providers take the
+/// model out of service for a cooldown.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockoutPolicy {
+    /// Failures inside the window before locking. Negative disables it.
+    pub max_failures: i32,
+    /// Sliding failure window in seconds.
+    pub window_seconds: u64,
+    /// Lock duration in seconds.
+    pub lockout_seconds: u64,
+    /// Spacing between half-open probes while locked, in seconds.
+    pub probe_interval_seconds: u64,
+}
+
+impl Default for LockoutPolicy {
+    fn default() -> Self {
+        Self {
+            max_failures: 10,
+            window_seconds: 300,
+            lockout_seconds: 900,
+            probe_interval_seconds: 5,
+        }
+    }
+}
+
+impl LockoutPolicy {
+    fn control(&self) -> rr_control::LockoutConfig {
+        rr_control::LockoutConfig {
+            max_failures: self.max_failures,
+            window: Duration::from_secs(self.window_seconds),
+            lockout: Duration::from_secs(self.lockout_seconds),
+            probe_interval: Duration::from_secs(self.probe_interval_seconds),
+        }
+    }
 }
 
 impl Config {
@@ -147,6 +291,10 @@ impl Config {
             pool_token: None,
             prices: Default::default(),
             pool_static: Vec::new(),
+            model_aliases: default_model_aliases(),
+            retired_models: default_retired_models(),
+            fallbacks: HashMap::new(),
+            resilience: ResilienceConfig::default(),
         }
     }
 
@@ -175,6 +323,9 @@ pub struct VirtualKeyConfig {
     pub requests_per_day: Option<u64>,
     pub tokens_per_day: Option<u64>,
     pub max_concurrency: Option<u32>,
+    /// Lifetime spend cap in USD cents; zero means unlimited.
+    #[serde(default)]
+    pub budget_cents: i64,
 }
 
 /// Daemon-wide control policy. All limits are opt-in; a default `ControlConfig`
@@ -308,6 +459,145 @@ pub struct Router {
     /// Gate clients keyed by provider name. Built lazily for `transport: gate`
     /// providers; tests may inject a plain-TCP client with [`Router::with_gate_client`].
     gate_clients: Mutex<HashMap<String, Arc<rr_gate::GateClient>>>,
+    /// In-flight gate turns per pool lane. A refused lane leaves the pick set
+    /// at once but is only redrawn after its last stream ends: redrawing on
+    /// arrival would cut other turns that already own that egress.
+    lane_activity: Arc<LaneTracker>,
+    /// Per-provider circuits, created on first use from the configured
+    /// policy. A provider edit keeps the existing circuit (fresh config must
+    /// not erase live health); deleting a provider drops it.
+    breakers: Mutex<HashMap<String, Arc<rr_control::Breaker>>>,
+    /// Per-model lockout shared by every candidate and fallback of a turn.
+    lockout: Arc<rr_control::ModelLockout>,
+    breaker_policy: rr_control::BreakerConfig,
+}
+
+/// One round of candidate resolution: the primary model first, then each
+/// configured fallback target after the previous round is exhausted.
+struct CallPlan {
+    requested: String,
+    model: String,
+    candidates: Vec<ProviderConfig>,
+    depth: u8,
+}
+
+/// Active gate turns and a deferred redraw for one pool lane.
+#[derive(Default)]
+struct LaneActivity {
+    active: usize,
+    redraw_pending: bool,
+}
+
+#[derive(Default)]
+struct LaneTracker {
+    lanes: Mutex<HashMap<String, LaneActivity>>,
+}
+
+/// Counts one gate turn on a lane and performs the deferred redraw when the
+/// last turn leaves. Dropping this guard is the only way the counter falls,
+/// so an early return cannot leak a lane in the "draining" state.
+struct LaneUseGuard {
+    tracker: Arc<LaneTracker>,
+    lane_id: String,
+    pool: Option<Arc<PoolClient>>,
+    finished: bool,
+}
+
+impl LaneUseGuard {
+    fn request_redraw(&self) {
+        let mut lanes = self
+            .tracker
+            .lanes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match lanes.get_mut(&self.lane_id) {
+            Some(activity) => activity.redraw_pending = true,
+            None => {
+                lanes.insert(
+                    self.lane_id.clone(),
+                    LaneActivity {
+                        active: 0,
+                        redraw_pending: true,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Async form used on retry paths: waits for the redraw so the next
+    /// acquire cannot race the repair. `Drop` stays the fallback for early
+    /// returns and for streamed bodies, where awaiting is impossible.
+    async fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let redraw = {
+            let mut lanes = self
+                .tracker
+                .lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(activity) = lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            activity.active = activity.active.saturating_sub(1);
+            if activity.active == 0 && activity.redraw_pending {
+                lanes.remove(&self.lane_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !redraw {
+            return;
+        }
+        let Some(pool) = self.pool.clone() else {
+            return;
+        };
+        for error in pool.repair_lane(&self.lane_id).await {
+            tracing::warn!(error = %error, lane = %self.lane_id, "deferred lane redraw failed");
+        }
+    }
+}
+
+impl Drop for LaneUseGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let redraw = {
+            let mut lanes = self
+                .tracker
+                .lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(activity) = lanes.get_mut(&self.lane_id) else {
+                return;
+            };
+            activity.active = activity.active.saturating_sub(1);
+            if activity.active == 0 && activity.redraw_pending {
+                lanes.remove(&self.lane_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !redraw {
+            return;
+        }
+        let Some(pool) = self.pool.clone() else {
+            return;
+        };
+        let lane_id = self.lane_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for error in pool.repair_lane(&lane_id).await {
+                    tracing::warn!(error = %error, lane = %lane_id, "deferred lane redraw failed");
+                }
+            });
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -391,8 +681,53 @@ fn unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a provider failure says "this provider is down/spent" rather than
+/// "the request is not allowed here". Policy rejections and pool exhaustion
+/// never trip a circuit: the Go router learned that a spent egress budget is
+/// not a provider outage, and 403/404 are per-model verdicts.
+fn breaker_worthy(err: Option<&GatewayError>) -> bool {
+    match err {
+        Some(GatewayError::Upstream {
+            status, message, ..
+        }) => {
+            if matches!(*status, 403 | 404) {
+                return false;
+            }
+            if *status == 503 {
+                let lower = message.to_lowercase();
+                if lower.contains("no usable egress")
+                    || lower.contains("pool exhausted")
+                    || lower.contains("no ready egress")
+                {
+                    return false;
+                }
+            }
+            *status == 429 || (500..=599).contains(status)
+        }
+        Some(GatewayError::Transport(_)) | Some(GatewayError::Redirect(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether the failure justifies moving to a configured fallback target.
+/// Mirrors the Go `fallbackWorthy`: 429/5xx/transport mean the lane is spent;
+/// 400/401/403/404 are the request's own shape and repeat upstream.
+fn fallback_worthy(err: Option<&GatewayError>) -> bool {
+    match err {
+        Some(GatewayError::Upstream { status, .. }) => {
+            *status == 408 || *status == 425 || *status == 429 || (500..=599).contains(status)
+        }
+        Some(GatewayError::Transport(_)) | Some(GatewayError::Redirect(_)) => true,
+        _ => false,
+    }
+}
+
 impl Router {
     pub fn new(cfg: Config, ledger: Arc<dyn Ledger>) -> Self {
+        let breaker_policy = cfg.resilience.breaker.control();
+        let lockout = Arc::new(rr_control::ModelLockout::new(
+            cfg.resilience.lockout.control(),
+        ));
         // A mock stand must stay deterministic: never let an overlay from an
         // earlier run replace the mock provider table.
         let overlay_path = (!cfg.mock && !cfg.data_root.trim().is_empty())
@@ -430,6 +765,127 @@ impl Router {
             runtimes: Mutex::new(HashMap::new()),
             pool: None,
             gate_clients: Mutex::new(HashMap::new()),
+            lane_activity: Arc::new(LaneTracker::default()),
+            breakers: Mutex::new(HashMap::new()),
+            lockout,
+            breaker_policy,
+        }
+    }
+
+    fn breaker_for(&self, provider: &str) -> Arc<rr_control::Breaker> {
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(breaker) = breakers.get(provider) {
+            return breaker.clone();
+        }
+        let breaker = Arc::new(rr_control::Breaker::new(
+            provider,
+            self.breaker_policy.clone(),
+        ));
+        breakers.insert(provider.to_string(), breaker.clone());
+        breaker
+    }
+
+    /// Remaining cooldown when the provider circuit refuses this turn.
+    fn breaker_denied(&self, provider: &str) -> Option<i64> {
+        match self.breaker_for(provider).check(unix_ms()).permit {
+            rr_control::BreakerPermit::Denied { until_ms } => Some(until_ms),
+            _ => None,
+        }
+    }
+
+    fn record_breaker_success(&self, provider: &str) {
+        if let Some(transition) = self.breaker_for(provider).record_success(unix_ms()) {
+            tracing::info!(
+                provider,
+                reason = transition.reason.as_str(),
+                "provider circuit closed"
+            );
+        }
+    }
+
+    fn record_breaker_failure(&self, provider: &str, err: Option<&GatewayError>) {
+        if !breaker_worthy(err) {
+            return;
+        }
+        let message = err.map(GatewayError::message).unwrap_or_default();
+        if let Some(transition) = self
+            .breaker_for(provider)
+            .record_failure(unix_ms(), message)
+        {
+            tracing::warn!(
+                provider,
+                reason = transition.reason.as_str(),
+                "provider circuit opened"
+            );
+        }
+    }
+
+    fn lockout_denied(&self, model: &str) -> bool {
+        matches!(
+            self.lockout.check(model, unix_ms()).decision,
+            rr_control::LockoutDecision::Denied { .. }
+        )
+    }
+
+    fn record_lockout_success(&self, model: &str) {
+        if let Some(transition) = self.lockout.record_success(model, unix_ms()) {
+            tracing::info!(
+                model,
+                event = transition.event.as_str(),
+                "model lockout cleared"
+            );
+        }
+    }
+
+    /// A served turn clears the provider circuit and the model lockout. A
+    /// fallback success also clears the primary id's history: the client's
+    /// requested capability was served, even if under another upstream id.
+    fn record_plan_success(&self, provider: &str, plan_model: &str, primary_model: &str) {
+        self.record_breaker_success(provider);
+        self.record_lockout_success(plan_model);
+        if plan_model != primary_model {
+            self.record_lockout_success(primary_model);
+        }
+    }
+
+    fn record_lockout_failure(&self, model: &str, err: Option<&GatewayError>) {
+        let Some(err) = err else {
+            return;
+        };
+        if !matches!(
+            err,
+            GatewayError::Upstream { .. } | GatewayError::Transport(_) | GatewayError::Redirect(_)
+        ) {
+            return;
+        }
+        if let Some(transition) = self.lockout.record_failure(model, err.message(), unix_ms()) {
+            tracing::warn!(
+                model,
+                event = transition.event.as_str(),
+                "model lockout updated"
+            );
+        }
+    }
+
+    /// Count a gate turn on `lane_id`. The guard performs any redraw the
+    /// request asks for only after every turn on that lane has ended.
+    fn lane_use(&self, lane_id: &str) -> LaneUseGuard {
+        {
+            let mut lanes = self
+                .lane_activity
+                .lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lanes.entry(lane_id.to_string()).or_default().active += 1;
+        }
+        LaneUseGuard {
+            tracker: self.lane_activity.clone(),
+            lane_id: lane_id.to_string(),
+            pool: self.pool.clone(),
+            finished: false,
         }
     }
 
@@ -581,6 +1037,10 @@ impl Router {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name);
         self.runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+        self.breakers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name);
@@ -822,6 +1282,19 @@ impl Router {
                 break;
             }
         }
+        // Alias rewrite before any provider lookup. It covers the whole id
+        // only, so `provider/model` pins and whole-id precedence still decide
+        // after the rewrite exactly as they did before.
+        if self.cfg.retired_models.iter().any(|m| m == &model) {
+            return None;
+        }
+        if let Some(canon) = self.cfg.model_aliases.get(&model) {
+            let canon = canon.trim();
+            if canon.is_empty() || self.cfg.retired_models.iter().any(|m| m == canon) {
+                return None;
+            }
+            model = canon.to_string();
+        }
         let providers = self.providers_snapshot();
         // Whole-id precedence: a provider that publishes the composite id
         // keeps it even when the first segment names another provider.
@@ -829,6 +1302,9 @@ impl Router {
         if !whole {
             if let Some((prov, real)) = model.split_once('/') {
                 if prov.is_empty() || real.is_empty() {
+                    return None;
+                }
+                if self.cfg.retired_models.iter().any(|m| m == real) {
                     return None;
                 }
                 let p = providers.iter().find(|p| p.name == prov)?.clone();
@@ -847,6 +1323,25 @@ impl Router {
         Some((model, candidates))
     }
 
+    /// Fallback targets for one exhausted plan. The canonical (post-alias)
+    /// id wins over the client-requested spelling when both are configured;
+    /// duplicates collapse. Values keep their configured order.
+    fn fallback_targets(&self, canonical: &str, requested: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for key in [canonical, requested] {
+            let Some(targets) = self.cfg.fallbacks.get(key) else {
+                continue;
+            };
+            for target in targets {
+                let target = target.trim();
+                if !target.is_empty() && !out.iter().any(|seen| seen == target) {
+                    out.push(target.to_string());
+                }
+            }
+        }
+        out
+    }
+
     pub async fn call(
         &self,
         id: &str,
@@ -854,174 +1349,291 @@ impl Router {
         body: Bytes,
         stream: bool,
     ) -> Result<UpstreamResponse, GatewayError> {
-        let Some((upstream_model, candidates)) = self.resolve(requested_model) else {
+        let Some((primary_model, primary_candidates)) = self.resolve(requested_model) else {
             return Err(GatewayError::NoCandidates {
                 model: requested_model.to_string(),
             });
         };
+        // A locked model is refused before any candidate runs, mirroring the
+        // Go router. The lock covers the canonical id, so an alias and its
+        // target share one verdict.
+        if self.lockout_denied(&primary_model) {
+            return Err(GatewayError::ModelLocked {
+                model: primary_model,
+            });
+        }
         let started = Instant::now();
         let mut attempts = 0u32;
         let mut last_err: Option<GatewayError> = None;
+        let mut plans: VecDeque<CallPlan> = VecDeque::new();
+        plans.push_back(CallPlan {
+            requested: requested_model.to_string(),
+            model: primary_model.clone(),
+            candidates: primary_candidates,
+            depth: 0,
+        });
+        // Loop guards: one provider/model pair is attempted once per turn and
+        // each fallback target is expanded once, whatever the configured
+        // graph looks like.
+        let mut tried: HashSet<(String, String)> = HashSet::new();
+        let mut expanded: HashSet<String> = HashSet::new();
+        expanded.insert(primary_model.clone());
 
-        for provider in candidates {
-            let provider_started = Instant::now();
-            let mut upstream_body = Bytes::from(set_model(&body, &upstream_model));
-            if let Some(effort) = reasoning_effort_for(&provider, requested_model, &upstream_model)
-            {
-                upstream_body = apply_reasoning_policy(&upstream_body, &effort);
-            }
-            let max_attempts = if provider.uses_gate() {
-                gate_attempts()
-            } else if provider.api_keys.is_empty() {
-                DEFAULT_ATTEMPTS
-            } else {
-                (provider.api_keys.len() as u32).clamp(DEFAULT_ATTEMPTS, 8)
-            };
-            for attempt in 0..max_attempts {
-                attempts += 1;
-                let key = if provider.api_keys.is_empty() {
-                    None
-                } else {
-                    Some(&provider.api_keys[(attempt as usize) % provider.api_keys.len()])
-                };
-                let mut key_attempt = key.map(|key| KeyAttempt {
-                    router: self,
-                    provider: provider.name.clone(),
-                    key_id: key_id(key),
-                    started_ms: unix_ms(),
-                    ok: false,
+        while let Some(plan) = plans.pop_front() {
+            let plan_model = plan.model.clone();
+            let plan_requested = plan.requested.clone();
+            let plan_depth = plan.depth;
+            if plan.depth > 0 && self.lockout_denied(&plan_model) {
+                last_err = Some(GatewayError::ModelLocked {
+                    model: plan_model.clone(),
                 });
-                let url = endpoint_url(&provider.base_url, "/chat/completions");
-                if provider.uses_gate() {
-                    let uri: Uri = match url.parse() {
-                        Ok(uri) => uri,
-                        Err(e) => {
-                            last_err = Some(GatewayError::Transport(format!(
-                                "invalid upstream url {url}: {e}"
-                            )));
-                            break;
-                        }
-                    };
-                    let host = match uri.host() {
-                        Some(host) => host.to_string(),
-                        None => {
-                            last_err = Some(GatewayError::Transport(format!(
-                                "upstream url {url} has no host"
-                            )));
-                            break;
-                        }
-                    };
-                    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-                        Some("http") => 80,
-                        _ => 443,
+                continue;
+            }
+            for provider in plan.candidates {
+                if !tried.insert((provider.name.clone(), plan_model.clone())) {
+                    continue;
+                }
+                let provider_started = Instant::now();
+                // An open circuit is a fast 503, not another round of TCP to a
+                // provider the breaker already judged. Another candidate (or a
+                // configured fallback) may still serve the turn.
+                if let Some(until_ms) = self.breaker_denied(&provider.name) {
+                    let retry_after = ((until_ms - unix_ms()).max(0) / 1000 + 1).to_string();
+                    tracing::warn!(
+                        provider = %provider.name,
+                        model = %plan_model,
+                        until_ms,
+                        "provider circuit open: skipping candidate"
+                    );
+                    last_err = Some(GatewayError::Upstream {
+                        status: 503,
+                        message: format!("circuit open for provider {}", provider.name),
+                        retry_after: Some(retry_after),
+                        attempts,
+                        retry_ms: started.elapsed().as_millis() as u64,
                     });
-                    let path = uri
-                        .path_and_query()
-                        .map(|p| p.as_str())
-                        .unwrap_or("/")
-                        .to_string();
-                    let client = match self.gate_client(&provider) {
-                        Ok(client) => client,
-                        Err(e) => {
-                            last_err = Some(GatewayError::Transport(e));
-                            break;
-                        }
+                    continue;
+                }
+                let mut upstream_body = Bytes::from(set_model(&body, &plan_model));
+                if let Some(effort) = reasoning_effort_for(&provider, &plan_requested, &plan_model)
+                {
+                    upstream_body = apply_reasoning_policy(&upstream_body, &effort);
+                }
+                let max_attempts = if provider.uses_gate() {
+                    gate_attempts()
+                } else if provider.api_keys.is_empty() {
+                    DEFAULT_ATTEMPTS
+                } else {
+                    (provider.api_keys.len() as u32).clamp(DEFAULT_ATTEMPTS, 8)
+                };
+                for attempt in 0..max_attempts {
+                    attempts += 1;
+                    let key = if provider.api_keys.is_empty() {
+                        None
+                    } else {
+                        Some(&provider.api_keys[(attempt as usize) % provider.api_keys.len()])
                     };
-                    // Lease one lane per attempt. A pool refusal is an empty
-                    // egress verdict, not a model failure.
-                    let mut lease: Option<PoolLane> = None;
-                    let proxy: Option<String> = if let Some(pool) = &self.pool {
-                        match pool.acquire().await {
-                            Ok(lane) => {
-                                let proxy = lane.proxy_url.clone();
-                                lease = Some(lane);
-                                Some(proxy)
-                            }
+                    let mut key_attempt = key.map(|key| KeyAttempt {
+                        router: self,
+                        provider: provider.name.clone(),
+                        key_id: key_id(key),
+                        started_ms: unix_ms(),
+                        ok: false,
+                    });
+                    let url = endpoint_url(&provider.base_url, "/chat/completions");
+                    if provider.uses_gate() {
+                        let uri: Uri = match url.parse() {
+                            Ok(uri) => uri,
                             Err(e) => {
-                                last_err = Some(GatewayError::Upstream {
-                                    status: 503,
-                                    message: format!("no usable egress: pool acquire failed: {e}"),
-                                    retry_after: None,
-                                    attempts,
-                                    retry_ms: started.elapsed().as_millis() as u64,
-                                });
+                                last_err = Some(GatewayError::Transport(format!(
+                                    "invalid upstream url {url}: {e}"
+                                )));
                                 break;
                             }
-                        }
-                    } else {
-                        provider.proxy.clone()
-                    };
-                    // The free gate only admits `stream:true`; a non-stream
-                    // client is still sent through the SSE path and the
-                    // completion is reassembled after the body.
-                    let upstream_body = Bytes::from(crate::tools::normalize_gate_output_cap(
-                        &upstream_body,
-                        32_000,
-                    ));
-                    let gate_body = canonical_gate_body(&upstream_body, true);
-                    let gate_headers =
-                        gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
-                    let mut record = UpstreamRecord {
-                        provider: provider.name.clone(),
-                        url: url.clone(),
-                        model: upstream_model.clone(),
-                        attempt,
-                        headers: gate_headers
-                            .iter()
-                            .map(|h| (h.name.clone(), h.value.clone()))
-                            .collect(),
-                        body: gate_body.clone(),
-                        proxy: proxy.clone(),
-                    };
-                    redact_upstream(&mut record);
-                    self.ledger.upstream(id, record);
-
-                    let shape_ok = rr_gate::gated_shape_complete(&gate_body, true);
-                    let request = rr_gate::GateRequest::new(
-                        proxy,
-                        host,
-                        port,
-                        "POST",
-                        path,
-                        gate_headers,
-                        gate_body,
-                        shape_ok,
-                    );
-                    match client.execute(request).await {
-                        Ok(resp) => {
-                            let status = resp.status;
-                            let classification = resp.classification.clone();
-                            let headers_for_class = resp.headers.clone();
-                            let mut response_headers: Vec<(String, String)> = resp
-                                .headers
+                        };
+                        let host = match uri.host() {
+                            Some(host) => host.to_string(),
+                            None => {
+                                last_err = Some(GatewayError::Transport(format!(
+                                    "upstream url {url} has no host"
+                                )));
+                                break;
+                            }
+                        };
+                        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+                            Some("http") => 80,
+                            _ => 443,
+                        });
+                        let path = uri
+                            .path_and_query()
+                            .map(|p| p.as_str())
+                            .unwrap_or("/")
+                            .to_string();
+                        let client = match self.gate_client(&provider) {
+                            Ok(client) => client,
+                            Err(e) => {
+                                last_err = Some(GatewayError::Transport(e));
+                                break;
+                            }
+                        };
+                        // Lease one lane per attempt. A pool refusal is an empty
+                        // egress verdict, not a model failure.
+                        let mut lease: Option<PoolLane> = None;
+                        let proxy: Option<String> = if let Some(pool) = &self.pool {
+                            match pool.acquire().await {
+                                Ok(lane) => {
+                                    let proxy = lane.proxy_url.clone();
+                                    lease = Some(lane);
+                                    Some(proxy)
+                                }
+                                Err(e) => {
+                                    last_err = Some(GatewayError::Upstream {
+                                        status: 503,
+                                        message: format!(
+                                            "no usable egress: pool acquire failed: {e}"
+                                        ),
+                                        retry_after: None,
+                                        attempts,
+                                        retry_ms: started.elapsed().as_millis() as u64,
+                                    });
+                                    break;
+                                }
+                            }
+                        } else {
+                            provider.proxy.clone()
+                        };
+                        // One guard per attempt. A refusal asks for a redraw; the
+                        // guard performs it after the last turn on this lane ends.
+                        let mut lane_use = lease.as_ref().map(|lane| self.lane_use(&lane.id));
+                        // The free gate only admits `stream:true`; a non-stream
+                        // client is still sent through the SSE path and the
+                        // completion is reassembled after the body.
+                        let upstream_body = Bytes::from(crate::tools::normalize_gate_output_cap(
+                            &upstream_body,
+                            32_000,
+                        ));
+                        let gate_body = canonical_gate_body(&upstream_body, true);
+                        let gate_headers =
+                            gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
+                        let mut record = UpstreamRecord {
+                            provider: provider.name.clone(),
+                            url: url.clone(),
+                            model: plan_model.clone(),
+                            attempt,
+                            headers: gate_headers
                                 .iter()
                                 .map(|h| (h.name.clone(), h.value.clone()))
-                                .collect();
-                            let mut content_type =
-                                resp.headers.get("content-type").unwrap_or("").to_string();
-                            let retry_after = resp.headers.get("retry-after").map(str::to_string);
-                            let mut body = resp.body;
-                            if (200..300).contains(&status) {
-                                if stream {
-                                    let guard = lease.take().map(|lane| {
-                                        LeaseGuard::new(
-                                            self.pool.clone().expect("lease without pool"),
-                                            lane.lease_id,
-                                        )
-                                    });
-                                    let stream = futures_util::stream::unfold(
-                                        (body, guard),
-                                        |(mut body, guard)| async move {
-                                            match body.next_chunk(32 * 1024).await {
-                                                Ok(Some(chunk)) => Some((
-                                                    Ok::<Bytes, String>(chunk),
-                                                    (body, guard),
-                                                )),
-                                                Ok(None) => None,
-                                                Err(e) => Some((Err(e.to_string()), (body, guard))),
+                                .collect(),
+                            body: gate_body.clone(),
+                            proxy: proxy.clone(),
+                        };
+                        redact_upstream(&mut record);
+                        self.ledger.upstream(id, record);
+
+                        let shape_ok = rr_gate::gated_shape_complete(&gate_body, true);
+                        let request = rr_gate::GateRequest::new(
+                            proxy,
+                            host,
+                            port,
+                            "POST",
+                            path,
+                            gate_headers,
+                            gate_body,
+                            shape_ok,
+                        );
+                        match client.execute(request).await {
+                            Ok(resp) => {
+                                let status = resp.status;
+                                let classification = resp.classification.clone();
+                                let headers_for_class = resp.headers.clone();
+                                let mut response_headers: Vec<(String, String)> = resp
+                                    .headers
+                                    .iter()
+                                    .map(|h| (h.name.clone(), h.value.clone()))
+                                    .collect();
+                                let mut content_type =
+                                    resp.headers.get("content-type").unwrap_or("").to_string();
+                                let retry_after =
+                                    resp.headers.get("retry-after").map(str::to_string);
+                                let mut body = resp.body;
+                                if (200..300).contains(&status) {
+                                    if stream {
+                                        let guard = lease.take().map(|lane| {
+                                            LeaseGuard::new(
+                                                self.pool.clone().expect("lease without pool"),
+                                                lane.lease_id,
+                                            )
+                                        });
+                                        let lane_guard = lane_use.take();
+                                        let stream = futures_util::stream::unfold(
+                                            (body, guard, lane_guard),
+                                            |(mut body, guard, lane_guard)| async move {
+                                                match body.next_chunk(32 * 1024).await {
+                                                    Ok(Some(chunk)) => Some((
+                                                        Ok::<Bytes, String>(chunk),
+                                                        (body, guard, lane_guard),
+                                                    )),
+                                                    Ok(None) => None,
+                                                    Err(e) => Some((
+                                                        Err(e.to_string()),
+                                                        (body, guard, lane_guard),
+                                                    )),
+                                                }
+                                            },
+                                        );
+                                        if let Some(attempt) = key_attempt.as_mut() {
+                                            attempt.success();
+                                        }
+                                        self.record_provider(
+                                            &provider.name,
+                                            true,
+                                            provider_started.elapsed(),
+                                        );
+                                        self.record_plan_success(
+                                            &provider.name,
+                                            &plan_model,
+                                            &primary_model,
+                                        );
+                                        return Ok(UpstreamResponse {
+                                            provider: provider.name.clone(),
+                                            model: plan_model.clone(),
+                                            status,
+                                            headers: response_headers,
+                                            content_type,
+                                            retry_after,
+                                            body: UpstreamBody::Stream(Box::pin(stream)),
+                                        });
+                                    }
+                                    let mut raw = match body.read_to_end(64 * 1024).await {
+                                        Ok(raw) => Bytes::from(raw),
+                                        Err(e) => {
+                                            if let Some(lane) = lease.take() {
+                                                self.release_lane(lane).await;
                                             }
-                                        },
-                                    );
+                                            self.record_provider(
+                                                &provider.name,
+                                                false,
+                                                provider_started.elapsed(),
+                                            );
+                                            return Err(GatewayError::Transport(e.to_string()));
+                                        }
+                                    };
+                                    if let Some(lane) = lease.take() {
+                                        self.release_lane(lane).await;
+                                    }
+                                    if provider.uses_gate() && !stream {
+                                        // The gate only emits SSE. Reassemble it
+                                        // for a non-stream OpenAI client instead of
+                                        // handing `text/event-stream` to code that
+                                        // asked for one JSON object.
+                                        raw = sse_to_completion(&raw, &plan_model);
+                                        content_type = "application/json".to_string();
+                                        response_headers.retain(|(name, _)| {
+                                            !name.eq_ignore_ascii_case("content-type")
+                                        });
+                                        response_headers
+                                            .push(("content-type".into(), content_type.clone()));
+                                    }
                                     if let Some(attempt) = key_attempt.as_mut() {
                                         attempt.success();
                                     }
@@ -1030,46 +1642,195 @@ impl Router {
                                         true,
                                         provider_started.elapsed(),
                                     );
+                                    self.record_plan_success(
+                                        &provider.name,
+                                        &plan_model,
+                                        &primary_model,
+                                    );
                                     return Ok(UpstreamResponse {
                                         provider: provider.name.clone(),
-                                        model: upstream_model.clone(),
+                                        model: plan_model.clone(),
                                         status,
                                         headers: response_headers,
                                         content_type,
                                         retry_after,
-                                        body: UpstreamBody::Stream(Box::pin(stream)),
+                                        body: UpstreamBody::Bytes(raw),
                                     });
                                 }
-                                let mut raw = match body.read_to_end(64 * 1024).await {
-                                    Ok(raw) => Bytes::from(raw),
-                                    Err(e) => {
-                                        if let Some(lane) = lease.take() {
-                                            self.release_lane(lane).await;
+                                let raw = body
+                                    .read_to_end(64 * 1024)
+                                    .await
+                                    .map(Bytes::from)
+                                    .unwrap_or_default();
+                                let classified = classification.or_else(|| {
+                                    rr_gate::classify(status, &headers_for_class, &raw, shape_ok)
+                                });
+                                let session_burn = classified.as_ref().is_some_and(|c| {
+                                    matches!(
+                                        c.kind,
+                                        rr_common::GateErrorKind::Session
+                                            | rr_common::GateErrorKind::Group
+                                    )
+                                });
+                                let message = upstream_message(status, &raw);
+                                let terminal_gate = status == 403
+                                    && message.to_lowercase().contains("account gate:");
+                                last_err = Some(GatewayError::Upstream {
+                                    status,
+                                    message,
+                                    retry_after,
+                                    attempts,
+                                    retry_ms: started.elapsed().as_millis() as u64,
+                                });
+                                if session_burn {
+                                    if let (Some(lane), Some(pool)) = (lease.as_ref(), &self.pool) {
+                                        if let Err(e) = pool.mark_429(&lane.id, 60).await {
+                                            tracing::warn!(error = %e, "pool mark after session refusal failed");
                                         }
-                                        self.record_provider(
-                                            &provider.name,
-                                            false,
-                                            provider_started.elapsed(),
-                                        );
-                                        return Err(GatewayError::Transport(e.to_string()));
                                     }
-                                };
+                                    if let Some(guard) = lane_use.as_ref() {
+                                        guard.request_redraw();
+                                    }
+                                    if let Some(lane) = lease.take() {
+                                        self.release_lane(lane).await;
+                                    }
+                                    if let Some(mut guard) = lane_use.take() {
+                                        guard.finish().await;
+                                    }
+                                    tracing::warn!(
+                                    status,
+                                    attempt,
+                                    "gate session/group refusal: draining lane, deferred redraw, retrying the same body"
+                                );
+                                    if attempt + 1 < max_attempts {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    continue;
+                                }
+                                if status == 429 {
+                                    if let (Some(lane), Some(pool)) = (lease.as_ref(), &self.pool) {
+                                        if let Err(e) = pool.mark_429(&lane.id, 60).await {
+                                            tracing::warn!(error = %e, lane = %lane.id, "pool mark 429 failed");
+                                        }
+                                    }
+                                    if let Some(guard) = lane_use.as_ref() {
+                                        guard.request_redraw();
+                                    }
+                                }
                                 if let Some(lane) = lease.take() {
                                     self.release_lane(lane).await;
                                 }
-                                if provider.uses_gate() && !stream {
-                                    // The gate only emits SSE. Reassemble it
-                                    // for a non-stream OpenAI client instead of
-                                    // handing `text/event-stream` to code that
-                                    // asked for one JSON object.
-                                    raw = sse_to_completion(&raw, &upstream_model);
-                                    content_type = "application/json".to_string();
-                                    response_headers.retain(|(name, _)| {
-                                        !name.eq_ignore_ascii_case("content-type")
-                                    });
-                                    response_headers
-                                        .push(("content-type".into(), content_type.clone()));
+                                if let Some(mut guard) = lane_use.take() {
+                                    guard.finish().await;
                                 }
+                                if terminal_gate {
+                                    self.record_provider(
+                                        &provider.name,
+                                        false,
+                                        provider_started.elapsed(),
+                                    );
+                                    // The account verdict ends the turn, but the
+                                    // model still earned one lockout failure, like
+                                    // Go's `recordModelFailure` on this branch.
+                                    // 403 is a policy verdict, so the breaker stays
+                                    // closed (`breaker_worthy` rejects it).
+                                    self.record_breaker_failure(&provider.name, last_err.as_ref());
+                                    self.record_lockout_failure(&plan_model, last_err.as_ref());
+                                    return Err(last_err.unwrap());
+                                }
+                                let retryable = matches!(status, 401 | 408 | 425 | 429 | 500..=599);
+                                if !retryable {
+                                    break;
+                                }
+                                if attempt + 1 < max_attempts {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        25 * u64::from(attempt + 1),
+                                    ))
+                                    .await;
+                                }
+                            }
+                            Err(e) => {
+                                if let (Some(lane), Some(pool)) = (lease.as_ref(), &self.pool) {
+                                    if let Err(mark) =
+                                        pool.mark_failure(&lane.id, &e.to_string()).await
+                                    {
+                                        tracing::warn!(error = %mark, lane = %lane.id, "pool mark failure failed");
+                                    }
+                                }
+                                if let Some(guard) = lane_use.as_ref() {
+                                    guard.request_redraw();
+                                }
+                                if let Some(lane) = lease.take() {
+                                    self.release_lane(lane).await;
+                                }
+                                if let Some(mut guard) = lane_use.take() {
+                                    guard.finish().await;
+                                }
+                                last_err = Some(GatewayError::Transport(e.to_string()));
+                                if attempt + 1 < max_attempts {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        25 * u64::from(attempt + 1),
+                                    ))
+                                    .await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let headers = self.build_headers(&provider, key, stream);
+                    let mut record = UpstreamRecord {
+                        provider: provider.name.clone(),
+                        url: url.clone(),
+                        model: plan_model.clone(),
+                        attempt,
+                        headers: headers
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                            .collect(),
+                        body: upstream_body.clone(),
+                        proxy: provider.proxy.clone(),
+                    };
+                    redact_upstream(&mut record);
+                    self.ledger.upstream(id, record);
+
+                    match self
+                        .send_with_redirects(&url, &headers, upstream_body.clone())
+                        .await
+                    {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let response_headers = collect_headers(resp.headers());
+                            let content_type = resp
+                                .headers()
+                                .get(CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let retry_after = resp
+                                .headers()
+                                .get("retry-after")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            if (200..300).contains(&status) {
+                                let body = if stream {
+                                    let s = resp
+                                        .into_body()
+                                        .into_data_stream()
+                                        .map(|r| r.map_err(|e| e.to_string()));
+                                    UpstreamBody::Stream(Box::pin(s))
+                                } else {
+                                    match read_full(resp.into_body()).await {
+                                        Ok(b) => UpstreamBody::Bytes(b),
+                                        Err(e) => {
+                                            self.record_provider(
+                                                &provider.name,
+                                                false,
+                                                provider_started.elapsed(),
+                                            );
+                                            return Err(GatewayError::Transport(e));
+                                        }
+                                    }
+                                };
                                 if let Some(attempt) = key_attempt.as_mut() {
                                     attempt.success();
                                 }
@@ -1078,32 +1839,26 @@ impl Router {
                                     true,
                                     provider_started.elapsed(),
                                 );
+                                self.record_plan_success(
+                                    &provider.name,
+                                    &plan_model,
+                                    &primary_model,
+                                );
                                 return Ok(UpstreamResponse {
                                     provider: provider.name.clone(),
-                                    model: upstream_model.clone(),
+                                    model: plan_model.clone(),
                                     status,
                                     headers: response_headers,
                                     content_type,
                                     retry_after,
-                                    body: UpstreamBody::Bytes(raw),
+                                    body,
                                 });
                             }
-                            let raw = body
-                                .read_to_end(64 * 1024)
-                                .await
-                                .map(Bytes::from)
-                                .unwrap_or_default();
-                            let classified = classification.or_else(|| {
-                                rr_gate::classify(status, &headers_for_class, &raw, shape_ok)
-                            });
-                            let session_burn = classified.as_ref().is_some_and(|c| {
-                                matches!(
-                                    c.kind,
-                                    rr_common::GateErrorKind::Session
-                                        | rr_common::GateErrorKind::Group
-                                )
-                            });
+
+                            let raw = read_full(resp.into_body()).await.unwrap_or_default();
                             let message = upstream_message(status, &raw);
+                            // A terminal account verdict must be surfaced, not
+                            // masked by a wildcard provider behind it.
                             let terminal_gate =
                                 status == 403 && message.to_lowercase().contains("account gate:");
                             last_err = Some(GatewayError::Upstream {
@@ -1113,36 +1868,14 @@ impl Router {
                                 attempts,
                                 retry_ms: started.elapsed().as_millis() as u64,
                             });
-                            if session_burn {
-                                if let Some(lane) = lease.take() {
-                                    if let Some(pool) = &self.pool {
-                                        if let Err(e) = pool.release(&lane.lease_id).await {
-                                            tracing::warn!(error = %e, "pool release failed");
-                                        }
-                                        for e in pool.repair_lane(&lane.id).await {
-                                            tracing::warn!(error = %e, "pool repair failed");
-                                        }
-                                    }
-                                }
-                                tracing::warn!(
-                                    status,
-                                    attempt,
-                                    "gate session/group refusal: released lane, redrew/rotated, retrying the same body"
-                                );
-                                if attempt + 1 < max_attempts {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                                continue;
-                            }
-                            if let Some(lane) = lease.take() {
-                                self.release_lane(lane).await;
-                            }
                             if terminal_gate {
                                 self.record_provider(
                                     &provider.name,
                                     false,
                                     provider_started.elapsed(),
                                 );
+                                self.record_breaker_failure(&provider.name, last_err.as_ref());
+                                self.record_lockout_failure(&plan_model, last_err.as_ref());
                                 return Err(last_err.unwrap());
                             }
                             let retryable = matches!(status, 401 | 408 | 425 | 429 | 500..=599);
@@ -1150,6 +1883,8 @@ impl Router {
                                 break;
                             }
                             if attempt + 1 < max_attempts {
+                                // Short paced retry; a day-scale Retry-After is
+                                // the client contract's business, not a sleep.
                                 tokio::time::sleep(Duration::from_millis(
                                     25 * u64::from(attempt + 1),
                                 ))
@@ -1157,10 +1892,7 @@ impl Router {
                             }
                         }
                         Err(e) => {
-                            if let Some(lane) = lease.take() {
-                                self.release_lane(lane).await;
-                            }
-                            last_err = Some(GatewayError::Transport(e.to_string()));
+                            last_err = Some(GatewayError::Transport(e));
                             if attempt + 1 < max_attempts {
                                 tokio::time::sleep(Duration::from_millis(
                                     25 * u64::from(attempt + 1),
@@ -1169,118 +1901,45 @@ impl Router {
                             }
                         }
                     }
-                    continue;
                 }
-                let headers = self.build_headers(&provider, key, stream);
-                let mut record = UpstreamRecord {
-                    provider: provider.name.clone(),
-                    url: url.clone(),
-                    model: upstream_model.clone(),
-                    attempt,
-                    headers: headers
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                        .collect(),
-                    body: upstream_body.clone(),
-                    proxy: provider.proxy.clone(),
-                };
-                redact_upstream(&mut record);
-                self.ledger.upstream(id, record);
+                self.record_provider(&provider.name, false, provider_started.elapsed());
+                self.record_breaker_failure(&provider.name, last_err.as_ref());
+            }
 
-                match self
-                    .send_with_redirects(&url, &headers, upstream_body.clone())
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        let response_headers = collect_headers(resp.headers());
-                        let content_type = resp
-                            .headers()
-                            .get(CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let retry_after = resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        if (200..300).contains(&status) {
-                            let body = if stream {
-                                let s = resp
-                                    .into_body()
-                                    .into_data_stream()
-                                    .map(|r| r.map_err(|e| e.to_string()));
-                                UpstreamBody::Stream(Box::pin(s))
-                            } else {
-                                match read_full(resp.into_body()).await {
-                                    Ok(b) => UpstreamBody::Bytes(b),
-                                    Err(e) => {
-                                        self.record_provider(
-                                            &provider.name,
-                                            false,
-                                            provider_started.elapsed(),
-                                        );
-                                        return Err(GatewayError::Transport(e));
-                                    }
-                                }
-                            };
-                            if let Some(attempt) = key_attempt.as_mut() {
-                                attempt.success();
-                            }
-                            self.record_provider(&provider.name, true, provider_started.elapsed());
-                            return Ok(UpstreamResponse {
-                                provider: provider.name.clone(),
-                                model: upstream_model.clone(),
-                                status,
-                                headers: response_headers,
-                                content_type,
-                                retry_after,
-                                body,
-                            });
-                        }
-
-                        let raw = read_full(resp.into_body()).await.unwrap_or_default();
-                        let message = upstream_message(status, &raw);
-                        // A terminal account verdict must be surfaced, not
-                        // masked by a wildcard provider behind it.
-                        let terminal_gate =
-                            status == 403 && message.to_lowercase().contains("account gate:");
-                        last_err = Some(GatewayError::Upstream {
-                            status,
-                            message,
-                            retry_after,
-                            attempts,
-                            retry_ms: started.elapsed().as_millis() as u64,
-                        });
-                        if terminal_gate {
-                            self.record_provider(&provider.name, false, provider_started.elapsed());
-                            return Err(last_err.unwrap());
-                        }
-                        let retryable = matches!(status, 401 | 408 | 425 | 429 | 500..=599);
-                        if !retryable {
-                            break;
-                        }
-                        if attempt + 1 < max_attempts {
-                            // Short paced retry; a day-scale Retry-After is
-                            // the client contract's business, not a sleep.
-                            tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1)))
-                                .await;
-                        }
+            // The fallback list belongs to the exhausted round, never to a
+            // single candidate: only a retryable verdict unlocks it.
+            if plan_depth < MAX_FALLBACK_DEPTH && fallback_worthy(last_err.as_ref()) {
+                for target in self.fallback_targets(&plan_model, &plan_requested) {
+                    if !expanded.insert(target.clone()) {
+                        continue;
                     }
-                    Err(e) => {
-                        last_err = Some(GatewayError::Transport(e));
-                        if attempt + 1 < max_attempts {
-                            tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1)))
-                                .await;
-                        }
+                    let Some((model, candidates)) = self.resolve(&target) else {
+                        continue;
+                    };
+                    let fresh: Vec<ProviderConfig> = candidates
+                        .into_iter()
+                        .filter(|p| !tried.contains(&(p.name.clone(), model.clone())))
+                        .collect();
+                    if fresh.is_empty() {
+                        continue;
                     }
+                    tracing::info!(
+                        primary = %plan_model,
+                        fallback = %target,
+                        depth = plan_depth + 1,
+                        "primary candidates exhausted: trying fallback"
+                    );
+                    plans.push_back(CallPlan {
+                        requested: target,
+                        model,
+                        candidates: fresh,
+                        depth: plan_depth + 1,
+                    });
                 }
             }
-            self.record_provider(&provider.name, false, provider_started.elapsed());
         }
 
-        Err(match last_err {
+        let final_err = match last_err {
             Some(GatewayError::Upstream {
                 status,
                 message,
@@ -1295,7 +1954,9 @@ impl Router {
             },
             Some(other) => other,
             None => GatewayError::Transport("no upstream candidate attempted".into()),
-        })
+        };
+        self.record_lockout_failure(&primary_model, Some(&final_err));
+        Err(final_err)
     }
 
     async fn release_lane(&self, lane: PoolLane) {
@@ -1898,6 +2559,331 @@ mod tests {
     }
 
     #[test]
+    fn default_aliases_rewrite_and_retired_ids_fail_closed() {
+        let r = router_with(vec![prov(
+            "p",
+            &[
+                "deepseek-v4",
+                "muse-spark-1.2-contributor-free",
+                "muse-spark-1.3-contributor-free",
+                "gpt-5.6",
+            ],
+        )]);
+        assert_eq!(r.resolve("deepseek-chat").unwrap().0, "deepseek-v4");
+        assert_eq!(r.resolve("deepseek-reasoner").unwrap().0, "deepseek-v4");
+        assert_eq!(
+            r.resolve("muse-spark-1.2").unwrap().0,
+            "muse-spark-1.2-contributor-free"
+        );
+        assert_eq!(
+            r.resolve("muse-spark-1.3").unwrap().0,
+            "muse-spark-1.3-contributor-free"
+        );
+        assert_eq!(r.resolve("gpt-5.6-sol").unwrap().0, "gpt-5.6");
+        assert!(
+            r.resolve("gemini-3-pro-preview").is_none(),
+            "a retired id must fail closed instead of matching a wildcard provider"
+        );
+        let pinned = router_with(vec![prov("p", &["gemini-3-pro-preview"])]);
+        assert!(
+            pinned.resolve("p/gemini-3-pro-preview").is_none(),
+            "a retired id must not be revived through pin syntax"
+        );
+    }
+
+    #[test]
+    fn operator_alias_replaces_the_seed_and_pins_still_work() {
+        let mut cfg = Config {
+            providers: vec![prov("p", &["canon", "deepseek-chat"])],
+            ..Config::default()
+        };
+        cfg.model_aliases = HashMap::from([("short".to_string(), "canon".to_string())]);
+        let r = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        assert_eq!(r.resolve("short").unwrap().0, "canon");
+        // An explicit provider pin is resolved after the whole-id rewrite;
+        // the alias-looking model suffix is not rewritten inside the pin.
+        let (model, candidates) = r.resolve("p/deepseek-chat").unwrap();
+        assert_eq!(model, "deepseek-chat");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "p");
+    }
+
+    #[test]
+    fn config_without_routing_fields_gets_serde_defaults() {
+        let cfg: Config = serde_yaml::from_str("providers: []").unwrap();
+        assert_eq!(
+            cfg.model_aliases.get("deepseek-chat").map(String::as_str),
+            Some("deepseek-v4")
+        );
+        assert!(cfg
+            .retired_models
+            .iter()
+            .any(|model| model == "gemini-3-pro-preview"));
+        assert_eq!(cfg.resilience.breaker.max_failures, 5);
+        assert_eq!(cfg.resilience.lockout.max_failures, 10);
+    }
+
+    #[test]
+    fn fallback_targets_prefer_the_canonical_key_and_dedupe() {
+        let mut cfg = Config {
+            providers: vec![prov("a", &["m"]), prov("b", &["fb"])],
+            ..Config::default()
+        };
+        cfg.fallbacks = HashMap::from([
+            ("m".to_string(), vec!["fb".to_string(), "b/fb".to_string()]),
+            (
+                "alias-m".to_string(),
+                vec!["fb".to_string(), "other".to_string()],
+            ),
+        ]);
+        let r = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        assert_eq!(
+            r.fallback_targets("m", "alias-m"),
+            vec!["fb".to_string(), "b/fb".to_string(), "other".to_string()]
+        );
+    }
+
+    async fn failing_upstream(calls: Arc<std::sync::atomic::AtomicU64>) -> std::net::SocketAddr {
+        use axum::routing::post;
+        use std::sync::atomic::Ordering;
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    fn failing_provider(name: &str, model: &str, addr: std::net::SocketAddr) -> ProviderConfig {
+        ProviderConfig {
+            name: name.into(),
+            base_url: format!("http://{addr}/v1"),
+            models: vec![model.into()],
+            api_keys: Vec::new(),
+            transport: "direct".into(),
+            proxy: None,
+            ..ProviderConfig::default()
+        }
+    }
+
+    async fn call_error(router: &Router, model: &str, body: Bytes) -> GatewayError {
+        match router.call("rid", model, body, false).await {
+            Ok(_) => panic!("expected an upstream error"),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn open_circuit_short_circuits_the_next_turn() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let addr = failing_upstream(calls.clone()).await;
+        let cfg = Config {
+            providers: vec![failing_provider("a", "m", addr)],
+            resilience: ResilienceConfig {
+                breaker: BreakerPolicy {
+                    max_failures: 1,
+                    recovery_seconds: 60,
+                    half_open_successes: 1,
+                },
+                lockout: LockoutPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+            },
+            ..Config::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let body = Bytes::from_static(br#"{"model":"m"}"#);
+
+        let first = call_error(&router, "m", body.clone()).await;
+        assert!(
+            matches!(first, GatewayError::Upstream { status: 500, .. }),
+            "{first:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        let second = call_error(&router, "m", body).await;
+        assert!(
+            matches!(
+                second,
+                GatewayError::Upstream {
+                    status: 503,
+                    attempts: 0,
+                    ..
+                }
+            ),
+            "{second:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            4,
+            "an open circuit must not touch the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_lockout_refuses_after_threshold() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let addr = failing_upstream(calls.clone()).await;
+        let cfg = Config {
+            providers: vec![failing_provider("a", "m", addr)],
+            resilience: ResilienceConfig {
+                breaker: BreakerPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+                lockout: LockoutPolicy {
+                    max_failures: 1,
+                    window_seconds: 60,
+                    lockout_seconds: 60,
+                    probe_interval_seconds: 60,
+                },
+            },
+            ..Config::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let body = Bytes::from_static(br#"{"model":"m"}"#);
+
+        let first = call_error(&router, "m", body.clone()).await;
+        assert!(
+            matches!(first, GatewayError::Upstream { status: 500, .. }),
+            "{first:?}"
+        );
+        let second = call_error(&router, "m", body).await;
+        assert!(
+            matches!(
+                second,
+                GatewayError::ModelLocked { ref model } if model == "m"
+            ),
+            "{second:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            4,
+            "a locked model must not reach the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_account_gate_is_not_masked_by_a_fallback() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let primary_calls = Arc::new(AtomicU64::new(0));
+        let seen = primary_calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        r#"{"error":{"message":"account gate: free tier exhausted"}}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let backup_calls = Arc::new(AtomicU64::new(0));
+        let backup_addr = failing_upstream(backup_calls.clone()).await;
+        let cfg = Config {
+            providers: vec![
+                failing_provider("primary", "primary-model", primary_addr),
+                failing_provider("backup", "backup-model", backup_addr),
+            ],
+            fallbacks: HashMap::from([(
+                "primary-model".to_string(),
+                vec!["backup-model".to_string()],
+            )]),
+            ..Config::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let err = call_error(
+            &router,
+            "primary-model",
+            Bytes::from_static(br#"{"model":"primary-model"}"#),
+        )
+        .await;
+        assert!(
+            matches!(err, GatewayError::Upstream { status: 403, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            backup_calls.load(Ordering::Relaxed),
+            0,
+            "a terminal account verdict must not fall through to a wildcard/fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_cycle_terminates_after_one_pass_per_target() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let a_calls = Arc::new(AtomicU64::new(0));
+        let b_calls = Arc::new(AtomicU64::new(0));
+        let a_addr = failing_upstream(a_calls.clone()).await;
+        let b_addr = failing_upstream(b_calls.clone()).await;
+        let cfg = Config {
+            providers: vec![
+                failing_provider("a", "model-a", a_addr),
+                failing_provider("b", "model-b", b_addr),
+            ],
+            fallbacks: HashMap::from([
+                ("model-a".to_string(), vec!["model-b".to_string()]),
+                ("model-b".to_string(), vec!["model-a".to_string()]),
+            ]),
+            resilience: ResilienceConfig {
+                breaker: BreakerPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+                lockout: LockoutPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+            },
+            ..Config::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let body = Bytes::from_static(br#"{"model":"model-a"}"#);
+
+        let err = call_error(&router, "model-a", body).await;
+        assert!(
+            matches!(
+                err,
+                GatewayError::Upstream {
+                    status: 500,
+                    attempts: 8,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(a_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(b_calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
     fn wildcard_provider_admits_bare_models() {
         let r = router_with(vec![prov("w", &[])]);
         let (model, c) = r.resolve("plain").unwrap();
@@ -1916,7 +2902,7 @@ mod tests {
 
     #[test]
     fn provider_overlay_add_delete_and_reload() {
-        let dir = std::path::PathBuf::from(".run").join(format!(
+        let dir = std::env::temp_dir().join("rust-router-tests").join(format!(
             "provider-overlay-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1973,7 +2959,7 @@ mod tests {
 
     #[test]
     fn provider_edit_without_keys_keeps_the_stored_keys() {
-        let dir = std::path::PathBuf::from(".run").join(format!(
+        let dir = std::env::temp_dir().join("rust-router-tests").join(format!(
             "provider-keep-keys-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -2007,7 +2993,7 @@ mod tests {
 
     #[test]
     fn gate_edit_without_proxy_keeps_the_stored_proxy() {
-        let dir = std::path::PathBuf::from(".run").join(format!(
+        let dir = std::env::temp_dir().join("rust-router-tests").join(format!(
             "provider-keep-proxy-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

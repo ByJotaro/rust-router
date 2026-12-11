@@ -246,6 +246,14 @@ struct ProviderEdit {
     confirm_delete: bool,
 }
 
+/// Bulk-add draft for the provider key pool. Scoped to one provider so the
+/// text does not leak into another provider's screen.
+#[derive(Clone, Default)]
+struct ProviderKeysForm {
+    provider: String,
+    add_text: String,
+}
+
 struct SparkCache {
     requests: Vec<f32>,
     errors: Vec<f32>,
@@ -355,6 +363,7 @@ pub struct PanelApp {
     quota_edit: Option<QuotaEdit>,
     key_create: Option<KeyCreate>,
     provider_edit: Option<ProviderEdit>,
+    provider_keys_form: Option<ProviderKeysForm>,
     created_secret: Option<(String, String)>,
     pool: PoolUi,
     tray: Option<crate::tray::Tray>,
@@ -462,6 +471,7 @@ impl PanelApp {
             quota_edit: None,
             key_create: None,
             provider_edit: None,
+            provider_keys_form: None,
             created_secret: None,
             pool: PoolUi::default(),
             tray: None,
@@ -3662,6 +3672,7 @@ impl PanelApp {
         let mut back = false;
         let mut pending: Option<UiAction> = None;
         let mut edit = self.provider_edit.clone();
+        let mut keys_form = self.provider_keys_form.clone();
         let mut edit_saved = false;
         let mut edit_cancelled = false;
         if self.snap.is_none() {
@@ -3678,6 +3689,15 @@ impl PanelApp {
             }
             return;
         };
+        if keys_form
+            .as_ref()
+            .map_or(true, |form| form.provider != provider.name)
+        {
+            keys_form = Some(ProviderKeysForm {
+                provider: provider.name.clone(),
+                add_text: String::new(),
+            });
+        }
         let book_reason = snap.unavailable_for("book");
         ui.horizontal(|ui| {
             if ui
@@ -3952,113 +3972,217 @@ impl PanelApp {
                 });
         });
         ui.add_space(10.0);
-        ui.columns(2, |cols| {
-            card(&mut cols[0], &p, |ui| {
-                section(
-                    ui,
-                    &p,
-                    tr(lang, "Ключи провайдера", "Provider keys"),
-                    tr(lang, "пул API-ключей", "API key pool"),
-                );
-                egui::Grid::new("provider-keys")
-                    .num_columns(6)
-                    .spacing([10.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        table_head(
-                            ui,
-                            &p,
-                            &[
-                                "ID",
-                                tr(lang, "Ключ", "Key"),
-                                tr(lang, "Запросы", "Reqs"),
-                                tr(lang, "Ошибки", "Errors"),
-                                tr(lang, "Последний", "Last used"),
-                                tr(lang, "Статус", "State"),
-                            ],
-                        );
-                        for key in &provider.keys {
-                            let id = truncate_text(&key.id, 12);
-                            ui.label(mono(&id, 10.5, p.text)).on_hover_text(&key.id);
-                            ui.label(mono(&key.masked, 10.5, p.dim));
-                            ui.label(
-                                RichText::new(compact_int(key.requests))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(p.dim),
-                            );
-                            ui.label(
-                                RichText::new(compact_int(key.errors))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(if key.errors > 0 { p.err } else { p.dim }),
-                            );
-                            let last = key
-                                .last_used_ms
-                                .map(|ts| format_age(snap.generated_at_ms, ts))
-                                .unwrap_or_else(|| "—".to_owned());
-                            ui.label(mono(&last, 10.5, p.dim));
-                            badge(
-                                ui,
-                                &p,
-                                if key.enabled {
-                                    tr(lang, "ON", "ON")
-                                } else {
-                                    tr(lang, "OFF", "OFF")
-                                },
-                                if key.enabled { p.ok } else { p.err },
-                            );
-                            ui.end_row();
-                        }
-                    });
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Ключи провайдера", "Provider keys"),
+                tr(
+                    lang,
+                    "пул API-ключей: ротация, дефолт и bulk-добавление",
+                    "API key pool: rotation, default and bulk add",
+                ),
+            );
+            let form = keys_form.get_or_insert_with(|| ProviderKeysForm {
+                provider: provider.name.clone(),
+                add_text: String::new(),
             });
-            card(&mut cols[1], &p, |ui| {
-                section(
-                    ui,
-                    &p,
-                    tr(lang, "Модели", "Models"),
-                    &format!(
-                        "{} {}",
-                        provider.models.len(),
-                        tr(lang, "доступно", "available")
-                    ),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for model in &provider.models {
-                        badge(ui, &p, model, p.accent);
+            egui::Grid::new("provider-keys")
+                .num_columns(7)
+                .spacing([10.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    table_head(
+                        ui,
+                        &p,
+                        &[
+                            tr(lang, "Ключ", "Key"),
+                            "ID",
+                            tr(lang, "Вкл", "On"),
+                            tr(lang, "Дефолт", "Default"),
+                            tr(lang, "Прокси", "Proxy"),
+                            tr(lang, "Запросы / ошибки", "Requests / errors"),
+                            tr(lang, "Последний", "Last used"),
+                        ],
+                    );
+                    for key in &provider.keys {
+                        ui.label(mono(&key.masked, 10.5, p.dim));
+                        let id = truncate_text(&key.id, 12);
+                        ui.label(mono(&id, 10.0, p.faint)).on_hover_text(&key.id);
+                        let mut enabled = key.enabled;
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut enabled))
+                            .on_hover_text(tr(
+                                lang,
+                                "включён в ротацию ключей",
+                                "included in key rotation",
+                            ))
+                            .changed()
+                        {
+                            pending = Some(UiAction::SetProviderKeyEnabled {
+                                provider: provider.name.clone(),
+                                key_id: key.id.clone(),
+                                enabled,
+                            });
+                        }
+                        let star = egui::Button::new(
+                            RichText::new(tr(lang, "дефолт", "default"))
+                                .size(10.0)
+                                .color(if key.default { p.warn } else { p.faint }),
+                        )
+                        .frame(false);
+                        if ui
+                            .add_enabled(key.enabled, star)
+                            .on_hover_text(tr(
+                                lang,
+                                "сделать ключом по умолчанию (пробуется первым)",
+                                "make this the default key (tried first)",
+                            ))
+                            .clicked()
+                        {
+                            pending = Some(UiAction::SetProviderKeyDefault {
+                                provider: provider.name.clone(),
+                                key_id: key.id.clone(),
+                            });
+                        }
+                        let mut proxy = key.proxy.clone();
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::singleline(&mut proxy)
+                                .desired_width(120.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(tr(lang, "не применяется", "not applied")),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "прокси на ключ не применяется этой сборкой; задайте прокси провайдера",
+                            "per-key proxy is not applied by this build; set the provider proxy",
+                        ));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                compact_int(key.requests),
+                                compact_int(key.errors)
+                            ))
+                            .size(10.5)
+                            .monospace()
+                            .color(if key.errors > 0 {
+                                p.err
+                            } else {
+                                p.dim
+                            }),
+                        );
+                        let last = key
+                            .last_used_ms
+                            .map(|ts| format_age(snap.generated_at_ms, ts))
+                            .unwrap_or_else(|| "—".to_owned());
+                        ui.label(mono(&last, 10.5, p.dim));
+                        ui.end_row();
                     }
-                    if provider.models.is_empty() {
-                        ui.label(RichText::new(tr(lang, "wildcard", "wildcard")).color(p.dim));
+                    if provider.keys.is_empty() {
+                        ui.label(tr(
+                            lang,
+                            "у провайдера нет API-ключей",
+                            "provider has no API keys",
+                        ));
+                        ui.end_row();
                     }
                 });
-                ui.add_space(10.0);
-                ui.label(RichText::new("EGRESS").size(9.5).color(p.faint));
-                ui.label(mono(&provider.egress, 12.0, p.text));
-                ui.add_space(10.0);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(tr(lang, "Добавить ключи", "Add keys"))
+                    .size(11.0)
+                    .color(p.dim),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut form.add_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(tr(
+                        lang,
+                        "sk-…: по одному в строке или через запятую",
+                        "sk-…: one per line or comma separated",
+                    )),
+            );
+            ui.horizontal(|ui| {
+                let parsed = parse_provider_keys(&form.add_text);
                 if ui
-                    .button(tr(lang, "Проверить провайдера", "Test provider"))
+                    .add_enabled(
+                        !parsed.is_empty(),
+                        egui::Button::new(tr(lang, "Добавить ключи", "Add keys")),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "ключи сохраняются в data_root и сразу попадают в ротацию",
+                        "keys persist in data_root and join rotation immediately",
+                    ))
                     .clicked()
                 {
-                    pending = Some(UiAction::TestProvider {
-                        name: provider.name.clone(),
+                    pending = Some(UiAction::AddProviderKeys {
+                        provider: provider.name.clone(),
+                        keys: parsed,
                     });
+                    form.add_text.clear();
                 }
-                let reload = ui.add_enabled(
-                    book_reason.is_none(),
-                    Button::new(tr(lang, "Перечитать книгу", "Reload book")),
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "выключенные ключи хранятся, но не используются",
+                        "disabled keys are kept but not used",
+                    ))
+                    .size(10.0)
+                    .color(p.faint),
                 );
-                if reload.clicked() {
-                    pending = Some(UiAction::ReloadBook);
+            });
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Модели", "Models"),
+                &format!(
+                    "{} {}",
+                    provider.models.len(),
+                    tr(lang, "доступно", "available")
+                ),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for model in &provider.models {
+                    badge(ui, &p, model, p.accent);
                 }
-                if let Some(reason) = book_reason {
-                    reload.on_hover_text(reason);
-                    ui.label(
-                        RichText::new(truncate_text(reason, 120))
-                            .size(10.0)
-                            .color(p.warn),
-                    );
+                if provider.models.is_empty() {
+                    ui.label(RichText::new(tr(lang, "wildcard", "wildcard")).color(p.dim));
                 }
             });
+            ui.add_space(10.0);
+            ui.label(RichText::new("EGRESS").size(9.5).color(p.faint));
+            ui.label(mono(&provider.egress, 12.0, p.text));
+            ui.add_space(10.0);
+            if ui
+                .button(tr(lang, "Проверить провайдера", "Test provider"))
+                .clicked()
+            {
+                pending = Some(UiAction::TestProvider {
+                    name: provider.name.clone(),
+                });
+            }
+            let reload = ui.add_enabled(
+                book_reason.is_none(),
+                Button::new(tr(lang, "Перечитать книгу", "Reload book")),
+            );
+            if reload.clicked() {
+                pending = Some(UiAction::ReloadBook);
+            }
+            if let Some(reason) = book_reason {
+                reload.on_hover_text(reason);
+                ui.label(
+                    RichText::new(truncate_text(reason, 120))
+                        .size(10.0)
+                        .color(p.warn),
+                );
+            }
         });
         ui.add_space(10.0);
         card(ui, &p, |ui| {
@@ -4093,6 +4217,7 @@ impl PanelApp {
         } else {
             edit
         };
+        self.provider_keys_form = keys_form;
         if let Some(action) = pending {
             self.dispatch_action(action);
         }
@@ -4173,6 +4298,19 @@ fn screen_key(screen: Screen) -> &'static str {
         Screen::Network => "screen-network",
         Screen::ProviderDetail => "screen-provider",
     }
+}
+
+/// Split the bulk-add box into keys: one per line or comma separated,
+/// trimmed and deduplicated. Empty input yields no action.
+fn parse_provider_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for raw in text.split([',', '\n', '\r']) {
+        let raw = raw.trim();
+        if !raw.is_empty() && !keys.iter().any(|key| key == raw) {
+            keys.push(raw.to_owned());
+        }
+    }
+    keys
 }
 
 fn truncate_text(text: &str, max: usize) -> String {

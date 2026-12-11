@@ -23,8 +23,9 @@ pub use front::{
 };
 pub use lane::{group64, parse_static_entries, BackendView, Lane, LaneSeed};
 pub use manager::{
-    now_ms, AcquireResult, BackendStat, LaneTemplate, Lease, PoolEvent, PoolHealth, PoolManager,
-    PoolOptions, PoolSnapshot, PoolStats, PoolStatus, ProxyLease, RedrawResult, RedrawSelector,
+    now_ms, update_state_file, AcquireResult, BackendStat, LaneTemplate, Lease, PoolEvent,
+    PoolHealth, PoolManager, PoolOptions, PoolSnapshot, PoolStats, PoolStatus, ProxyLease,
+    RedrawResult, RedrawSelector,
 };
 
 pub const CRATE: &str = "rr-pool";

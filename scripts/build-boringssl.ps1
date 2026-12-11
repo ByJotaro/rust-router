@@ -22,8 +22,8 @@ if (-not (Test-Path $ninja)) { throw 'ninja.exe not found' }
 
 $env:COMPILER_PATH = 'C:/msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/15.2.0'
 $env:PATH = "C:\msys64\ucrt64\lib\gcc\x86_64-w64-mingw32\15.2.0;C:\msys64\ucrt64\bin;$env:PATH"
-$env:TEMP = 'D:\rr-build-tmp'
-$env:TMP = 'D:\rr-build-tmp'
+$env:TEMP = 'D:\OMP_TMP\rr-build'
+$env:TMP = 'D:\OMP_TMP\rr-build'
 New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 
 & $cmake -S $link -B $build -G Ninja -DCMAKE_MAKE_PROGRAM="$ninja" `

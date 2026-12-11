@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
-$run = Join-Path (Join-Path $repo '.run') 'stand'
+$run = if ($env:RR_STAND_ROOT) { $env:RR_STAND_ROOT } else { 'D:\OMP_TMP\rust-router-stand' }
 
 function Read-PidFile([string]$name) {
     $path = Join-Path $run "$name.pid"
@@ -77,8 +77,8 @@ $binaries = @{
 if (-not $NoBuild) {
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     $env:CARGO_TARGET_DIR = $target
-    $env:TEMP = 'D:/rr-build-tmp'
-    $env:TMP = 'D:/rr-build-tmp'
+    $env:TEMP = 'D:/OMP_TMP/rr-build'
+    $env:TMP = 'D:/OMP_TMP/rr-build'
     New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
     $cargo = 'D:/Rust/cargo/bin/cargo.exe'
     if (-not (Test-Path -LiteralPath $cargo)) { $cargo = 'cargo' }

@@ -27,10 +27,12 @@ Measured evidence:
   key-share groups, and bodies; only random/session-id/keyshare payloads vary.
 - A real TLS 1.3 handshake through two independent live WARP lanes succeeded
   (AES_128_GCM, ALPN http/1.1) and reached Cloudflare's quota accounting.
-- Both live POSTs returned `429 FreeUsageLimitError` with `Retry-After` summing
-  exactly to UTC midnight — a per-lane/`/64` day budget, not a TLS refusal.
-  The missing positive control is one POST after 00:00 UTC on a lane with
-  remaining budget; that is the final acceptance step.
+- Earlier live POSTs on an exhausted prefix returned `429
+  FreeUsageLimitError` with `Retry-After` summing exactly to UTC midnight — a
+  per-lane/`/64` day budget, not a TLS refusal. A later stand run recorded
+  8/8 gate-probe 200s and 20/20 arouter 200s (`docs/WARP_STAND.md`), which is
+  the positive control; that run is a dev-machine observation and its raw
+  probe output was not retained in the repository.
 
 BoringSSL remains only a byte oracle/fallback. Fall back only if a measured
 failure appears under load; do not add FFI pre-emptively.

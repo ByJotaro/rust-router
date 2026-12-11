@@ -51,6 +51,18 @@ async fn chat(req: Request) -> Response {
         .map(str::to_string)
         .unwrap_or_else(|| mode_from_model(model));
 
+    if mode == "429" {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(CONTENT_TYPE, "application/json")
+            .header("retry-after", "30")
+            .body(Body::from(
+                json!({"error": {"type": "rate_limit_error", "message": "mock free usage limit reached"}})
+                    .to_string(),
+            ))
+            .unwrap();
+    }
+
     if mode == "redirect" && !query.contains("redirected=1") {
         return Response::builder()
             .status(StatusCode::TEMPORARY_REDIRECT)
@@ -75,7 +87,9 @@ async fn chat(req: Request) -> Response {
 
 fn mode_from_model(model: &str) -> String {
     let m = model.to_lowercase();
-    if m.contains("redirect") {
+    if m.contains("429") {
+        "429".into()
+    } else if m.contains("redirect") {
         "redirect".into()
     } else if m.contains("invent") {
         "invent".into()

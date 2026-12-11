@@ -26,11 +26,12 @@ ports are still planned.
 | Area | Current Rust state | Evidence |
 |---|---|---|
 | MASQUE / mihomo dataplane | `wrouter` carries WARP lanes in-process; MASQUE and mihomo-backed paths are not ported | `crates/warp/`, `bins/wrouter/src/warp_driver.rs`, `README.md` |
-| arouter book reload | No reloadable book store; action returns `book unavailable` | `crates/gateway/src/ui_api.rs:1388` |
-| arouter per-key cost budget | Token/request quotas are persisted and enforced; `budget_cents` is accepted but not enforced | `crates/control/src/quota.rs`, `crates/gateway/src/ui_api.rs` quota action |
-| Go admin/UI breadth | The frozen panel surface is snapshot/events/actions; individual Go admin endpoints are not all represented | `crates/gateway/src/ui_api.rs`, `docs/CONTRACTS.md` |
-| Panel tray/autostart and full edit surfaces | The egui shell, demo/headless/live snapshot client exists; provider edit/delete and key create/quota/revoke are wired, tray/autostart and reasoning/key-rotation editors are pending | `bins/panel/src/main.rs`, `crates/ui/src/app.rs` |
-| Live migration | No production cutover is executable; `wrouter` cannot replace the live WARP daemon yet | `docs/RUNBOOK.md` section 7 |
+| arouter book reload | No file-backed live book; `/admin/reload-book` answers `{"reloaded":false,"lanes":null}` and points at wrouter redraw; panel action returns `book unavailable` | `crates/gateway/src/server.rs` (`admin_reload_book`), `crates/gateway/src/ui_api.rs:1553-1555` |
+| Go admin/UI breadth | `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` and `/admin/bypass*` (honest 501) exist; the frozen Go UI route table is not implemented — only snapshot/events/actions | `crates/gateway/src/server.rs`, `crates/gateway/src/ui_api.rs:813-817`, `docs/CONTRACTS.md` |
+| Panel provider-key and config editing | Provider detail edits base URL/models/transport/proxy; key create/quota/revoke and tray/autostart exist. Add-provider, add/enable/default/proxy provider keys, model sync, combos/usage, and the core config editor are pending | `crates/ui/src/app.rs`, `crates/gateway/src/ui_api.rs` |
+| Gateway routing policy | Aliases/fallbacks/breaker/lockout are being ported; until the routing agent's change lands, only explicit pins, wildcards and whole-id precedence resolve | `crates/gateway/src/router.rs` |
+| Request-log telemetry detail | Rust records attempts, proxy and status; `waited_ms` is 0, `retry_ms` is total turn time, and account/lane/group64 fields are empty | `crates/gateway/src/store_ledger.rs` |
+| Live migration | Windows cutover/rollback scripts exist (`-StopLegacy -TakeOver`), but there is no rehearsal artifact; the Linux launcher does not neutralize systemd/guards and is not a supported cutover path | `scripts/start-rust-stack.ps1`, `scripts/start-rust-stack.sh`, `scripts/rollback-go-stack.ps1` |
 
 ## Rules for updating this file
 

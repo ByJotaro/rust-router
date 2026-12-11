@@ -507,9 +507,11 @@ later heartbeat/release is reported in `unknown`, not an error.
  "data":{"id":"b0","public_ip":"104.28.1.2"}}
 ```
 
-Kinds: `backend.up`, `backend.down`, `backend.starting`, `pool.rotated`,
-`pool.epoch`. `data` is omitted when empty. `seq` is monotonic per process;
-`at` is unix seconds.
+Kinds: `backend.up`, `backend.down`, `backend.starting`, `backend.restarted`,
+`pool.rotated`, `pool.epoch`. `data` is omitted when empty. Current Rust
+events carry `{"backend","from","to","ip"}` (plus `id`/`public_ip` once the
+compatibility alias lands); consumers should accept extra fields. `seq` is
+monotonic per process; `at` is unix seconds.
 
 ### 2.2 Semantics
 
@@ -553,7 +555,14 @@ Purpose: replace the Go Wails bindings with plain HTTP + SSE so the egui panel
 never links WebView2. `GET` responses are snapshots; `POST`/`PUT`/`DELETE`
 actions are idempotent per section 0.5.
 
-### 3.1 Route table
+### 3.1 Route table (target vs implemented)
+
+The table below is the Go-compatibility target. The current Rust panel uses a
+narrower, implemented surface: `GET /api/v1/ui/snapshot`, SSE
+`GET /api/v1/ui/events`, `POST /api/v1/ui/actions`, and `GET /healthz`.
+Everything not listed in that sentence is **not yet served by the Rust
+gateway**, even though it remains in this target table. The Go-compatible
+`/admin/*` routes are listed in section 3.6 with their current Rust answers.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
@@ -936,16 +945,17 @@ compatibility surface:
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/admin/pool` | `{"pool":object,"recent_calls":[object]}`; `pool` is provider→diagnostic (`provider`, `egresses`, `hard_bad`, `budget_low`, `soft_budget`, `window_samples`, `global_burn_until`, `rows`), extensible |
-| POST | `/admin/pool/rotate?provider=` | `{"rotated":bool,"provider":string}` |
-| POST | `/admin/reload-book` | `{"reloaded":bool,"lanes":int}` |
-| GET | `/admin/bypass` | `{"active":object,"catalog":object,"template":object,"state"?:object}` |
-| POST | `/admin/bypass/run?fresh=&model=&all=&base=&current=` | sweep state object |
-| POST | `/admin/bypass/apply` | `{"id":string}` body → active object |
-| POST | `/admin/bypass/reset` | active object |
+| GET | `/admin/pool` | Rust: `{"pool":<wrouter /api/v1/pool body>,"recent_calls":[]}`; Go's per-egress window diagnostic is not ported |
+| POST | `/admin/pool/rotate?provider=` | `{"rotated":bool,"provider":string}` (real wrouter rotate) |
+| POST | `/admin/reload-book` | `{"reloaded":false,"lanes":null,"detail":...}`; no file-backed book in Rust |
+| GET | `/admin/bypass` | Rust: `501 {"error":{"code":"not_implemented",...}}` |
+| POST | `/admin/bypass/run?fresh=&model=&all=&base=&current=` | Rust: `501` |
+| POST | `/admin/bypass/apply` | Rust: `501` |
+| POST | `/admin/bypass/reset` | Rust: `501` |
 
 Admin endpoints require the admin token; a virtual key is `403 FORBIDDEN`.
-The UI mirrors them at `/api/v1/ui/bypass*` and `/api/v1/ui/pool*`.
+The Rust panel does not yet mirror `/api/v1/ui/bypass*` or the full pool route
+set; its pool controls go through the wrouter API client.
 
 ### 3.7 arouter OpenAI data plane (unchanged)
 
@@ -1007,10 +1017,12 @@ handlers keep their own v1 error strings when called directly.
 | DELETE | `/api/v1/ui/accounts/{id}` | - | `{"deleted":string}` |
 | GET | `/api/v1/ui/leases/events?since=0` | - | SSE (4.2) |
 
-`swap-ip` cycles to the next registered account and is the GUI's manual
-"change my IP" action; it is not a pool rotation and does not re-handshake a
-pool slot (use `pool/redraw` for that). `autostart` toggles the HKCU Run entry
-on Windows and is a no-op/`409` where unsupported.
+`swap-ip` cycles to the next registered account, makes it active and redraws
+every lane managed by that account; the lane redraw is what actually changes
+the public IP. A swap with no alternative account, or a redraw that fails
+while the account switch succeeded, is reported as `409` (never a silent
+success). `pool/redraw` remains the single-slot form. `autostart` toggles the
+HKCU Run entry on Windows and is a no-op/`409` where unsupported.
 
 The UI aliases are implemented by calling the same service methods as v1/v2;
 they must not duplicate pool logic. `GET /api/v1/ui/leases` is v2's live lease

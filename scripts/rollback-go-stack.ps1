@@ -22,7 +22,8 @@ function Listening([int]$port) {
 }
 
 if (-not $KeepRust) {
-    $roots = @('D:\rust-router')
+    $runtimeRoot = if ($env:RR_HOME) { $env:RR_HOME } else { 'D:\rust-router' }
+    $roots = @($runtimeRoot, 'D:\rust-router') | Select-Object -Unique
     $targets = Get-CimInstance Win32_Process |
         Where-Object {
             $cmd = [string]$_.CommandLine
@@ -72,7 +73,7 @@ if (Test-Path -LiteralPath $takeoverFile) {
 $warpExe = Join-Path $env:LOCALAPPDATA 'warp-router\warp-router.exe'
 $arExe = Join-Path $env:LOCALAPPDATA 'ai-router\ai-router.exe'
 $arCfg = Join-Path $env:LOCALAPPDATA 'ai-router\config.yaml'
-$logs = 'D:\rust-router\logs'
+$logs = Join-Path $runtimeHome 'logs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
 $env:STORAGE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')

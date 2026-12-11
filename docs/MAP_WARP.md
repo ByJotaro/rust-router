@@ -379,7 +379,7 @@ Port decision: absorb the ladder into `crates/gate`/`crates/pool` as native Rust
 $env:CARGO_HOME='D:/Rust/cargo'
 $env:RUSTUP_HOME='D:/Rust/rustup'
 $env:PATH='D:/Rust/cargo/bin;C:/msys64/ucrt64/bin;' + $env:PATH
-$env:TEMP='D:/rr-build-tmp'; $env:TMP='D:/rr-build-tmp'
+$env:TEMP='D:/OMP_TMP/rr-build'; $env:TMP='D:/OMP_TMP/rr-build'
 $env:CARGO_TARGET_DIR='D:/rr-target-coderpool'
 cargo check --workspace
 cargo test -p rr-pool

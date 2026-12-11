@@ -31,6 +31,7 @@ struct Args {
     pool_url: Option<String>,
     pool_token: Option<String>,
     migrate_go_state: Option<PathBuf>,
+    allow_live_ports: bool,
 }
 
 impl Default for Args {
@@ -50,6 +51,7 @@ impl Default for Args {
             pool_url: None,
             pool_token: None,
             migrate_go_state: None,
+            allow_live_ports: false,
         }
     }
 }
@@ -72,6 +74,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--ledger" => args.ledger = Some(next_value(&mut it, "--ledger")?),
             "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
             "--pool-token" => args.pool_token = Some(next_value(&mut it, "--pool-token")?),
+            "--allow-live-ports" => args.allow_live_ports = true,
             "--migrate-go-state" => {
                 args.migrate_go_state =
                     Some(PathBuf::from(next_value(&mut it, "--migrate-go-state")?))
@@ -96,7 +99,7 @@ fn usage() -> &'static str {
      [--mock] [--no-mock] [--mock-listen 127.0.0.1:19100] \
      [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
      [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN] \
-     [--migrate-go-state /path/to/state.db]"
+     [--migrate-go-state /path/to/state.db] [--allow-live-ports]"
 }
 
 fn print_usage() {
@@ -278,11 +281,24 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let allow_live = args.allow_live_ports
+        || matches!(
+            std::env::var("AROUTER_ALLOW_LIVE_PORTS")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
     let listen = cfg
         .listen
         .clone()
         .unwrap_or_else(|| "127.0.0.1:19001".to_string());
     let ui_listen = cfg.ui_listen.clone();
+    ensure_not_live_port(&listen, allow_live)?;
+    if let Some(addr) = &ui_listen {
+        ensure_not_live_port(addr, allow_live)?;
+    }
     let ui_token = cfg
         .ui_token
         .clone()
@@ -326,6 +342,40 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("serve on {listen}"))
 }
 
+/// The live stack ports are off-limits unless the operator opts in. A test,
+/// parity probe or agent stand that forgets its test port must fail before it
+/// can disturb the live router (docs/PORTS.md).
+fn ensure_not_live_port(listen: &str, allow_live: bool) -> anyhow::Result<()> {
+    if allow_live {
+        return Ok(());
+    }
+    let addr = listen
+        .parse::<std::net::SocketAddr>()
+        .with_context(|| format!("invalid listen address {listen:?}"))?;
+    let allow_lan = matches!(
+        std::env::var("AROUTER_ALLOW_LAN")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if !allow_lan && !addr.ip().is_loopback() {
+        bail!("refusing non-loopback bind {listen}; set AROUTER_ALLOW_LAN=1 to opt in");
+    }
+    let port = addr.port();
+    let forbidden = matches!(port, 9001 | 9002 | 8787 | 17890 | 1080 | 8118)
+        || (8750..=8769).contains(&port)
+        || (8250..=8269).contains(&port)
+        || (8060..=9000).contains(&port);
+    if forbidden {
+        bail!(
+            "refusing live port {port}; pass --allow-live-ports (or AROUTER_ALLOW_LIVE_PORTS=1) to opt in"
+        );
+    }
+    Ok(())
+}
+
 /// Per-process admin token for the local panel. Not a cryptographic secret:
 /// it keeps accidental cross-process access out on a loopback-only listener.
 fn random_token() -> String {
@@ -337,4 +387,19 @@ fn random_token() -> String {
         std::process::exit(1);
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod live_port_guard_tests {
+    use super::ensure_not_live_port;
+
+    #[test]
+    fn live_ports_need_the_opt_in() {
+        assert!(ensure_not_live_port("127.0.0.1:9001", false).is_err());
+        assert!(ensure_not_live_port("127.0.0.1:9002", false).is_err());
+        assert!(ensure_not_live_port("127.0.0.1:8787", false).is_err());
+        assert!(ensure_not_live_port("127.0.0.1:9001", true).is_ok());
+        assert!(ensure_not_live_port("127.0.0.1:19001", false).is_ok());
+        assert!(ensure_not_live_port("0.0.0.0:19001", false).is_err());
+    }
 }

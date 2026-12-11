@@ -22,7 +22,7 @@ if ($Restart) {
 $repo = Split-Path $PSScriptRoot -Parent
 $release = if ($env:RR_RELEASE_DIR) { $env:RR_RELEASE_DIR } else { Join-Path $repo 'target\release' }
 if (-not (Test-Path (Join-Path $release 'wrouter.exe'))) {
-    $candidate = 'D:\rr-target-main\release'
+    $candidate = 'D:\OMP_TMP\rr-target-main\release'
     if (Test-Path (Join-Path $candidate 'wrouter.exe')) { $release = $candidate }
 }
 $wrouter = Join-Path $release 'wrouter.exe'
@@ -168,7 +168,7 @@ if ($WhatIf) {
     return
 }
 
-$listeners = @(8787, 9001) | ForEach-Object {
+$listeners = @(8787, 9001, 9002, 1080, 8118) | ForEach-Object {
     Get-NetTCPConnection -State Listen -LocalPort $_ -ErrorAction SilentlyContinue
 } | Where-Object { $_ }
 if ($listeners) {
@@ -208,6 +208,7 @@ for ($i = 0; $i -lt 180; $i++) {
 }
 if (-not $poolSettled) { Write-Warning "pool still has starting lanes after 180s; starting the gateway anyway" }
 
+$env:AROUTER_ALLOW_LIVE_PORTS = '1'
 $env:AROUTER_UI_TOKEN = $adminToken
 $env:AROUTER_ADMIN_TOKEN = $adminToken
 Start-Process -FilePath $arouter -WindowStyle Hidden `

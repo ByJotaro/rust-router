@@ -60,7 +60,8 @@ version hit exactly that and was corrected.
 ## Verified result
 
 All numbers below were measured on this machine with the WARP account directory
-from the existing stand, at `2026-12-11 02:50–03:15` local time.
+from the existing stand, at `2026-12-11 02:50–03:15` local time. They are
+developer observations; the raw probe logs were not retained in the repo.
 
 | Check | Result |
 |---|---|

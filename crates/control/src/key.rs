@@ -150,6 +150,12 @@ pub struct KeyRecord {
     /// Daily budgets and concurrency cap.
     #[serde(default)]
     pub quota: QuotaLimits,
+    /// Lifetime spend cap in USD cents. Zero means unlimited (Go `budget_usd`).
+    #[serde(default)]
+    pub budget_cents: i64,
+    /// Lifetime spend charged to this key, USD cents.
+    #[serde(default)]
+    pub spent_cents: i64,
     /// Exclude this key's requests from detailed logging (Go `no_log`).
     #[serde(default)]
     pub no_log: bool,
@@ -198,6 +204,8 @@ pub struct NewKey {
     pub expires_at: Option<i64>,
     /// Daily budgets.
     pub quota: QuotaLimits,
+    /// Lifetime spend cap in USD cents (zero = unlimited).
+    pub budget_cents: i64,
     /// Request-log exclusion.
     pub no_log: bool,
 }
@@ -211,6 +219,7 @@ impl Default for NewKey {
             models: Vec::new(),
             expires_at: None,
             quota: QuotaLimits::default(),
+            budget_cents: 0,
             no_log: false,
         }
     }
@@ -292,6 +301,14 @@ pub enum KeyAuthError {
         /// Requested model.
         model: String,
     },
+    /// Lifetime spend cap reached.
+    #[error("API key spend budget exhausted: used {used} of {limit} cents")]
+    Budget {
+        /// Configured cap, USD cents.
+        limit: i64,
+        /// Spend already charged, USD cents.
+        used: i64,
+    },
     /// Persistence failure; treat as `500`, never as a bad key.
     #[error(transparent)]
     Control(#[from] ControlError),
@@ -303,6 +320,7 @@ impl KeyAuthError {
         match self {
             Self::Missing | Self::Unknown | Self::Disabled | Self::Expired => 401,
             Self::Scope { .. } | Self::Model { .. } => 403,
+            Self::Budget { .. } => 429,
             Self::Control(_) => 500,
         }
     }
@@ -310,6 +328,7 @@ impl KeyAuthError {
     /// OpenAI error `type`.
     pub fn error_type(&self) -> &'static str {
         match self {
+            Self::Budget { .. } => "rate_limit_error",
             Self::Control(_) => "server_error",
             _ => "invalid_request_error",
         }
@@ -320,6 +339,7 @@ impl KeyAuthError {
         match self {
             Self::Missing | Self::Unknown | Self::Disabled | Self::Expired => "unauthorized",
             Self::Scope { .. } | Self::Model { .. } => "forbidden",
+            Self::Budget { .. } => "rate_limit",
             Self::Control(_) => "internal_error",
         }
     }
@@ -383,6 +403,12 @@ impl KeyService {
         if record.is_expired(self.clock.now_ms()) {
             return Err(KeyAuthError::Expired);
         }
+        if record.budget_cents > 0 && record.spent_cents >= record.budget_cents {
+            return Err(KeyAuthError::Budget {
+                limit: record.budget_cents,
+                used: record.spent_cents,
+            });
+        }
         if !record.allows_scope(scope) {
             return Err(KeyAuthError::Scope { required: scope });
         }
@@ -438,6 +464,8 @@ impl KeyService {
             expires_at: spec.expires_at,
             created_at: now_s,
             quota: spec.quota,
+            budget_cents: spec.budget_cents.max(0),
+            spent_cents: 0,
             no_log: spec.no_log,
         })
     }

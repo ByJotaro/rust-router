@@ -16,8 +16,20 @@ import json
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+LIVE_PORTS = {9001, 9002, 8787, 17890, 1080, 8118}
+
+
+def refuse_live(url: str) -> None:
+    port = urllib.parse.urlsplit(url).port
+    if port is None:
+        return
+    if port in LIVE_PORTS or 8750 <= port <= 8769 or 8250 <= port <= 8269:
+        raise SystemExit(f"refusing live port {port}; use a test gateway (docs/PORTS.md)")
 
 
 def post(url: str, token: str, body: dict, timeout: float):
@@ -94,6 +106,7 @@ def main() -> int:
     parser.add_argument("--streams", type=int, default=16)
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
+    refuse_live(args.base)
 
     started = time.time()
     failures: list[str] = []
