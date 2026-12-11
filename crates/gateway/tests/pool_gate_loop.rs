@@ -28,9 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use rr_gate::transport::PlainTcp;
 use rr_gate::GateClient;
-use rr_gateway::{
-    Config, Gateway, MemoryLedger, PoolClient, ProviderConfig, Router, StoreLedger,
-};
+use rr_gateway::{Config, Gateway, MemoryLedger, PoolClient, ProviderConfig, Router, StoreLedger};
 
 const POOL_TOKEN: &str = "test-token";
 const PROVIDER_KEY: &str = "sk-secret-gate-test";
@@ -44,9 +42,7 @@ struct PoolMock {
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
-    headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
         == Some(&format!("Bearer {POOL_TOKEN}"))
 }
 
@@ -278,7 +274,8 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
     let gateway = Gateway::new_with_router(cfg, ledger.clone(), None, router);
     let gateway_addr = spawn_app(gateway.app()).await;
 
-    let body = br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
     let (status, response) = post_chat(gateway_addr, body).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
     assert!(String::from_utf8_lossy(&response).contains("\"content\":\"ok\""));
@@ -344,7 +341,8 @@ async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
     let store = Arc::new(StoreLedger::open(&db).unwrap());
     let gateway = Gateway::new_with_store(cfg.clone(), store.clone(), Some(store.clone()));
     let gateway_addr = spawn_app(gateway.app()).await;
-    let body = br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let body =
+        br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
     let (status, response) = post_chat(gateway_addr, body).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
 
@@ -358,7 +356,11 @@ async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
         "gateway log rows persisted as events"
     );
 
-    let restarted = Gateway::new_with_store(cfg, Arc::new(rr_gateway::NoopLedger), Some(reopened.clone()));
+    let restarted = Gateway::new_with_store(
+        cfg,
+        Arc::new(rr_gateway::NoopLedger),
+        Some(reopened.clone()),
+    );
     let snapshot = restarted.snapshot();
     assert_eq!(snapshot.gateway.requests_total, 1);
     assert!(snapshot.gateway.tokens_in > 0);
@@ -386,7 +388,8 @@ async fn no_pool_keeps_direct_provider_behaviour() {
     let ledger = Arc::new(MemoryLedger::new());
     let gateway = Gateway::new(cfg, ledger);
     let addr = spawn_app(gateway.app()).await;
-    let body = br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let body =
+        br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
     let (status, response) = post_chat(addr, body).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
     let snap = gateway.snapshot();
@@ -407,35 +410,41 @@ async fn pool_refresh_reads_lanes_from_v2_snapshot() {
     });
     let pool_addr = spawn_app(
         AxumRouter::new()
-            .route("/api/v2/pool/snapshot", axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
-                axum::Json(json!({
-                    "epoch": 1,
-                    "enabled": true,
-                    "state": "running",
-                    "size": 2,
-                    "up": 1,
-                    "unique_groups": 1,
-                    "lanes": [{
-                        "id": "lane-1",
-                        "proxy": st.lane1,
-                        "public_ip": "10.0.0.1",
-                        "group64": "10.0.0.0/64",
-                        "state": "up",
-                        "score": 1.0,
-                        "last_ok_ms": 7,
-                        "last_error": null
-                    }]
-                }))
-            }))
-            .route("/api/v1/pool/stats", axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
-                let _ = st;
-                axum::Json(json!({
-                    "acquire_ok": 9,
-                    "acquire_fail": 1,
-                    "rotate_total": 3,
-                    "backends": [{"id": "lane-1", "requests": 42}]
-                }))
-            }))
+            .route(
+                "/api/v2/pool/snapshot",
+                axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
+                    axum::Json(json!({
+                        "epoch": 1,
+                        "enabled": true,
+                        "state": "running",
+                        "size": 2,
+                        "up": 1,
+                        "unique_groups": 1,
+                        "lanes": [{
+                            "id": "lane-1",
+                            "proxy": st.lane1,
+                            "public_ip": "10.0.0.1",
+                            "group64": "10.0.0.0/64",
+                            "state": "up",
+                            "score": 1.0,
+                            "last_ok_ms": 7,
+                            "last_error": null
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/pool/stats",
+                axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
+                    let _ = st;
+                    axum::Json(json!({
+                        "acquire_ok": 9,
+                        "acquire_fail": 1,
+                        "rotate_total": 3,
+                        "backends": [{"id": "lane-1", "requests": 42}]
+                    }))
+                }),
+            )
             .with_state(pool_state),
     )
     .await;

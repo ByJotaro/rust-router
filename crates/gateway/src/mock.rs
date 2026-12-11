@@ -23,7 +23,10 @@ use tokio::sync::mpsc;
 pub fn mock_app() -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/models", get(|| async { json!({"object":"list","data":[]}).to_string() }))
+        .route(
+            "/v1/models",
+            get(|| async { json!({"object":"list","data":[]}).to_string() }),
+        )
         .route("/v1/chat/completions", post(chat))
 }
 
@@ -140,9 +143,7 @@ fn non_stream_body(mode: &str, tool: &str, model: &str) -> Value {
 
 fn stream_events(mode: &str, tool: &str) -> Vec<String> {
     let mut out = Vec::new();
-    out.push(
-        json!({"choices": [{"index": 0, "delta": {"role": "assistant"}}]}).to_string(),
-    );
+    out.push(json!({"choices": [{"index": 0, "delta": {"role": "assistant"}}]}).to_string());
     match mode {
         "tools" | "split" | "invent" => {
             let args = "{\"command\":\"echo MOCK_OK\"}";

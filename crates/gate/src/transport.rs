@@ -13,7 +13,7 @@ use std::future::Future;
 use std::io;
 use std::io::{Read, Write};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -142,7 +142,18 @@ impl ShapedRustlsTransport {
     }
 }
 
+/// Install the process-wide rustls provider. shaped-rustls enables aws-lc-rs
+/// but does not pick a default; without this, the first `ClientConfig::builder`
+/// panics in tests and in any process that constructs one directly.
+pub(crate) fn ensure_crypto_provider() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 pub(crate) fn default_config() -> io::Result<ClientConfig> {
+    ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut config = ClientConfig::builder()

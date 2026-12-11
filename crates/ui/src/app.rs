@@ -18,9 +18,9 @@ use crate::api::{ApiError, ApiMode, EventStream, UiApi};
 use crate::demo::DemoApi;
 use crate::i18n::{tr, Lang};
 use crate::model::{
-    compact_int, format_age, format_clock_ms, money, ActionResult, KeyState, KeyView,
-    LevelFilter, LogEntry, LogLevel, PanelSnapshot, ProviderState, ProviderView, RequestRow,
-    UiAction, UiEvent, UiStatus, UsageEvent,
+    compact_int, format_age, format_clock_ms, money, ActionResult, KeyState, KeyView, LevelFilter,
+    LogEntry, LogLevel, PanelSnapshot, ProviderState, ProviderView, RequestRow, UiAction, UiEvent,
+    UiStatus, UsageEvent,
 };
 use crate::session::{ConnectionState, LiveMsg, RemoteSession};
 use crate::sparkline::Sparkline;
@@ -157,7 +157,7 @@ enum Task {
 }
 
 enum TaskDone {
-    Snapshot(Result<PanelSnapshot, ApiError>),
+    Snapshot(Result<Box<PanelSnapshot>, ApiError>),
     Action(UiAction, Result<ActionResult, ApiError>),
 }
 
@@ -401,7 +401,7 @@ impl PanelApp {
             .name("rr-ui-task".into())
             .spawn(move || {
                 let done = match task {
-                    Task::Snapshot => TaskDone::Snapshot(api.snapshot()),
+                    Task::Snapshot => TaskDone::Snapshot(api.snapshot().map(Box::new)),
                     Task::Action(action) => {
                         let result = api.action(&action);
                         TaskDone::Action(action, result)
@@ -466,14 +466,10 @@ impl PanelApp {
     }
 
     fn poll_tasks(&mut self) {
-        loop {
-            let done = match self.task_rx.try_recv() {
-                Ok(done) => done,
-                Err(_) => break,
-            };
+        while let Ok(done) = self.task_rx.try_recv() {
             self.busy = None;
             match done {
-                TaskDone::Snapshot(Ok(snap)) => self.apply_snapshot(snap),
+                TaskDone::Snapshot(Ok(snap)) => self.apply_snapshot(*snap),
                 TaskDone::Snapshot(Err(err)) => {
                     self.error = Some(format!("snapshot: {}", err.message));
                     self.last_refresh = Instant::now();
@@ -773,17 +769,18 @@ impl PanelApp {
                                 "token missing"
                             })
                             .size(10.5)
-                            .color(if token_configured { p.dim } else { p.err }),
+                            .color(if token_configured {
+                                p.dim
+                            } else {
+                                p.err
+                            }),
                         );
                     }
                     ui.label(RichText::new("·").size(10.5).color(p.faint));
                     ui.label(
-                        RichText::new(format!(
-                            "snapshot {}",
-                            age_label(snapshot_age)
-                        ))
-                        .size(10.5)
-                        .color(if snapshot_age.is_some() { p.dim } else { p.err }),
+                        RichText::new(format!("snapshot {}", age_label(snapshot_age)))
+                            .size(10.5)
+                            .color(if snapshot_age.is_some() { p.dim } else { p.err }),
                     );
                     if mode == ApiMode::Live {
                         ui.label(RichText::new("·").size(10.5).color(p.faint));
@@ -904,12 +901,11 @@ impl PanelApp {
         self.poll_events();
         self.poll_remote(&ctx);
 
-        if self.auto_refresh {
-            if self.busy.is_none()
-                && self.last_refresh.elapsed() >= Duration::from_secs(self.prefs.refresh_s.max(1))
-            {
-                self.spawn(Task::Snapshot);
-            }
+        if self.auto_refresh
+            && self.busy.is_none()
+            && self.last_refresh.elapsed() >= Duration::from_secs(self.prefs.refresh_s.max(1))
+        {
+            self.spawn(Task::Snapshot);
         }
         if matches!(self.backend, Backend::Remote(_)) {
             // Keep connection age/retry indicators live even when no events
@@ -986,7 +982,10 @@ impl PanelApp {
             let spend_sub = if let Some(reason) = cost_reason {
                 truncate_text(reason, 74)
             } else {
-                format!("{} err / 5m · p95 {} ms", gate.errors_5m, gate.latency_p95_ms)
+                format!(
+                    "{} err / 5m · p95 {} ms",
+                    gate.errors_5m, gate.latency_p95_ms
+                )
             };
             let pool_value = if pool_reason.is_some() && pool.total == 0 {
                 "n/a".to_owned()
@@ -997,10 +996,16 @@ impl PanelApp {
                 if pool.total == 0 {
                     truncate_text(reason, 74)
                 } else {
-                    format!("{} unique /64 · rot {}", pool.unique_groups, pool.rotate_total)
+                    format!(
+                        "{} unique /64 · rot {}",
+                        pool.unique_groups, pool.rotate_total
+                    )
                 }
             } else {
-                format!("{} unique /64 · rot {}", pool.unique_groups, pool.rotate_total)
+                format!(
+                    "{} unique /64 · rot {}",
+                    pool.unique_groups, pool.rotate_total
+                )
             };
             ui.columns(4, |cols| {
                 kpi(
@@ -1033,7 +1038,11 @@ impl PanelApp {
                     tr(lang, "Расход", "Spend"),
                     &spend_value,
                     &spend_sub,
-                    if cost_reason.is_some() { p.faint } else { p.warn },
+                    if cost_reason.is_some() {
+                        p.faint
+                    } else {
+                        p.warn
+                    },
                 );
                 kpi(
                     &mut cols[3],
@@ -1151,7 +1160,11 @@ impl PanelApp {
                     ui,
                     &p,
                     tr(lang, "Последние запросы", "Recent requests"),
-                    tr(lang, "строки из журнала запросов", "rows from the request journal"),
+                    tr(
+                        lang,
+                        "строки из журнала запросов",
+                        "rows from the request journal",
+                    ),
                 );
                 if snap.requests.is_empty() {
                     let message = if snap.gateway.requests_total > 0 {
@@ -1207,7 +1220,11 @@ impl PanelApp {
                 }
                 if let Some(reason) = book_reason {
                     response.on_hover_text(reason);
-                    ui.label(RichText::new(truncate_text(reason, 120)).size(10.0).color(p.warn));
+                    ui.label(
+                        RichText::new(truncate_text(reason, 120))
+                            .size(10.0)
+                            .color(p.warn),
+                    );
                 }
                 if ui
                     .button(tr(lang, "Открыть журналы", "Open logs"))
@@ -1252,10 +1269,18 @@ impl PanelApp {
             );
             ui.add_space(8.0);
             if let Some(reason) = usage_reason {
-                ui.label(RichText::new(truncate_text(reason, 180)).size(10.5).color(p.warn));
+                ui.label(
+                    RichText::new(truncate_text(reason, 180))
+                        .size(10.5)
+                        .color(p.warn),
+                );
             }
             if let Some(reason) = quota_reason {
-                ui.label(RichText::new(truncate_text(reason, 180)).size(10.5).color(p.warn));
+                ui.label(
+                    RichText::new(truncate_text(reason, 180))
+                        .size(10.5)
+                        .color(p.warn),
+                );
             }
             let active = snap.keys.iter().filter(|k| !k.revoked).count();
             let revoked = snap.keys.iter().filter(|k| k.revoked).count();
@@ -1406,7 +1431,13 @@ impl PanelApp {
                                                 .monospace()
                                                 .color(p.text),
                                             );
-                                            bar(ui, &p, key.budget_frac(), budget_color(&p, key), 90.0);
+                                            bar(
+                                                ui,
+                                                &p,
+                                                key.budget_frac(),
+                                                budget_color(&p, key),
+                                                90.0,
+                                            );
                                         });
                                     } else {
                                         for _ in 0..3 {
@@ -1431,11 +1462,9 @@ impl PanelApp {
                                                     RichText::new(tr(lang, "Квота", "Quota"))
                                                         .size(11.0),
                                                 )
-                                                .on_hover_text(
-                                                    quota_reason.unwrap_or(
-                                                        "set virtual-key token/request/budget limits",
-                                                    ),
-                                                )
+                                                .on_hover_text(quota_reason.unwrap_or(
+                                                    "set virtual-key token/request/budget limits",
+                                                ))
                                                 .clicked()
                                             {
                                                 open_quota = Some(key.clone());
@@ -1497,15 +1526,16 @@ impl PanelApp {
                             ui.end_row();
                         });
                     if let Some(reason) = &quota_reason {
-                        ui.label(RichText::new(truncate_text(reason, 120)).size(10.5).color(p.warn));
+                        ui.label(
+                            RichText::new(truncate_text(reason, 120))
+                                .size(10.5)
+                                .color(p.warn),
+                        );
                     }
                     ui.horizontal(|ui| {
                         let can_apply = quota_reason.is_none();
                         if ui
-                            .add_enabled(
-                                can_apply,
-                                Button::new(tr(lang, "Применить", "Apply")),
-                            )
+                            .add_enabled(can_apply, Button::new(tr(lang, "Применить", "Apply")))
                             .clicked()
                         {
                             apply_quota = true;
@@ -1556,18 +1586,40 @@ impl PanelApp {
             );
             if let Some(reason) = pool_reason {
                 ui.add_space(6.0);
-                ui.label(RichText::new(truncate_text(reason, 180)).size(11.0).color(p.warn));
+                ui.label(
+                    RichText::new(truncate_text(reason, 180))
+                        .size(11.0)
+                        .color(p.warn),
+                );
             }
             ui.add_space(8.0);
             let available = pool_reason.is_none();
-            let up_value = if available { format!("{}/{}", pool.up, pool.total) } else { "n/a".to_owned() };
-            let group_value = if available { pool.unique_groups.to_string() } else { "n/a".to_owned() };
-            let rotate_value = if available { compact_int(pool.rotate_total) } else { "n/a".to_owned() };
-            let fail_value = if available { compact_int(pool.acquire_fail) } else { "n/a".to_owned() };
+            let up_value = if available {
+                format!("{}/{}", pool.up, pool.total)
+            } else {
+                "n/a".to_owned()
+            };
+            let group_value = if available {
+                pool.unique_groups.to_string()
+            } else {
+                "n/a".to_owned()
+            };
+            let rotate_value = if available {
+                compact_int(pool.rotate_total)
+            } else {
+                "n/a".to_owned()
+            };
+            let fail_value = if available {
+                compact_int(pool.acquire_fail)
+            } else {
+                "n/a".to_owned()
+            };
             let fail_sub = if available {
                 format!("{} ok", compact_int(pool.acquire_ok))
             } else {
-                pool_reason.map(|r| truncate_text(r, 62)).unwrap_or_default()
+                pool_reason
+                    .map(|r| truncate_text(r, 62))
+                    .unwrap_or_default()
             };
             ui.columns(4, |cols| {
                 kpi(
@@ -1576,7 +1628,11 @@ impl PanelApp {
                     tr(lang, "Подняты", "Up"),
                     &up_value,
                     tr(lang, "лайнов доступно", "lanes available"),
-                    if available && pool.up == pool.total { p.ok } else { p.warn },
+                    if available && pool.up == pool.total {
+                        p.ok
+                    } else {
+                        p.warn
+                    },
                 );
                 kpi(
                     &mut cols[1],
@@ -1693,73 +1749,77 @@ impl PanelApp {
                         .color(p.warn),
                     );
                 } else {
-                ScrollArea::horizontal()
-                    .id_salt("lanes-scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        egui::Grid::new("lanes-grid")
-                            .num_columns(8)
-                            .spacing([12.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                table_head(
-                                    ui,
-                                    &p,
-                                    &[
-                                        "Lane",
-                                        "Proxy",
-                                        "Exit IP",
-                                        "/64",
-                                        tr(lang, "Статус", "State"),
-                                        "Score",
-                                        tr(lang, "Последний ok", "Last ok"),
-                                        tr(lang, "Ошибка", "Error"),
-                                    ],
-                                );
-                                for lane in &pool.lanes {
-                                    ui.label(mono(&lane.id, 11.0, p.text));
-                                    ui.label(mono(&lane.proxy, 10.5, p.dim));
-                                    ui.label(mono(
-                                        if lane.public_ip.is_empty() {
-                                            "—"
-                                        } else {
-                                            &lane.public_ip
-                                        },
-                                        10.5,
-                                        p.text,
-                                    ));
-                                    ui.label(mono(&lane.group64, 10.5, p.dim));
-                                    lane_state_chip(ui, &p, lang, lane.state);
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", lane.score))
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(if lane.score >= 0.8 { p.ok } else { p.warn }),
+                    ScrollArea::horizontal()
+                        .id_salt("lanes-scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("lanes-grid")
+                                .num_columns(8)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    table_head(
+                                        ui,
+                                        &p,
+                                        &[
+                                            "Lane",
+                                            "Proxy",
+                                            "Exit IP",
+                                            "/64",
+                                            tr(lang, "Статус", "State"),
+                                            "Score",
+                                            tr(lang, "Последний ok", "Last ok"),
+                                            tr(lang, "Ошибка", "Error"),
+                                        ],
                                     );
-                                    let last = lane
-                                        .last_ok_ms
-                                        .map(|ts| format_age(snap.generated_at_ms, ts))
-                                        .unwrap_or_else(|| "—".to_owned());
-                                    ui.label(mono(&last, 10.5, p.dim));
-                                    ui.label(
-                                        RichText::new(if lane.last_error.is_empty() {
-                                            "—"
-                                        } else {
-                                            &lane.last_error
-                                        })
-                                        .size(10.5)
-                                        .color(
-                                            if lane.last_error.is_empty() {
-                                                p.faint
+                                    for lane in &pool.lanes {
+                                        ui.label(mono(&lane.id, 11.0, p.text));
+                                        ui.label(mono(&lane.proxy, 10.5, p.dim));
+                                        ui.label(mono(
+                                            if lane.public_ip.is_empty() {
+                                                "—"
                                             } else {
-                                                p.err
+                                                &lane.public_ip
                                             },
-                                        ),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
+                                            10.5,
+                                            p.text,
+                                        ));
+                                        ui.label(mono(&lane.group64, 10.5, p.dim));
+                                        lane_state_chip(ui, &p, lang, lane.state);
+                                        ui.label(
+                                            RichText::new(format!("{:.2}", lane.score))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(if lane.score >= 0.8 {
+                                                    p.ok
+                                                } else {
+                                                    p.warn
+                                                }),
+                                        );
+                                        let last = lane
+                                            .last_ok_ms
+                                            .map(|ts| format_age(snap.generated_at_ms, ts))
+                                            .unwrap_or_else(|| "—".to_owned());
+                                        ui.label(mono(&last, 10.5, p.dim));
+                                        ui.label(
+                                            RichText::new(if lane.last_error.is_empty() {
+                                                "—"
+                                            } else {
+                                                &lane.last_error
+                                            })
+                                            .size(10.5)
+                                            .color(
+                                                if lane.last_error.is_empty() {
+                                                    p.faint
+                                                } else {
+                                                    p.err
+                                                },
+                                            ),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
             });
             ui.add_space(8.0);
@@ -2334,7 +2394,11 @@ impl PanelApp {
                 }
                 if let Some(reason) = book_reason {
                     reload.on_hover_text(reason);
-                    ui.label(RichText::new(truncate_text(reason, 120)).size(10.0).color(p.warn));
+                    ui.label(
+                        RichText::new(truncate_text(reason, 120))
+                            .size(10.0)
+                            .color(p.warn),
+                    );
                 }
             });
         });
@@ -2400,14 +2464,22 @@ impl PanelApp {
             );
             if let Some(err) = &self.error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(truncate_text(err, 320)).size(11.0).monospace().color(p.err));
+                ui.label(
+                    RichText::new(truncate_text(err, 320))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.err),
+                );
             }
             if let Some(conn) = self.conn {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
                         "{} · attempt {} · retry {}s {}",
-                        conn.label(), self.conn_attempt, self.conn_retry_s, self.conn_detail
+                        conn.label(),
+                        self.conn_attempt,
+                        self.conn_retry_s,
+                        self.conn_detail
                     ))
                     .size(10.5)
                     .color(p.warn),
@@ -2479,13 +2551,21 @@ fn unavailable_banner(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[String]) {
         section(
             ui,
             p,
-            tr(lang, "Недоступно в этой сборке", "Unavailable in this build"),
+            tr(
+                lang,
+                "Недоступно в этой сборке",
+                "Unavailable in this build",
+            ),
             tr(lang, "причины от сервера", "reasons reported by the server"),
         );
         for row in rows.iter().take(6) {
             ui.horizontal(|ui| {
                 dot(ui, p.warn, 3.0);
-                ui.label(RichText::new(truncate_text(row, 190)).size(10.5).color(p.dim));
+                ui.label(
+                    RichText::new(truncate_text(row, 190))
+                        .size(10.5)
+                        .color(p.dim),
+                );
             });
         }
         if rows.len() > 6 {
@@ -2550,11 +2630,11 @@ fn request_table(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[RequestRow]) {
                         } else {
                             truncate_text(&row.error, 48)
                         };
-                        ui.label(RichText::new(error).size(10.0).color(if row.error.is_empty() {
-                            p.faint
-                        } else {
-                            p.err
-                        }));
+                        ui.label(
+                            RichText::new(error)
+                                .size(10.0)
+                                .color(if row.error.is_empty() { p.faint } else { p.err }),
+                        );
                         ui.end_row();
                     }
                 });
@@ -2819,11 +2899,13 @@ pub struct HeadlessReport {
 /// Used by `panel --headless` and tests; no GPU and no focus stealing.
 pub fn render_headless(app: &mut PanelApp, frames: usize) -> HeadlessReport {
     let ctx = egui::Context::default();
-    let mut raw = egui::RawInput::default();
-    raw.screen_rect = Some(egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(1280.0, 800.0),
-    ));
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
     let frames = frames.max(1);
     let mut shapes = 0;
     let mut first_frame_ms = 0.0;

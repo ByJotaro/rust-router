@@ -285,6 +285,7 @@ mod tests {
     }
 
     fn server_config(cert: CertificateDer<'static>, key_der: Vec<u8>) -> Arc<ServerConfig> {
+        crate::transport::ensure_crypto_provider();
         let mut cfg = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -297,6 +298,7 @@ mod tests {
     }
 
     fn client_config(cert: CertificateDer<'static>) -> ClientConfig {
+        crate::transport::ensure_crypto_provider();
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
         let mut cfg = ClientConfig::builder()

@@ -52,6 +52,8 @@ async fn stand() -> Stand {
         admin_token: None,
         ui_token: Some(UI_TOKEN.into()),
         api_keys: Vec::new(),
+        virtual_keys: Vec::new(),
+        control: Default::default(),
         ui_listen: None,
         data_root: "D:/OMP_TMP/rr-gateway-test".into(),
         providers: vec![ProviderConfig {
@@ -122,11 +124,32 @@ async fn ui_request(
 }
 
 async fn post(addr: SocketAddr, body: Value) -> (StatusCode, Bytes) {
+    post_path(addr, "/v1/chat/completions", body).await
+}
+
+async fn post_path(addr: SocketAddr, path: &str, body: Value) -> (StatusCode, Bytes) {
+    post_path_auth(addr, path, body, None, None).await
+}
+
+async fn post_path_auth(
+    addr: SocketAddr,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+    request_id: Option<&str>,
+) -> (StatusCode, Bytes) {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method("POST")
-        .uri(format!("http://{addr}/v1/chat/completions"))
-        .header(CONTENT_TYPE, "application/json")
+        .uri(format!("http://{addr}{path}"))
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(id) = request_id {
+        builder = builder.header("x-request-id", id);
+    }
+    let req = builder
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap();
     let resp = client.request(req).await.unwrap();
@@ -134,6 +157,48 @@ async fn post(addr: SocketAddr, body: Value) -> (StatusCode, Bytes) {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, bytes)
 }
+
+async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64) -> SocketAddr {
+    let mock_addr = spawn(mock::mock_app()).await;
+    let cfg = Config {
+        listen: None,
+        admin_token: None,
+        ui_token: None,
+        api_keys: Vec::new(),
+        virtual_keys: vec![rr_gateway::router::VirtualKeyConfig {
+            name: "test".into(),
+            secret: VIRTUAL_KEY.into(),
+            models: vec!["mock-text".into()],
+            requests_per_day: Some(requests_per_day),
+            tokens_per_day: None,
+            max_concurrency: None,
+        }],
+        control: rr_gateway::router::ControlConfig {
+            idempotency_ttl_seconds,
+            ..Default::default()
+        },
+        ui_listen: None,
+        data_root: "D:/OMP_TMP/rr-gateway-control-test".into(),
+        providers: vec![ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{mock_addr}/v1"),
+            models: vec!["mock-text".into(), "mock-tools".into()],
+            api_keys: Vec::new(),
+            transport: "direct".into(),
+            proxy: None,
+        }],
+        mock: false,
+        mock_listen: None,
+        ledger: String::new(),
+        pool_url: None,
+        pool_token: None,
+        pool_static: Vec::new(),
+    };
+    let gateway = Gateway::new(cfg, Arc::new(MemoryLedger::new()));
+    spawn(gateway.app()).await
+}
+
+const VIRTUAL_KEY: &str = "sk-test-control";
 
 fn sse_events(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
@@ -177,6 +242,110 @@ fn assembled_arguments(events: &[String]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn virtual_key_auth_quota_and_idempotent_replay() {
+    let gateway = stand_with_control(1, 60).await;
+    let body = json!({
+        "model": "mock-text",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false
+    });
+
+    let (status, _) =
+        post_path_auth(gateway, "/v1/chat/completions", body.clone(), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = post_path_auth(
+        gateway,
+        "/v1/chat/completions",
+        body.clone(),
+        Some("sk-wrong"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, first) = post_path_auth(
+        gateway,
+        "/v1/chat/completions",
+        body.clone(),
+        Some(VIRTUAL_KEY),
+        Some("idem-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Same idempotency key + same body is a replay and must not consume the
+    // single daily request a second time.
+    let (status, replay) = post_path_auth(
+        gateway,
+        "/v1/chat/completions",
+        body.clone(),
+        Some(VIRTUAL_KEY),
+        Some("idem-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, replay);
+
+    // A different idempotency key is a fresh request; the daily budget is
+    // already spent, so the control plane refuses it with 429.
+    let (status, _) = post_path_auth(
+        gateway,
+        "/v1/chat/completions",
+        body.clone(),
+        Some(VIRTUAL_KEY),
+        Some("idem-2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // A model outside the key allowlist is a 403 before quota admission.
+    let (status, _) = post_path_auth(
+        gateway,
+        "/v1/chat/completions",
+        json!({"model": "mock-tools", "messages": [], "stream": false}),
+        Some(VIRTUAL_KEY),
+        Some("idem-3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_api_non_stream_and_stream() {
+    let stand = stand().await;
+
+    let (status, body) = post_path(
+        stand.gateway,
+        "/v1/responses",
+        json!({"model": "mock-text", "input": "say hi", "stream": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["object"], "response");
+    assert_eq!(doc["status"], "completed");
+    assert_eq!(doc["output"][0]["type"], "message");
+    assert!(doc["output"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MOCK_OK"));
+
+    let (status, body) = post_path(
+        stand.gateway,
+        "/v1/responses",
+        json!({"model": "mock-text", "input": "say hi", "stream": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("event: response.created"), "{text}");
+    assert!(text.contains("event: response.output_text.delta"), "{text}");
+    assert!(text.contains("event: response.completed"), "{text}");
+    assert!(text.contains("MOCK_OK"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_stream_text_and_four_level_ledger() {
     let s = stand().await;
     let (status, body) = post(
@@ -186,10 +355,7 @@ async fn non_stream_text_and_four_level_ledger() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        v["choices"][0]["message"]["content"],
-        "MOCK_OK non-stream"
-    );
+    assert_eq!(v["choices"][0]["message"]["content"], "MOCK_OK non-stream");
 
     let requests = s.ledger.requests();
     assert_eq!(requests.len(), 1);
@@ -240,7 +406,10 @@ async fn stream_split_tool_name_is_joined_end_to_end() {
     let joined = events.join("|");
     assert!(joined.contains("\"name\":\"read_file\""), "{joined}");
     assert!(!joined.contains("\"name\":\"read\""), "{joined}");
-    assert!(joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+    assert!(
+        joined.contains("\"finish_reason\":\"tool_calls\""),
+        "{joined}"
+    );
     assert_eq!(events.last().unwrap(), "[DONE]");
     let args = assembled_arguments(&events);
     let parsed: Value = serde_json::from_str(&args).expect("assembled args");
@@ -279,10 +448,7 @@ async fn redirect_is_followed_with_the_post_body() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        v["choices"][0]["message"]["content"],
-        "MOCK_OK non-stream"
-    );
+    assert_eq!(v["choices"][0]["message"]["content"], "MOCK_OK non-stream");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -290,23 +456,10 @@ async fn ui_api_authenticates_and_reports_real_stats() {
     let stand = stand().await;
 
     // Missing and wrong tokens are rejected; the listener is not open.
-    let (status, _, _) = ui_request(
-        stand.ui,
-        "GET",
-        "/api/v1/ui/snapshot",
-        None,
-        None,
-    )
-    .await;
+    let (status, _, _) = ui_request(stand.ui, "GET", "/api/v1/ui/snapshot", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = ui_request(
-        stand.ui,
-        "GET",
-        "/api/v1/ui/snapshot",
-        Some("wrong"),
-        None,
-    )
-    .await;
+    let (status, _, _) =
+        ui_request(stand.ui, "GET", "/api/v1/ui/snapshot", Some("wrong"), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // One real turn for the counters.
@@ -317,14 +470,8 @@ async fn ui_api_authenticates_and_reports_real_stats() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _, body) = ui_request(
-        stand.ui,
-        "GET",
-        "/api/v1/ui/snapshot",
-        Some(UI_TOKEN),
-        None,
-    )
-    .await;
+    let (status, _, body) =
+        ui_request(stand.ui, "GET", "/api/v1/ui/snapshot", Some(UI_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK);
     let snap: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(snap["gateway"]["requests_total"], 1);
@@ -336,13 +483,17 @@ async fn ui_api_authenticates_and_reports_real_stats() {
     assert_eq!(snap["providers"][0]["errors"], 0);
     assert!(!snap["unavailable"].as_array().unwrap().is_empty());
     assert!(snap["logs"].as_array().unwrap().len() >= 2);
-    assert!(snap["series"].as_array().unwrap().len() >= 1);
+    assert!(!snap["series"].as_array().unwrap().is_empty());
 
     // SSE opens with a full snapshot event.
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let req = Request::builder()
         .method("GET")
-        .uri(format!("http://{}{}", stand.ui, rr_gateway::ui_api::EVENTS_PATH))
+        .uri(format!(
+            "http://{}{}",
+            stand.ui,
+            rr_gateway::ui_api::EVENTS_PATH
+        ))
         .header(AUTHORIZATION, format!("Bearer {UI_TOKEN}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -391,7 +542,11 @@ async fn ui_api_authenticates_and_reports_real_stats() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let result: rr_gateway::ui_api::ActionResult = serde_json::from_slice(&body).unwrap();
     assert!(!result.ok);
-    assert!(result.message.contains("pool unavailable"), "{}", result.message);
+    assert!(
+        result.message.contains("pool unavailable"),
+        "{}",
+        result.message
+    );
 
     // Real provider probe reaches the mock upstream.
     let (status, _, body) = ui_request(

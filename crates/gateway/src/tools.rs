@@ -57,7 +57,11 @@ pub fn declared_tool_names(body: &[u8]) -> Option<HashSet<String>> {
 pub fn is_agent_body(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|v| v.get("tools").and_then(Value::as_array).map(|t| !t.is_empty()))
+        .and_then(|v| {
+            v.get("tools")
+                .and_then(Value::as_array)
+                .map(|t| !t.is_empty())
+        })
         .unwrap_or(false)
 }
 
@@ -132,7 +136,10 @@ pub fn think_only_body(data: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(data) else {
         return false;
     };
-    let Some(choice) = v.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first())
+    let Some(choice) = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
     else {
         return false;
     };

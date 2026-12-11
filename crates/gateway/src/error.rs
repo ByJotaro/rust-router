@@ -31,6 +31,8 @@ pub enum GatewayError {
     BadRequest(String),
     /// Missing or invalid bearer token.
     Unauthorized(String),
+    /// Authenticated caller lacks permission for this scope or model.
+    Forbidden(String),
     /// The redirect chain is too long or unresolvable.
     Redirect(String),
 }
@@ -82,9 +84,8 @@ impl GatewayError {
                 let kind = match *status {
                     400 | 401 | 404 => GateErrorKind::Shape,
                     403 => {
-                        if lower.contains("account gate:") {
-                            GateErrorKind::Account
-                        } else if lower.contains("benefits_restricted")
+                        if lower.contains("account gate:")
+                            || lower.contains("benefits_restricted")
                             || lower.contains("free text use")
                         {
                             GateErrorKind::Account
@@ -142,6 +143,13 @@ impl GatewayError {
                 body: msg.clone(),
                 lane_id: None,
             },
+            GatewayError::Forbidden(msg) => GateError {
+                kind: GateErrorKind::Shape,
+                status: 403,
+                retry_after_s: None,
+                body: msg.clone(),
+                lane_id: None,
+            },
             GatewayError::Redirect(msg) => GateError {
                 kind: GateErrorKind::Transport,
                 status: 502,
@@ -155,16 +163,17 @@ impl GatewayError {
     /// OpenAI-facing (status, code, type).
     pub fn http_parts(&self) -> (u16, &'static str, &'static str) {
         match self {
-            GatewayError::NoCandidates { .. } => {
-                (404, "model_not_found", "invalid_request_error")
-            }
+            GatewayError::NoCandidates { .. } => (404, "model_not_found", "invalid_request_error"),
             GatewayError::ModelLocked { .. } => (429, "model_locked", "rate_limit_error"),
             GatewayError::BadRequest(_) => (400, "invalid_request", "invalid_request_error"),
             GatewayError::Unauthorized(_) => (401, "unauthorized", "invalid_request_error"),
+            GatewayError::Forbidden(_) => (403, "forbidden", "invalid_request_error"),
             GatewayError::Transport(_) | GatewayError::Redirect(_) => {
                 (502, "upstream_error", "server_error")
             }
-            GatewayError::Upstream { status, message, .. } => {
+            GatewayError::Upstream {
+                status, message, ..
+            } => {
                 let lower = message.to_lowercase();
                 match *status {
                     403 => {
@@ -182,9 +191,7 @@ impl GatewayError {
                     408 | 524 => (504, "gateway_timeout", "timeout_error"),
                     401 => (401, "unauthorized", "invalid_request_error"),
                     404 => (404, "model_not_found", "invalid_request_error"),
-                    s if (500..600).contains(&s) => {
-                        (*status, "upstream_error", "server_error")
-                    }
+                    s if (500..600).contains(&s) => (*status, "upstream_error", "server_error"),
                     s if (400..500).contains(&s) => {
                         (*status, "upstream_error", "invalid_request_error")
                     }
@@ -206,6 +213,7 @@ impl GatewayError {
             GatewayError::Transport(msg)
             | GatewayError::BadRequest(msg)
             | GatewayError::Unauthorized(msg)
+            | GatewayError::Forbidden(msg)
             | GatewayError::Redirect(msg) => msg.clone(),
         }
     }
@@ -288,7 +296,10 @@ mod tests {
     fn region_forbidden_is_session_not_shape() {
         let e = GatewayError::upstream(403, "RegionError: not available in this region");
         assert_eq!(e.gate_error().kind, GateErrorKind::Session);
-        assert_eq!(e.http_parts(), (403, "region_error", "invalid_request_error"));
+        assert_eq!(
+            e.http_parts(),
+            (403, "region_error", "invalid_request_error")
+        );
     }
 
     #[test]

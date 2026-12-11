@@ -50,14 +50,14 @@ as pending, do not assume it exists because a route or struct is present.
 
 | Component | Implemented now | Pending / not wired |
 |---|---|---|
-| `bins/arouter` | `POST /v1/chat/completions`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); auth; four-level JSONL ledger; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint | SQLite ledger wiring, quota enforcement, per-key accounting, cost tables, `/v1/responses`, Go admin-API breadth |
+| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite, JSONL or tee ledger; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint | Cost tables, Go admin-API breadth, durable (cross-restart) quota/idempotency state, full Responses input-item coverage |
 | `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; epoch and event ring | MASQUE/mihomo paths, TUN/VPN mode, SOCKS5 UDP, account registration UI, endpoint scanner, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; RU/EN switch; headless memory report | Tray/autostart, complete editing surfaces, actions whose daemon side is still a stub |
-| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, tests | The arouter binary still opens the JSONL ledger; store wiring into the daemons/panel is pending |
+| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with provider detail, Keys, Pool, Logs, Settings screens; RU/EN switch; headless memory report | Tray/autostart, some settings whose daemon side is still a stub |
+| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, tests | arouter wires `StoreLedger` with `--ledger sqlite`; wrouter does not use the SQLite store yet |
 | `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
 | `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
 | `crates/warp` | One-process WARP tunnels (boringtun + smoltcp), HTTP/SOCKS5 CONNECT fronts, registration, retunnel/redraw, spare-account rotation; live-verified | MASQUE, SOCKS5 UDP, TUN/VPN, separate activation slots |
-| `crates/control`, `crates/responses` | Library work in progress | Not yet wired into the daemons |
+| `crates/control`, `crates/responses` | Virtual keys, quota admission, idempotency, Responses <-> Chat translation, wired into arouter | Durable control state, full Responses parity |
 
 When the arouter UI snapshot's additive `unavailable` list names a subsystem,
 that is a real state, not a rendering placeholder. The current panel ignores
@@ -149,15 +149,17 @@ Runtime state is per-process and disposable for tests:
 ```text
 .run/
   arouter/
-    gateway-ledger.jsonl       # request/upstream/response/usage ledger
+    arouter.db                 # SQLite ledger (default --ledger sqlite)
+    gateway-ledger.jsonl       # JSONL ledger (--ledger jsonl or both)
   wrouter/
     api.token                  # generated when no token is configured
   docs-.../                    # example stand roots created by the runbook
 ```
 
-The arouter daemon does not yet open the SQLite store from `crates/store`; the
-JSONL ledger is the current persistence. The wrouter SQLite/state importer is
-available as a library, not as a daemon migration path yet.
+`arouter --ledger sqlite|jsonl|both|none` selects persistence; the default is
+SQLite at `<data-root>/arouter.db`. Virtual-key quota and idempotency state are
+in-process and reset on restart. The wrouter SQLite/state importer is available
+as a library, not as a daemon migration path yet.
 
 ## Repository layout
 
@@ -173,8 +175,8 @@ crates/gate         gate transport, request shape, session/error classes
 crates/pool         lanes, leases, rotation, pool API implementation
 crates/gateway      OpenAI gateway, routing, SSE/tool relay, UI API
 crates/ui           panel model and egui application
-crates/control      control-plane support library (in progress)
-crates/responses    Responses-API library (in progress)
+crates/control      virtual keys, quota admission, idempotency
+crates/responses    Responses <-> Chat translation and event encoding
 crates/warp         WARP dataplane library (in progress)
 docs/               contracts, ports, runbook, security, maps, drop log
 examples/           test-stand YAML configurations

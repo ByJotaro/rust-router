@@ -15,8 +15,8 @@ pub mod theme;
 pub mod widgets;
 
 pub use app::{render_headless, run_native, HeadlessReport, PanelApp};
-pub use session::{ConnectionState, LiveMsg, RemoteSession};
 pub use eframe::egui;
+pub use session::{ConnectionState, LiveMsg, RemoteSession};
 
 /// eframe version this shell is built against. Keep in sync with Cargo.toml.
 pub const EFRAME_VERSION: &str = "0.38";

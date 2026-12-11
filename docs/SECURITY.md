@@ -43,7 +43,7 @@ panel (local client) ---> arouter UI API
 | `wrouter` `/api/v1/*`, `/api/v2/*` | loopback (`api.allow_lan` explicit opt-in) | `Authorization: Bearer <api token>` |
 | `wrouter` optional HTTP/SOCKS proxy front | loopback by default | **no client authentication in this build** |
 | `arouter` `/healthz` | loopback intended | unauthenticated liveness only |
-| `arouter` `/v1/*` | loopback intended | bearer only when `admin_token` or `api_keys` is configured; otherwise open by design for local mock |
+| `arouter` `/v1/*` | loopback intended | bearer when `admin_token`, `api_keys` or `virtual_keys` are configured; otherwise open by design for local mock. Virtual keys are scope/model checked and quota-admitted; legacy `admin_token`/`api_keys` compare directly |
 | `arouter` `/api/v1/ui/*` | loopback intended | `ui_token`, falling back to `admin_token`; if neither exists the listener is disabled with `503` |
 | `panel` | no listener | consumes the arouter UI token as a client |
 
@@ -68,16 +68,23 @@ panel (local client) ---> arouter UI API
 
 ### arouter
 
-- The OpenAI listener checks `admin_token` and `api_keys`. When both are
-  empty, it intentionally allows unauthenticated traffic so a loopback mock
-  stand works without setup. This is safe only on a loopback test listener.
+- The OpenAI listener checks `admin_token`, `api_keys` and configured virtual
+  keys. When all are empty, it intentionally allows unauthenticated traffic so
+  a loopback mock stand works without setup. This is safe only on a loopback
+  test listener.
+- Virtual keys are stored hashed, resolved by hash, checked for scope, model
+  allow-list, daily request/token quota and concurrency, and never returned by
+  the control plane. Quota and idempotency admission is in-process; a restart
+  resets it. That is acceptable for the local stand and must be durable before
+  charging money or exposing the gateway beyond loopback.
 - The UI listener always requires a bearer; without a configured
   `ui_token`/`admin_token` it returns `503` rather than serving an open panel.
   The UI token comparison uses the constant-time helper.
-- **Current gap:** the OpenAI listener's token comparison is direct string
-  equality, not constant-time. It is acceptable for the local mock but must be
-  replaced by the same constant-time helper before a non-loopback or
-  production-facing deployment.
+- **Current gap:** the legacy `admin_token` and `api_keys` comparisons are
+  direct string equality, not constant-time. Virtual-key verification is not
+  affected: it hashes the presented secret and resolves a stored hash. Replace
+  the legacy comparisons before a non-loopback or production-facing
+  deployment.
 - **Current gap:** the arouter binary does not itself enforce the test-port
   denylist or a loopback bind. The launch scripts and operator must. The
   target is the same rule as wrouter.

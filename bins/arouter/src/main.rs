@@ -15,9 +15,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
-use rr_gateway::{
-    Config, Gateway, JsonlLedger, Ledger, NoopLedger, StoreLedger, TeeLedger,
-};
+use rr_gateway::{Config, Gateway, JsonlLedger, Ledger, NoopLedger, StoreLedger, TeeLedger};
 
 struct Args {
     listen: Option<String>,
@@ -65,20 +63,14 @@ fn parse_args() -> anyhow::Result<Args> {
             "--config" => args.config = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--mock" => args.mock = true,
             "--no-mock" => args.no_mock = true,
-            "--mock-listen" => {
-                args.mock_listen = Some(next_value(&mut it, "--mock-listen")?)
-            }
+            "--mock-listen" => args.mock_listen = Some(next_value(&mut it, "--mock-listen")?),
             "--ui-listen" => args.ui_listen = Some(next_value(&mut it, "--ui-listen")?),
             "--no-ui" => args.no_ui = true,
             "--ui-token" => args.ui_token = Some(next_value(&mut it, "--ui-token")?),
-            "--admin-token" => {
-                args.admin_token = Some(next_value(&mut it, "--admin-token")?)
-            }
+            "--admin-token" => args.admin_token = Some(next_value(&mut it, "--admin-token")?),
             "--ledger" => args.ledger = Some(next_value(&mut it, "--ledger")?),
             "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
-            "--pool-token" => {
-                args.pool_token = Some(next_value(&mut it, "--pool-token")?)
-            }
+            "--pool-token" => args.pool_token = Some(next_value(&mut it, "--pool-token")?),
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -109,8 +101,7 @@ fn print_usage() {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
         .init();
@@ -148,7 +139,11 @@ async fn main() -> anyhow::Result<()> {
         cfg.ui_listen = Some(addr);
     } else if cfg.ui_listen.is_none() {
         cfg.ui_listen = Some("127.0.0.1:19002".into());
-    } else if cfg.ui_listen.as_deref().is_some_and(|addr| addr.trim().is_empty()) {
+    } else if cfg
+        .ui_listen
+        .as_deref()
+        .is_some_and(|addr| addr.trim().is_empty())
+    {
         // Explicit empty value in a config disables the listener.
         cfg.ui_listen = None;
     }
@@ -196,8 +191,7 @@ async fn main() -> anyhow::Result<()> {
     let mut sinks: Vec<Arc<dyn Ledger>> = Vec::new();
     let store = if matches!(ledger_kind, "sqlite" | "both") {
         let store = Arc::new(
-            StoreLedger::open(args.data_root.join("arouter.db"))
-                .context("open SQLite ledger")?,
+            StoreLedger::open(args.data_root.join("arouter.db")).context("open SQLite ledger")?,
         );
         sinks.push(store.clone());
         Some(store)
@@ -264,10 +258,7 @@ async fn main() -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .with_context(|| format!("bind ui listener on {addr}"))?;
-        let bound = listener
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or(addr);
+        let bound = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
         if let Some(token) = ui_token {
             println!("[arouter] UI API http://{bound} token={token}");
         } else {

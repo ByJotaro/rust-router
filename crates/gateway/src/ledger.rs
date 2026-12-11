@@ -68,7 +68,7 @@ pub fn is_sensitive_header(name: &str) -> bool {
 }
 
 /// Redact credential headers while preserving names and order.
-pub fn redact_headers(headers: &mut Vec<(String, String)>) {
+pub fn redact_headers(headers: &mut [(String, String)]) {
     for (name, value) in headers.iter_mut() {
         if is_sensitive_header(name) {
             *value = "[redacted]".to_string();
@@ -300,11 +300,7 @@ impl JsonlLedger {
             #[serde(flatten)]
             value: &'a T,
         }
-        let Ok(json) = serde_json::to_vec(&Line {
-            level,
-            id,
-            value,
-        }) else {
+        let Ok(json) = serde_json::to_vec(&Line { level, id, value }) else {
             return;
         };
         let _guard = self.lock.lock().unwrap();

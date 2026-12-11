@@ -5,6 +5,19 @@ listen: 127.0.0.1:19001
 ui_listen: 127.0.0.1:19002
 admin_token: test-only-admin-token
 ui_token: test-only-ui-token
+
+# Optional data-plane keys. The secret is hashed at startup and is never
+# returned by the control plane. An empty list keeps the legacy admin-token
+# and `api_keys` behaviour.
+virtual_keys:
+  - name: demo
+    secret: sk-test-demo
+    models: [mock-text]
+    requests_per_day: 1000
+control:
+  # Replay identical non-stream requests with the same X-Request-ID (or body
+  # hash) for 60 seconds. Zero disables idempotency.
+  idempotency_ttl_seconds: 60
 mock: true
 mock_listen: 127.0.0.1:19100
 data_root: .run/docs-arouter

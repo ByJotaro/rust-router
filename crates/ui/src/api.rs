@@ -18,8 +18,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ActionResult, Gap, LogEntry, LogLevel, PanelSnapshot, UiAction, UiEvent, UiStatus,
-    UsageEvent, ACTIONS_PATH, EVENTS_PATH, SNAPSHOT_PATH,
+    ActionResult, Gap, LogEntry, LogLevel, PanelSnapshot, UiAction, UiEvent, UiStatus, UsageEvent,
+    ACTIONS_PATH, EVENTS_PATH, SNAPSHOT_PATH,
 };
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -187,7 +187,7 @@ impl HttpApi {
         format!("{}{path}", self.base)
     }
 
-    fn auth<'a>(
+    fn auth(
         &self,
         req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -315,11 +315,7 @@ impl UiApi for HttpApi {
     }
 }
 
-fn parse_action_body(
-    status: u16,
-    text: &str,
-    action_name: &str,
-) -> ApiResult<ActionResult> {
+fn parse_action_body(status: u16, text: &str, action_name: &str) -> ApiResult<ActionResult> {
     if let Ok(error) = serde_json::from_str::<ActionErrorBody>(text) {
         if let Some(message) = error.error {
             return Ok(ActionResult {
@@ -532,9 +528,7 @@ fn parse_contract_log(data: &str) -> Option<LogEntry> {
 pub fn next_backoff_ms(attempt: u32) -> u64 {
     const START_MS: u64 = 1_000;
     const MAX_MS: u64 = 30_000;
-    START_MS
-        .saturating_mul(1_u64 << attempt.min(5))
-        .min(MAX_MS)
+    START_MS.saturating_mul(1_u64 << attempt.min(5)).min(MAX_MS)
 }
 
 #[cfg(test)]
@@ -587,12 +581,8 @@ mod tests {
             UiAction::RotatePool,
             UiAction::RedrawPool,
             UiAction::ReloadBook,
-            UiAction::TestProvider {
-                name: "p".into(),
-            },
-            UiAction::RevokeKey {
-                name: "k".into(),
-            },
+            UiAction::TestProvider { name: "p".into() },
+            UiAction::RevokeKey { name: "k".into() },
             UiAction::SetKeyQuota {
                 name: "k".into(),
                 tokens: 1,

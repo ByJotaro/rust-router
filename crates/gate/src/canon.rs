@@ -6,7 +6,7 @@
 //! so the request either carries the canonical `<env>` head first or is
 //! mutated until it does. Everything the gate does not compare is preserved.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// The persona sentence, with the zero-width spaces the official capture
 /// carries. This is the gate's sentinel: it is admitted only as part of the
@@ -109,6 +109,27 @@ pub fn is_gated_free_model(model: &str) -> bool {
     AGENT_GATE_MODELS.contains(&base.as_str()) || base.ends_with("-free")
 }
 
+/// Serialize objects with keys in byte-sorted order. The workspace enables
+/// `serde_json/preserve_order` for config priority lists, so map iteration
+/// order must not decide the gate body's bytes: a canonical request has to be
+/// identical whether it is built by the gateway, a test binary, or a tool that
+/// compiles `rr-gate` alone.
+fn sorted(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = Map::new();
+            for (key, value) in entries {
+                out.insert(key, sorted(value));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
+        other => other,
+    }
+}
+
 /// Ensure a gated body starts with the canonical system head.
 ///
 /// Client system messages stay in place and in order. The head is prepended
@@ -182,7 +203,7 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
             .filter_map(|(i, m)| (!drop[i]).then_some(m))
             .collect();
         top.insert("messages".to_string(), Value::Array(kept));
-        return serde_json::to_vec(&Value::Object(top)).unwrap_or_else(|_| body.to_vec());
+        return serde_json::to_vec(&sorted(Value::Object(top))).unwrap_or_else(|_| body.to_vec());
     }
 
     let mut out = Vec::with_capacity(messages.len() + 1);
@@ -194,7 +215,7 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
             .filter_map(|(i, m)| (!drop[i]).then_some(m)),
     );
     top.insert("messages".to_string(), Value::Array(out));
-    serde_json::to_vec(&Value::Object(top)).unwrap_or_else(|_| body.to_vec())
+    serde_json::to_vec(&sorted(Value::Object(top))).unwrap_or_else(|_| body.to_vec())
 }
 
 /// Break the persona sentinel outside the system head. OpenCode clients replay

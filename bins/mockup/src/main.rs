@@ -7,11 +7,14 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response, sse::{Event, Sse}};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{
+    sse::{Event, Sse},
+    IntoResponse, Response,
+};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[derive(Clone, Default)]
 struct AppState;
@@ -42,7 +45,10 @@ async fn health() -> Json<Value> {
 async fn echo(headers: HeaderMap, body: axum::body::Bytes) -> Json<Value> {
     let mut h = serde_json::Map::new();
     for (k, v) in &headers {
-        h.insert(k.as_str().to_string(), Value::String(v.to_str().unwrap_or("<bin>").to_string()));
+        h.insert(
+            k.as_str().to_string(),
+            Value::String(v.to_str().unwrap_or("<bin>").to_string()),
+        );
     }
     Json(json!({
         "headers": h,
@@ -52,28 +58,31 @@ async fn echo(headers: HeaderMap, body: axum::body::Bytes) -> Json<Value> {
 }
 
 fn mode(headers: &HeaderMap) -> &str {
-    headers.get("x-mock-mode").and_then(|v| v.to_str().ok()).unwrap_or("ok")
+    headers
+        .get("x-mock-mode")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("ok")
 }
 
 fn tool_mode(headers: &HeaderMap) -> &str {
-    headers.get("x-mock-tool").and_then(|v| v.to_str().ok()).unwrap_or("")
+    headers
+        .get("x-mock-tool")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
 }
 
-async fn chat(
-    State(_): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+async fn chat(State(_): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let m = mode(&headers).to_string();
     match m.as_str() {
         "429-short" => return too_many(5, "short window").into_response(),
         "429-day" => return too_many(86400, "Free usage limit reached").into_response(),
-        "403-shape" => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"type":"error","error":{"type":"FreeTierError","message":"shape refused"}})),
-            ).into_response()
-        }
+        "403-shape" => return (
+            StatusCode::FORBIDDEN,
+            Json(
+                json!({"type":"error","error":{"type":"FreeTierError","message":"shape refused"}}),
+            ),
+        )
+            .into_response(),
         "500" => return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response(),
         _ => {}
     }
@@ -93,7 +102,8 @@ async fn chat(
                 "finish_reason":"stop"
             }],
             "usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}
-        })).into_response()
+        }))
+        .into_response()
     }
 }
 
@@ -101,12 +111,18 @@ fn too_many(secs: u64, msg: &str) -> Response {
     let mut resp = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(json!({"type":"error","error":{"type":"FreeUsageLimitError","message":msg}})),
-    ).into_response();
-    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_str(&secs.to_string()).unwrap());
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&secs.to_string()).unwrap(),
+    );
     resp
 }
 
-fn sse_response(tool_mode: &str) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+fn sse_response(
+    tool_mode: &str,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let mut chunks: Vec<String> = Vec::new();
     chunks.push(json!({"id":"chatcmpl-mock","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}).to_string());
     match tool_mode {

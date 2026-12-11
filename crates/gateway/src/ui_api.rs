@@ -216,7 +216,7 @@ pub struct SettingsView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum UiEvent {
-    Snapshot(PanelSnapshot),
+    Snapshot(Box<PanelSnapshot>),
     Gateway(GatewayStats),
     Pool(PoolView),
     Provider(ProviderView),
@@ -250,9 +250,18 @@ pub enum UiAction {
     RotatePool,
     RedrawPool,
     ReloadBook,
-    TestProvider { name: String },
-    RevokeKey { name: String },
-    SetKeyQuota { name: String, tokens: i64, reqs: i64, budget_cents: i64 },
+    TestProvider {
+        name: String,
+    },
+    RevokeKey {
+        name: String,
+    },
+    SetKeyQuota {
+        name: String,
+        tokens: i64,
+        reqs: i64,
+        budget_cents: i64,
+    },
     ClearLogs,
 }
 
@@ -532,7 +541,7 @@ async fn events(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         return resp;
     }
     let rx = gw.subscribe_events();
-    let initial = UiEvent::Snapshot(gw.snapshot());
+    let initial = UiEvent::Snapshot(Box::new(gw.snapshot()));
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(15),
         Duration::from_secs(15),
@@ -542,7 +551,10 @@ async fn events(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         (rx, Some(initial), ticker),
         |(mut rx, mut initial, mut ticker)| async move {
             if let Some(event) = initial.take() {
-                return Some((Ok::<Bytes, std::io::Error>(sse_frame(&event)), (rx, initial, ticker)));
+                return Some((
+                    Ok::<Bytes, std::io::Error>(sse_frame(&event)),
+                    (rx, initial, ticker),
+                ));
             }
             loop {
                 tokio::select! {
@@ -749,16 +761,16 @@ impl Gateway {
     pub fn snapshot(&self) -> PanelSnapshot {
         let config = self.router.config();
         let stats = self.gateway_stats();
-        let usage_by_provider: std::collections::HashMap<String, rr_store::UsageProviderRow> =
-            self.store
-                .as_ref()
-                .map(|s| {
-                    s.usage_by_provider(90)
-                        .into_iter()
-                        .map(|row| (row.provider.clone(), row))
-                        .collect()
-                })
-                .unwrap_or_default();
+        let usage_by_provider: std::collections::HashMap<String, rr_store::UsageProviderRow> = self
+            .store
+            .as_ref()
+            .map(|s| {
+                s.usage_by_provider(90)
+                    .into_iter()
+                    .map(|row| (row.provider.clone(), row))
+                    .collect()
+            })
+            .unwrap_or_default();
         let providers = self
             .router
             .provider_snapshots()
@@ -839,9 +851,8 @@ impl Gateway {
         let pool = pool_state.view.clone();
         let mut unavailable = Vec::new();
         if self.store.is_none() {
-            unavailable.push(
-                "store: SQLite ledger is not configured; totals are process-only".into(),
-            );
+            unavailable
+                .push("store: SQLite ledger is not configured; totals are process-only".into());
         }
         if !pool_state.configured {
             unavailable.push("pool: no pool API or static lanes configured".into());
@@ -850,8 +861,7 @@ impl Gateway {
         }
         drop(pool_state);
         unavailable.push("book: no reloadable book store in this build".into());
-        unavailable
-            .push("key_usage: per-key request/token accounting is not tracked".into());
+        unavailable.push("key_usage: per-key request/token accounting is not tracked".into());
         unavailable.push("quota_enforcement: set_key_quota values are not enforced".into());
         unavailable.push("cost: no price table configured".into());
         let mut series = self.metrics.series();
@@ -886,16 +896,13 @@ impl Gateway {
                 data_root: self.data_root.clone(),
                 gateway_addr: config.listen.clone().unwrap_or_default(),
                 admin_addr: self.ui_listen.clone().unwrap_or_default(),
-                pool_addr: config
-                    .pool_url
-                    .clone()
-                    .unwrap_or_else(|| {
-                        if config.pool_static.is_empty() {
-                            String::new()
-                        } else {
-                            "static".into()
-                        }
-                    }),
+                pool_addr: config.pool_url.clone().unwrap_or_else(|| {
+                    if config.pool_static.is_empty() {
+                        String::new()
+                    } else {
+                        "static".into()
+                    }
+                }),
                 log_retention_days: 7,
                 build: format!(
                     "arouter {} ({})",
@@ -961,9 +968,7 @@ impl Gateway {
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|n| n.checked_sub(1));
         let Some(index) = index else {
-            return ActionResult::err(format!(
-                "unknown key {name:?}; keys are named key-1..key-N"
-            ));
+            return ActionResult::err(format!("unknown key {name:?}; keys are named key-1..key-N"));
         };
         let Some(token) = self.api_keys.get(index) else {
             return ActionResult::err(format!("unknown key {name:?}"));
@@ -1037,7 +1042,6 @@ fn lane_view_to_common(lane: &LaneView) -> rr_common::Lane {
 pub fn new_http_client() -> HyperClient<HttpConnector, Full<Bytes>> {
     HyperClient::builder(TokioExecutor::new()).build_http()
 }
-
 
 #[cfg(test)]
 mod tests {

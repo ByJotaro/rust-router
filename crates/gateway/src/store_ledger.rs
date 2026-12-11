@@ -15,13 +15,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rr_common::Lane;
-use rr_store::{
-    EventRow, NewEvent, NewRequest, Store, StoreError, UsageDayRow, UsageProviderRow,
-};
+use rr_store::{EventRow, NewEvent, NewRequest, Store, StoreError, UsageDayRow, UsageProviderRow};
 
-use crate::ledger::{
-    redact_upstream, Ledger, RequestRecord, ResponseRecord, UpstreamRecord,
-};
+use crate::ledger::{redact_upstream, Ledger, RequestRecord, ResponseRecord, UpstreamRecord};
 use crate::stream::Usage;
 
 /// A pending turn older than this is dropped; it cannot be completed by a
@@ -146,7 +142,10 @@ impl StoreLedger {
         };
         Some(NewRequest {
             ts: None,
-            rid: pending.request.rid.unwrap_or_else(|| pending.request.id.clone()),
+            rid: pending
+                .request
+                .rid
+                .unwrap_or_else(|| pending.request.id.clone()),
             model,
             requested_model: pending.request.model,
             provider,

@@ -48,9 +48,17 @@ pub struct Config {
     /// when unset, so one secret can protect both surfaces if desired.
     #[serde(default)]
     pub ui_token: Option<String>,
-    /// Additional accepted client bearer tokens (virtual keys).
+    /// Additional accepted client bearer tokens (legacy plaintext keys).
     #[serde(default)]
     pub api_keys: Vec<String>,
+    /// Declared virtual keys. Secrets are hashed at startup; only hashes are
+    /// kept in memory. An empty list leaves the legacy `api_keys` behaviour.
+    #[serde(default)]
+    pub virtual_keys: Vec<VirtualKeyConfig>,
+    /// Gateway control-plane policy (idempotency, global quotas). Per-key
+    /// budgets live on each `virtual_keys` entry.
+    #[serde(default)]
+    pub control: ControlConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
@@ -85,6 +93,8 @@ impl Config {
             admin_token: None,
             ui_token: None,
             api_keys: Vec::new(),
+            virtual_keys: Vec::new(),
+            control: ControlConfig::default(),
             providers: vec![ProviderConfig {
                 name: "mock".into(),
                 base_url: "http://127.0.0.1:19100/v1".into(),
@@ -125,6 +135,37 @@ impl Config {
     }
 }
 
+/// One declared virtual key. The plaintext `secret` is accepted only from the
+/// config file (or an environment-backed deployment secret); it is hashed at
+/// startup and never returned by the gateway.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirtualKeyConfig {
+    pub name: String,
+    pub secret: String,
+    /// Model allowlist. Empty means every model the gateway publishes.
+    pub models: Vec<String>,
+    pub requests_per_day: Option<u64>,
+    pub tokens_per_day: Option<u64>,
+    pub max_concurrency: Option<u32>,
+}
+
+/// Daemon-wide control policy. All limits are opt-in; a default `ControlConfig`
+/// keeps the historical "authenticated means allowed" behaviour.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlConfig {
+    /// Replay window for `X-Request-ID` / body-hash idempotency. Zero disables
+    /// idempotency and leaves every request independent.
+    pub idempotency_ttl_seconds: u64,
+    /// Shared daily request budget across virtual keys.
+    pub global_requests_per_day: Option<u64>,
+    /// Shared daily token budget across virtual keys.
+    pub global_tokens_per_day: Option<u64>,
+    /// Shared in-flight request cap across virtual keys.
+    pub global_max_concurrency: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,
@@ -152,17 +193,12 @@ impl ProviderConfig {
     }
 
     pub fn allows(&self, model: &str) -> bool {
-        self.models.is_empty()
-            || self.models.iter().any(|m| m == "*" || m == model)
+        self.models.is_empty() || self.models.iter().any(|m| m == "*" || m == model)
     }
 
     /// Provider publishes this exact id (used for whole-id precedence).
     pub fn publishes(&self, model: &str) -> bool {
-        !self.models.is_empty()
-            && self
-                .models
-                .iter()
-                .any(|m| m != "*" && m == model)
+        !self.models.is_empty() && self.models.iter().any(|m| m != "*" && m == model)
     }
 }
 
@@ -411,11 +447,7 @@ impl Router {
         }
         // Whole-id precedence: a provider that publishes the composite id
         // keeps it even when the first segment names another provider.
-        let whole = self
-            .cfg
-            .providers
-            .iter()
-            .any(|p| p.publishes(&model));
+        let whole = self.cfg.providers.iter().any(|p| p.publishes(&model));
         if !whole {
             if let Some((prov, real)) = model.split_once('/') {
                 if prov.is_empty() || real.is_empty() {
@@ -521,9 +553,7 @@ impl Router {
                             Err(e) => {
                                 last_err = Some(GatewayError::Upstream {
                                     status: 503,
-                                    message: format!(
-                                        "no usable egress: pool acquire failed: {e}"
-                                    ),
+                                    message: format!("no usable egress: pool acquire failed: {e}"),
                                     retry_after: None,
                                     attempts,
                                     retry_ms: started.elapsed().as_millis() as u64,
@@ -538,7 +568,8 @@ impl Router {
                     // client is still sent through the SSE path and the
                     // completion is reassembled after the body.
                     let gate_body = canonical_gate_body(&upstream_body, true);
-                    let gate_headers = gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
+                    let gate_headers =
+                        gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
                     let mut record = UpstreamRecord {
                         provider: provider.name.clone(),
                         url: url.clone(),
@@ -575,15 +606,9 @@ impl Router {
                                 .iter()
                                 .map(|h| (h.name.clone(), h.value.clone()))
                                 .collect();
-                            let mut content_type = resp
-                                .headers
-                                .get("content-type")
-                                .unwrap_or("")
-                                .to_string();
-                            let retry_after = resp
-                                .headers
-                                .get("retry-after")
-                                .map(str::to_string);
+                            let mut content_type =
+                                resp.headers.get("content-type").unwrap_or("").to_string();
+                            let retry_after = resp.headers.get("retry-after").map(str::to_string);
                             let mut body = resp.body;
                             if (200..300).contains(&status) {
                                 if stream {
@@ -602,9 +627,7 @@ impl Router {
                                                     (body, guard),
                                                 )),
                                                 Ok(None) => None,
-                                                Err(e) => {
-                                                    Some((Err(e.to_string()), (body, guard)))
-                                                }
+                                                Err(e) => Some((Err(e.to_string()), (body, guard))),
                                             }
                                         },
                                     );
@@ -674,12 +697,7 @@ impl Router {
                                 .map(Bytes::from)
                                 .unwrap_or_default();
                             let classified = classification.or_else(|| {
-                                rr_gate::classify(
-                                    status,
-                                    &headers_for_class,
-                                    &raw,
-                                    shape_ok,
-                                )
+                                rr_gate::classify(status, &headers_for_class, &raw, shape_ok)
                             });
                             let session_burn = classified.as_ref().is_some_and(|c| {
                                 matches!(
@@ -689,8 +707,8 @@ impl Router {
                                 )
                             });
                             let message = upstream_message(status, &raw);
-                            let terminal_gate = status == 403
-                                && message.to_lowercase().contains("account gate:");
+                            let terminal_gate =
+                                status == 403 && message.to_lowercase().contains("account gate:");
                             last_err = Some(GatewayError::Upstream {
                                 status,
                                 message,
@@ -792,9 +810,10 @@ impl Router {
                             .map(str::to_string);
                         if (200..300).contains(&status) {
                             let body = if stream {
-                                let s = resp.into_body().into_data_stream().map(|r| {
-                                    r.map_err(|e| e.to_string())
-                                });
+                                let s = resp
+                                    .into_body()
+                                    .into_data_stream()
+                                    .map(|r| r.map_err(|e| e.to_string()));
                                 UpstreamBody::Stream(Box::pin(s))
                             } else {
                                 match read_full(resp.into_body()).await {
@@ -809,11 +828,7 @@ impl Router {
                                     }
                                 }
                             };
-                            self.record_provider(
-                                &provider.name,
-                                true,
-                                provider_started.elapsed(),
-                            );
+                            self.record_provider(&provider.name, true, provider_started.elapsed());
                             return Ok(UpstreamResponse {
                                 provider: provider.name.clone(),
                                 model: upstream_model.clone(),
@@ -829,8 +844,8 @@ impl Router {
                         let message = upstream_message(status, &raw);
                         // A terminal account verdict must be surfaced, not
                         // masked by a wildcard provider behind it.
-                        let terminal_gate = status == 403
-                            && message.to_lowercase().contains("account gate:");
+                        let terminal_gate =
+                            status == 403 && message.to_lowercase().contains("account gate:");
                         last_err = Some(GatewayError::Upstream {
                             status,
                             message,
@@ -839,36 +854,25 @@ impl Router {
                             retry_ms: started.elapsed().as_millis() as u64,
                         });
                         if terminal_gate {
-                            self.record_provider(
-                                &provider.name,
-                                false,
-                                provider_started.elapsed(),
-                            );
+                            self.record_provider(&provider.name, false, provider_started.elapsed());
                             return Err(last_err.unwrap());
                         }
-                        let retryable = matches!(
-                            status,
-                            401 | 408 | 425 | 429 | 500..=599
-                        );
+                        let retryable = matches!(status, 401 | 408 | 425 | 429 | 500..=599);
                         if !retryable {
                             break;
                         }
                         if attempt + 1 < max_attempts {
                             // Short paced retry; a day-scale Retry-After is
                             // the client contract's business, not a sleep.
-                            tokio::time::sleep(Duration::from_millis(
-                                25 * u64::from(attempt + 1),
-                            ))
-                            .await;
+                            tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1)))
+                                .await;
                         }
                     }
                     Err(e) => {
                         last_err = Some(GatewayError::Transport(e));
                         if attempt + 1 < max_attempts {
-                            tokio::time::sleep(Duration::from_millis(
-                                25 * u64::from(attempt + 1),
-                            ))
-                            .await;
+                            tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt + 1)))
+                                .await;
                         }
                     }
                 }
@@ -941,7 +945,9 @@ impl Router {
             }
             return Ok(resp);
         }
-        Err(format!("redirect chain exceeded {MAX_REDIRECTS} hops for {url}"))
+        Err(format!(
+            "redirect chain exceeded {MAX_REDIRECTS} hops for {url}"
+        ))
     }
 }
 
@@ -1042,7 +1048,10 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
         else {
             continue;
         };
-        if let Some(reason) = choice.get("finish_reason").and_then(serde_json::Value::as_str) {
+        if let Some(reason) = choice
+            .get("finish_reason")
+            .and_then(serde_json::Value::as_str)
+        {
             if !reason.is_empty() {
                 finish_reason = reason.to_string();
             }
@@ -1167,8 +1176,14 @@ fn gate_seed(proxy: &Option<String>, attempt: u32) -> String {
     )
 }
 
-fn build_request(url: &str, headers: &HeaderMap, body: Bytes) -> Result<Request<Full<Bytes>>, String> {
-    let uri: Uri = url.parse().map_err(|e| format!("invalid upstream url {url}: {e}"))?;
+fn build_request(
+    url: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Request<Full<Bytes>>, String> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("invalid upstream url {url}: {e}"))?;
     let mut req = Request::builder()
         .method(Method::POST)
         .uri(uri)
@@ -1212,12 +1227,7 @@ fn resolve_location(current: &str, location: &str) -> String {
 fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_string(),
-                v.to_str().unwrap_or("").to_string(),
-            )
-        })
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect()
 }
 
@@ -1312,7 +1322,10 @@ mod tests {
 
     #[test]
     fn whole_id_beats_pin_syntax() {
-        let r = router_with(vec![prov("a", &["openai/gpt-5"]), prov("openai", &["gpt-5"])]);
+        let r = router_with(vec![
+            prov("a", &["openai/gpt-5"]),
+            prov("openai", &["gpt-5"]),
+        ]);
         let (model, candidates) = r.resolve("openai/gpt-5").unwrap();
         assert_eq!(model, "openai/gpt-5");
         assert_eq!(candidates.len(), 1);

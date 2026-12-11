@@ -581,8 +581,10 @@ mod tests {
 
     #[test]
     fn warp_driver_uses_the_lane_block_and_rejects_overlap() {
-        let mut cfg = FileConfig::default();
-        cfg.driver = "warp".into();
+        let mut cfg = FileConfig {
+            driver: "warp".into(),
+            ..Default::default()
+        };
         cfg.pool.size = 10;
         cfg.pool.base_socks = 28000;
         cfg.pool.base_http = 28020;

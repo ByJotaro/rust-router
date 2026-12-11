@@ -154,9 +154,7 @@ impl PoolClient {
             Some(id) => json!({"id": id}).to_string(),
             None => "{}".to_string(),
         });
-        let (status, resp) = self
-            .call("POST", "/api/v1/pool/redraw", Some(body))
-            .await?;
+        let (status, resp) = self.call("POST", "/api/v1/pool/redraw", Some(body)).await?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -183,9 +181,7 @@ impl PoolClient {
     }
 
     pub async fn snapshot(&self) -> Result<SnapshotOutcome, String> {
-        let (status, body) = self
-            .call("GET", "/api/v2/pool/snapshot", None)
-            .await?;
+        let (status, body) = self.call("GET", "/api/v2/pool/snapshot", None).await?;
         if !(200..300).contains(&status) {
             return Err(format!(
                 "snapshot HTTP {status}: {}",
@@ -208,10 +204,7 @@ impl PoolClient {
                 None
             }
         };
-        let backends = stats
-            .as_ref()
-            .map(|s| s.backends.as_slice())
-            .unwrap_or(&[]);
+        let backends = stats.as_ref().map(|s| s.backends.as_slice()).unwrap_or(&[]);
         let lanes = snap
             .lanes
             .into_iter()

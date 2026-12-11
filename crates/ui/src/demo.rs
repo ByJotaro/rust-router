@@ -12,8 +12,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use crate::api::{ApiMode, ApiResult, EventStream, RemoteEvent, UiApi};
 use crate::model::{
     ActionResult, GatewayStats, KeyView, LaneView, LogEntry, LogLevel, Notice, PanelSnapshot,
-    PoolView, ProviderKeyView, ProviderState, ProviderView, RequestRow, SeriesPoint,
-    SettingsView, UiAction, UiEvent,
+    PoolView, ProviderKeyView, ProviderState, ProviderView, RequestRow, SeriesPoint, SettingsView,
+    UiAction, UiEvent,
 };
 
 const DEMO_EPOCH_MS: i64 = 1_796_947_200_000; // 2026-12-11T00:00:00Z
@@ -225,8 +225,8 @@ impl UiApi for DemoApi {
 fn build_snapshot(seed: u64) -> PanelSnapshot {
     let gate = GatewayStats {
         requests_total: 412_884,
-        requests_5m: 1_284 + seed as u64 * 7,
-        errors_5m: 9 + seed as u64 % 5,
+        requests_5m: 1_284 + seed * 7,
+        errors_5m: 9 + seed % 5,
         tokens_in: 184_320_000,
         tokens_out: 47_900_000,
         cost_cents: 8_431,
@@ -529,7 +529,7 @@ fn build_requests() -> Vec<RequestRow> {
         .map(|i| RequestRow {
             id: 9_200 + i,
             ts: format!("2026-12-11T08:{:02}:{:02}Z", 59 - i, 59 - (i * 7) % 60),
-            ts_ms: DEMO_EPOCH_MS + 8 * 3_600_000 - (i as i64) * 4_700,
+            ts_ms: DEMO_EPOCH_MS + 8 * 3_600_000 - i * 4_700,
             rid: format!("rid-demo-{i:04}"),
             model: MODELS[i as usize % MODELS.len()].to_owned(),
             requested_model: MODELS[i as usize % MODELS.len()].to_owned(),
@@ -564,7 +564,7 @@ fn build_series(seed: u64, pool_up: u32) -> Vec<SeriesPoint> {
                 ts_ms: start + i as i64 * 60_000,
                 requests,
                 errors,
-                pool_up: (pool_up as i32 - (i as i32 % 3 - 1)).clamp(0, 32) as u32,
+                pool_up: (pool_up as i32 - (i % 3 - 1)).clamp(0, 32) as u32,
                 tokens: requests as u64 * (900 + (i as u64 % 7) * 40),
             }
         })

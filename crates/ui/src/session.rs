@@ -63,7 +63,7 @@ pub enum LiveMsg {
 }
 
 enum SseMsg {
-    Event(RemoteEvent),
+    Event(Box<RemoteEvent>),
     Connection {
         state: ConnectionState,
         attempt: u32,
@@ -180,11 +180,7 @@ async fn run(
 ) {
     let (sse_tx, mut sse_rx) = unbounded_channel::<SseMsg>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let sse_task = tokio::spawn(events_loop(
-        Arc::clone(&http),
-        sse_tx,
-        shutdown_rx,
-    ));
+    let sse_task = tokio::spawn(events_loop(Arc::clone(&http), sse_tx, shutdown_rx));
     let inflight = Arc::new(AtomicBool::new(false));
     let refresh_notify = Arc::new(Notify::new());
     let mut interval_s = refresh_s.max(1);
@@ -238,6 +234,7 @@ async fn run(
             message = sse_rx.recv() => {
                 match message {
                     Some(SseMsg::Event(event)) => {
+                        let event = *event;
                         if matches!(event.event, UiEvent::Gap(_)) {
                             spawn_snapshot(
                                 Arc::clone(&http),
@@ -269,11 +266,7 @@ async fn run(
     sse_task.abort();
 }
 
-fn spawn_snapshot(
-    http: Arc<HttpApi>,
-    msg_tx: Sender<LiveMsg>,
-    inflight: Arc<AtomicBool>,
-) {
+fn spawn_snapshot(http: Arc<HttpApi>, msg_tx: Sender<LiveMsg>, inflight: Arc<AtomicBool>) {
     if inflight.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -288,9 +281,7 @@ fn spawn_snapshot(
                 let _ = msg_tx.send(LiveMsg::SnapshotError(err.message));
             }
             Err(err) => {
-                let _ = msg_tx.send(LiveMsg::SnapshotError(format!(
-                    "snapshot task: {err}"
-                )));
+                let _ = msg_tx.send(LiveMsg::SnapshotError(format!("snapshot task: {err}")));
             }
         }
     });
@@ -358,10 +349,8 @@ async fn events_loop(
         }
         let open_http = Arc::clone(&http);
         let open_cursor = cursor.clone();
-        let opened = tokio::task::spawn_blocking(move || {
-            open_http.events(open_cursor.as_deref())
-        })
-        .await;
+        let opened =
+            tokio::task::spawn_blocking(move || open_http.events(open_cursor.as_deref())).await;
         let stream: ApiResult<EventStream> = match opened {
             Ok(result) => result,
             Err(err) => Err(ApiError::new(format!("sse task: {err}"))),
@@ -384,7 +373,7 @@ async fn events_loop(
                                     if let Some(id) = frame.id.take() {
                                         cursor = Some(id);
                                     }
-                                    if tx.send(SseMsg::Event(frame)).is_err() {
+                                    if tx.send(SseMsg::Event(Box::new(frame))).is_err() {
                                         return;
                                     }
                                 }
@@ -420,7 +409,13 @@ mod tests {
         ];
         assert_eq!(
             labels,
-            ["CONNECTING", "CONNECTED", "RECONNECTING", "UNAUTHORIZED", "STOPPED"]
+            [
+                "CONNECTING",
+                "CONNECTED",
+                "RECONNECTING",
+                "UNAUTHORIZED",
+                "STOPPED"
+            ]
         );
     }
 }

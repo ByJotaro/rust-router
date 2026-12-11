@@ -287,11 +287,7 @@ impl StreamState {
                 // same way the filter does so backfill and completeness see
                 // the call the client assembles.
                 let incoming = tc.function.name.as_deref().unwrap_or("");
-                let current = self
-                    .call_names
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
+                let current = self.call_names.get(&key).cloned().unwrap_or_default();
                 let merged = merge_tool_name(&current, incoming, None);
                 match self.call_names.get_mut(&key) {
                     Some(name) => *name = merged,
@@ -316,10 +312,12 @@ impl StreamState {
     }
 
     fn tool_args_complete(&self) -> bool {
-        self.call_order.iter().all(|key| match self.call_args.get(key) {
-            Some(a) if !a.is_empty() => serde_json::from_slice::<Value>(a).is_ok(),
-            _ => true,
-        })
+        self.call_order
+            .iter()
+            .all(|key| match self.call_args.get(key) {
+                Some(a) if !a.is_empty() => serde_json::from_slice::<Value>(a).is_ok(),
+                _ => true,
+            })
     }
 
     fn reason_answer(&self) -> String {
@@ -569,7 +567,7 @@ impl<'a> SseRelay<'a> {
         if self.usage.total_tokens == 0
             && (self.st.content_bytes > 0 || !self.st.reason_text.is_empty())
         {
-            let ct = ((self.st.content_bytes + self.st.reason_text.len() + 3) / 4) as i64;
+            let ct = (self.st.content_bytes + self.st.reason_text.len()).div_ceil(4) as i64;
             let payload = format!(
                 r#"{{"choices":[],"usage":{{"prompt_tokens":0,"completion_tokens":{ct},"total_tokens":{ct}}}}}"#
             );
@@ -741,12 +739,7 @@ impl<'a> SseRelay<'a> {
             {
                 continue;
             }
-            let emitted = self
-                .st
-                .name_emitted
-                .get(&key)
-                .copied()
-                .unwrap_or(false);
+            let emitted = self.st.name_emitted.get(&key).copied().unwrap_or(false);
             let mut call = json!({
                 "index": key.tool,
                 "function": {"name": name, "arguments": "{}"}
@@ -844,10 +837,7 @@ struct ErrorView {
 }
 
 fn finish_present(fr: Option<&Value>) -> bool {
-    match fr {
-        Some(Value::Null) | None => false,
-        _ => true,
-    }
+    !matches!(fr, Some(Value::Null) | None)
 }
 
 fn has_tool_calls(ch: &ChunkView) -> bool {
@@ -856,7 +846,11 @@ fn has_tool_calls(ch: &ChunkView) -> bool {
 
 fn chunk_has_text(ch: &ChunkView) -> bool {
     ch.choices.iter().any(|c| {
-        c.delta.content.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        c.delta
+            .content
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
             || c.delta
                 .reasoning_content
                 .as_deref()
@@ -1025,11 +1019,8 @@ fn filter_tool_calls(
         .get("choices")
         .and_then(Value::as_array)
         .map(|cs| {
-            cs.iter().any(|c| {
-                c.get("delta")
-                    .and_then(|d| d.get("tool_calls"))
-                    .is_some()
-            })
+            cs.iter()
+                .any(|c| c.get("delta").and_then(|d| d.get("tool_calls")).is_some())
         })
         .unwrap_or(false);
     if !has_calls {
@@ -1256,10 +1247,7 @@ fn strip_reasoning_bytes(payload: &[u8]) -> Vec<u8> {
     }
     if let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) {
         for choice in choices.iter_mut() {
-            let Some(delta) = choice
-                .get_mut("delta")
-                .and_then(Value::as_object_mut)
-            else {
+            let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
                 continue;
             };
             for key in ["reasoning_content", "reasoning"] {
@@ -1396,10 +1384,7 @@ pub fn non_sse_to_delta_chunks(body: &[u8], allowed: Option<&HashSet<String>>) -
             let args = if args_raw.is_empty() { "{}" } else { args_raw };
             let mut call = Map::new();
             call.insert("index".into(), json!(i));
-            call.insert(
-                "function".into(),
-                json!({"name": name, "arguments": args}),
-            );
+            call.insert("function".into(), json!({"name": name, "arguments": args}));
             if let Some(id) = tc.get("id").and_then(Value::as_str) {
                 if !id.is_empty() {
                     call.insert("id".into(), Value::String(id.to_string()));
@@ -1454,7 +1439,11 @@ pub fn non_sse_to_delta_chunks(body: &[u8], allowed: Option<&HashSet<String>>) -
 
 /// Relay a non-SSE upstream body as one content chunk (plus finish and
 /// usage), always terminated by `[DONE]`.
-pub fn relay_non_sse(body: &[u8], sink: &mut dyn SseSink, allowed: Option<&HashSet<String>>) -> RelayOutcome {
+pub fn relay_non_sse(
+    body: &[u8],
+    sink: &mut dyn SseSink,
+    allowed: Option<&HashSet<String>>,
+) -> RelayOutcome {
     let mut usage = Usage::default();
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         if let Some(u) = v.get("usage") {
@@ -1611,7 +1600,10 @@ mod tests {
         let joined = lines.join("|");
         assert!(joined.contains("final answer"));
         assert!(joined.contains("\"finish_reason\":\"stop\""));
-        assert_eq!(lines.iter().filter(|l| l.contains("finish_reason")).count(), 1);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("finish_reason")).count(),
+            1
+        );
         assert_eq!(lines.last().unwrap(), "[DONE]");
     }
 
@@ -1693,7 +1685,8 @@ mod tests {
 
     #[tokio::test]
     async fn usage_synthesized_when_missing() {
-        let up = "data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"}}]}\n\ndata: [DONE]\n\n";
+        let up =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"}}]}\n\ndata: [DONE]\n\n";
         let (lines, _) = run(up, true, None, false).await;
         let usage: Vec<&String> = lines.iter().filter(|l| l.contains("\"usage\":")).collect();
         assert_eq!(usage.len(), 1);
@@ -1704,12 +1697,15 @@ mod tests {
 
     #[tokio::test]
     async fn cut_mid_arguments_closes_length_without_call() {
-        let parts = vec![
+        let parts = [
             b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n".to_vec(),
         ];
         let stream = futures_util::stream::iter(vec![
             Ok::<Bytes, std::io::Error>(Bytes::from(parts[0].clone())),
-            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
         ]);
         let mut sink = VecSink::default();
         let out = relay_sse(
@@ -1838,7 +1834,9 @@ mod tests {
         assert!(joined.contains("\"type\":\"function\""), "{joined}");
         let mut args = String::new();
         for line in &lines {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
             if let Some(choices) = v.get("choices").and_then(Value::as_array) {
                 for c in choices {
                     if let Some(calls) = c
@@ -1861,7 +1859,10 @@ mod tests {
         }
         let parsed: Value = serde_json::from_str(&args).expect("assembled arguments");
         assert_eq!(parsed["path"], "x");
-        assert!(joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+        assert!(
+            joined.contains("\"finish_reason\":\"tool_calls\""),
+            "{joined}"
+        );
     }
 
     // Even when the first fragment is itself a declared tool name, the longer
@@ -1919,10 +1920,22 @@ mod tests {
 
     #[tokio::test]
     async fn empty_final_names_upstream_empty() {
-        let (lines, retry) = run("data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n", false, None, false).await;
+        let (lines, retry) = run(
+            "data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n",
+            false,
+            None,
+            false,
+        )
+        .await;
         assert!(retry);
         assert!(lines.is_empty());
-        let (lines, retry) = run("data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n", true, None, false).await;
+        let (lines, retry) = run(
+            "data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n",
+            true,
+            None,
+            false,
+        )
+        .await;
         assert!(!retry);
         let joined = lines.join("|");
         assert!(joined.contains("upstream_empty"));

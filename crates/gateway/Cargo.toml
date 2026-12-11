@@ -2,9 +2,13 @@
 name = "rr-gateway"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 rr-common = { path = "../common" }
+rr-control = { path = "../control" }
+rr-responses = { path = "../responses" }
 rr-store = { path = "../store" }
 rr-pool = { path = "../pool" }
 rr-gate = { path = "../gate" }
