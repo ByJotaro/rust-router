@@ -596,7 +596,9 @@ fn stream_parallel_tool_calls_keep_indices() {
 #[test]
 fn stream_crlf_frames_are_parsed() {
     let sse = String::from_utf8(fixture("stream_text.sse")).unwrap();
-    let crlf = sse.replace('\n', "\r\n").into_bytes();
+    // Git may check the fixture out with CRLF on Windows; normalize first so
+    // the test exercises exactly one CR before every LF.
+    let crlf = sse.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
     let events = run_stream(&crlf, 5);
     assert_eq!(delta_text(&events, "response.output_text.delta"), "Hello");
     assert_eq!(find(&events, "response.output_text.done")["text"], "Hello");

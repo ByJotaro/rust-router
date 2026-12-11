@@ -1,0 +1,4 @@
+* text=auto
+# Wire fixtures are byte-level contracts; they must stay LF in every checkout.
+*.sse text eol=lf
+*.json text eol=lf
