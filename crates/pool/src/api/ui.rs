@@ -35,6 +35,7 @@ use crate::control::ActivityEntry;
 
 const SSE_TICK: Duration = Duration::from_secs(1);
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+#[cfg(windows)]
 const AUTOSTART_ENTRY: &str = "wrouter";
 
 /// Register the full `/api/v1/ui/*` surface. Callers merge this into the
@@ -227,6 +228,7 @@ fn open_target(path: &std::path::Path) -> Result<(), UiHostError> {
 }
 
 impl LocalUiHost {
+    #[cfg(windows)]
     fn autostart_command() -> Result<String, UiHostError> {
         let exe = std::env::current_exe()
             .map_err(|err| UiHostError::Failed(format!("current exe: {err}")))?;

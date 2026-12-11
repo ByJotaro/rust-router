@@ -91,13 +91,18 @@ pub fn status(stack_script: Option<&str>) -> AutostartStatus {
             }
         }
     };
-    let out = run_quiet("reg.exe", &["query", RUN_KEY, "/v", RUN_VALUE]);
+    run_value_status(RUN_VALUE, &script)
+}
+
+#[cfg(windows)]
+fn run_value_status(value: &str, script: &Path) -> AutostartStatus {
+    let out = run_quiet("reg.exe", &["query", RUN_KEY, "/v", value]);
     let enabled = out.map(|o| o.status.success()).unwrap_or(false);
     AutostartStatus {
         supported: true,
         enabled,
         detail: if enabled {
-            format!("HKCU Run: {RUN_VALUE}")
+            format!("HKCU Run: {value}")
         } else {
             format!("not registered: {}", script.display())
         },
@@ -105,14 +110,18 @@ pub fn status(stack_script: Option<&str>) -> AutostartStatus {
 }
 
 #[cfg(windows)]
-pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus, String> {
+fn set_enabled_for(
+    value: &str,
+    stack_script: &str,
+    enabled: bool,
+) -> Result<AutostartStatus, String> {
     let script = resolve_stack_script(Some(stack_script))?;
     if enabled {
         let command = compose_windows_command(hidden_launcher().as_deref(), &script)?;
         let out = run_quiet(
             "reg.exe",
             &[
-                "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &command, "/f",
+                "add", RUN_KEY, "/v", value, "/t", "REG_SZ", "/d", &command, "/f",
             ],
         )?;
         if !out.status.success() {
@@ -122,7 +131,7 @@ pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus,
             ));
         }
     } else {
-        let out = run_quiet("reg.exe", &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])?;
+        let out = run_quiet("reg.exe", &["delete", RUN_KEY, "/v", value, "/f"])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !stderr.contains("unable to find") && !stderr.contains("не удалось найти")
@@ -131,7 +140,12 @@ pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus,
             }
         }
     }
-    Ok(status(Some(stack_script)))
+    Ok(run_value_status(value, &script))
+}
+
+#[cfg(windows)]
+pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus, String> {
+    set_enabled_for(RUN_VALUE, stack_script, enabled)
 }
 
 #[cfg(not(windows))]
@@ -145,9 +159,9 @@ fn autostart_file() -> PathBuf {
 
 #[cfg(not(windows))]
 pub fn desktop_entry(script: &Path) -> String {
-    let script = script.display();
+    let exec = format!("/bin/sh \"{}\" --no-panel", script.display());
     format!(
-        "[Desktop Entry]\nType=Application\nName=rust-router\nComment=One-process Rust router stack\nExec=/bin/sh "{script}" --no-panel\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=rust-router\nComment=One-process Rust router stack\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
@@ -243,5 +257,19 @@ mod tests {
         let status = super::status(Some(script));
         assert!(status.supported, "{}", status.detail);
         assert!(status.detail.contains("HKCU") || status.detail.contains("not registered"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toggle_writes_and_removes_a_unique_value() {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/start-rust-stack.ps1"
+        );
+        let value = format!("rust-router-stack-selftest-{}", std::process::id());
+        let enabled = super::set_enabled_for(&value, script, true).expect("enable");
+        assert!(enabled.enabled, "{}", enabled.detail);
+        let disabled = super::set_enabled_for(&value, script, false).expect("disable");
+        assert!(!disabled.enabled, "{}", disabled.detail);
     }
 }
