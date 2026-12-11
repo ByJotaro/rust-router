@@ -1207,6 +1207,7 @@ fn responses_error_response(ctx: &rr_responses::ResponseContext, err: &GatewayEr
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn responses_stream(
     gw: Arc<Gateway>,
     id: String,

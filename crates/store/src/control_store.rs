@@ -146,6 +146,7 @@ struct Counters {
     inflight: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check(
     scope: QuotaScope,
     key: Option<&KeyId>,
@@ -517,8 +518,9 @@ impl ControlStore for SqliteControlStore {
     }
 
     fn idem_get(&self, scope: &str, key: &str) -> ControlResult<Option<StoredIdempotency>> {
+        type IdemRow = (String, String, i64, String, Vec<u8>, i64, i64);
         let conn = self.conn();
-        let row: Option<(String, String, i64, String, Vec<u8>, i64, i64)> = conn
+        let row: Option<IdemRow> = conn
             .query_row(
                 "SELECT request_hash, scope, status, content_type, response, created_ms, expires_ms
                  FROM control_idempotency WHERE scope = ? AND idem_key = ?",

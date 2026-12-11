@@ -53,10 +53,6 @@ pub fn convert(go: &ArouterConfig) -> Converted {
                 pool_token = Some(p.transport.token.clone());
             }
         }
-        if p.disabled_models.len() > 0 {
-            // Handled in convert_provider; this branch keeps the field from
-            // looking unused if the provider has no models list.
-        }
         if !p.model_map.is_empty() {
             warnings.push(format!(
                 "provider {name}: model_map is not supported by the Rust runtime; upstream ids stay unchanged"

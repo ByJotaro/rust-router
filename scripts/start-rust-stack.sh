@@ -84,6 +84,7 @@ curl -fsS -H "Authorization: Bearer $admin_token" http://127.0.0.1:9002/api/v1/u
 if [ "$panel" = 1 ] && [ -x "$release/panel" ]; then
   nohup "$release/panel" --api http://127.0.0.1:9002 --token "$admin_token" \
     --pool-api http://127.0.0.1:8787 --pool-token "$pool_token" \
+    --stack-script "$repo/scripts/start-rust-stack.sh" \
     >"$logs/panel.out.log" 2>"$logs/panel.err.log" &
   echo $! >"$ai_state/panel.pid"
 fi

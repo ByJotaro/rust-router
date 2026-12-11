@@ -1049,11 +1049,13 @@ mod tests {
 
     #[test]
     fn pool_snapshot_separates_empty_from_unavailable() {
-        let mut snap = PoolSnapshot::default();
-        snap.accounts_error = Some(PoolSectionError {
-            message: "connection refused".to_owned(),
-            status: None,
-        });
+        let mut snap = PoolSnapshot {
+            accounts_error: Some(PoolSectionError {
+                message: "connection refused".to_owned(),
+                status: None,
+            }),
+            ..PoolSnapshot::default()
+        };
         snap.pool = Some(PoolStatusView::default());
         snap.status = Some(WrouterStatus::default());
         snap.servers_error = Some(PoolSectionError {

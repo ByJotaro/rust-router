@@ -135,21 +135,11 @@ pub trait ServerScanner: Send + Sync {
 
 /// Optional real services wired into the control API. `router_with` keeps the
 /// honest-empty stand behaviour; `wrouter` passes implementations here.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Services {
     pub accounts: Option<Arc<dyn AccountRegistry>>,
     pub scanner: Option<Arc<dyn ServerScanner>>,
     pub proxy_auth_mode: String,
-}
-
-impl Default for Services {
-    fn default() -> Self {
-        Self {
-            accounts: None,
-            scanner: None,
-            proxy_auth_mode: String::new(),
-        }
-    }
 }
 
 /// Process-local job registry for asynchronous account registration and

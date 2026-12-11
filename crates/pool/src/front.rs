@@ -682,6 +682,7 @@ impl Drop for ProxyFront {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_http(
     listener: TcpListener,
     pool: Arc<PoolManager>,
@@ -735,6 +736,7 @@ async fn serve_http(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http(
     mut client: TcpStream,
     peer: String,
@@ -821,6 +823,7 @@ async fn handle_http(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_socks(
     listener: TcpListener,
     pool: Arc<PoolManager>,
@@ -874,6 +877,7 @@ async fn serve_socks(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_socks(
     mut client: TcpStream,
     peer: String,

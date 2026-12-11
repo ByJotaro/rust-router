@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod app;
+pub mod autostart;
 pub mod demo;
 pub mod i18n;
 pub mod model;
@@ -13,6 +14,7 @@ pub mod pool_api;
 pub mod session;
 pub mod sparkline;
 pub mod theme;
+pub mod tray;
 pub mod widgets;
 
 pub use app::{render_headless, run_native, HeadlessReport, PanelApp};

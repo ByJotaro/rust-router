@@ -238,7 +238,8 @@ if (-not $NoPanel -and (Test-Path $panel)) {
         '--api', 'http://127.0.0.1:9002',
         '--token', $adminToken,
         '--pool-api', 'http://127.0.0.1:8787',
-        '--pool-token', $poolToken
+        '--pool-token', $poolToken,
+        '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1')
     )
 }
 

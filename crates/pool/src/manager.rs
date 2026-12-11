@@ -391,8 +391,8 @@ impl PoolManager {
         }
         ok += ok_static.load(Ordering::Relaxed);
         for runtime in warp_lanes {
-            let res = self.driver.start(&runtime);
-            if self.apply_start(&runtime, res) {
+            let res = self.driver.start(runtime);
+            if self.apply_start(runtime, res) {
                 ok += 1;
             }
         }

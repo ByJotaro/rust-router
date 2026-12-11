@@ -61,6 +61,12 @@ fn shell_renders_tabs_and_mock_data() {
     assert!(h.query_by_label("Настройки").is_some(), "settings heading");
     assert!(h.query_all_by_label("eframe").count() >= 2, "about row");
     assert!(h.query_all_by_label("egui").count() >= 2, "about egui row");
+    assert!(h.query_by_label("Автозапуск").is_some(), "autostart card");
+    assert!(
+        h.query_by_label_contains("launcher not configured")
+            .is_some(),
+        "demo explains the missing --stack-script"
+    );
 }
 
 #[test]

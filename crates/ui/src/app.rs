@@ -15,6 +15,7 @@ use eframe::egui::{
 use rr_common::LaneState;
 
 use crate::api::{ApiError, ApiMode, EventStream, UiApi};
+use crate::autostart::{self, AutostartStatus};
 use crate::demo::{DemoApi, DemoPoolApi};
 use crate::i18n::{tr, Lang};
 use crate::model::{
@@ -321,7 +322,7 @@ enum Task {
 
 enum TaskDone {
     Snapshot(Result<Box<PanelSnapshot>, ApiError>),
-    Action(UiAction, Result<ActionResult, ApiError>),
+    Action(Box<(UiAction, Result<ActionResult, ApiError>)>),
 }
 
 pub struct PanelApp {
@@ -356,6 +357,12 @@ pub struct PanelApp {
     provider_edit: Option<ProviderEdit>,
     created_secret: Option<(String, String)>,
     pool: PoolUi,
+    tray: Option<crate::tray::Tray>,
+    quitting: bool,
+    stack_script: Option<String>,
+    autostart_status: Option<AutostartStatus>,
+    autostart_checked: bool,
+    autostart_error: Option<String>,
 }
 
 impl PanelApp {
@@ -457,6 +464,12 @@ impl PanelApp {
             provider_edit: None,
             created_secret: None,
             pool: PoolUi::default(),
+            tray: None,
+            quitting: false,
+            stack_script: None,
+            autostart_status: None,
+            autostart_checked: false,
+            autostart_error: None,
         }
     }
 
@@ -466,6 +479,54 @@ impl PanelApp {
         let mut app = Self::with_api(Arc::new(DemoApi::new(7)));
         app.attach_pool_api(Arc::new(DemoPoolApi::new()));
         app
+    }
+
+    /// Launcher used by the Settings autostart toggle. The start script passes
+    /// its own repo path, so a moved install never edits an unrelated entry.
+    pub fn set_stack_script(&mut self, script: Option<String>) {
+        self.stack_script = script.filter(|s| !s.trim().is_empty());
+        self.autostart_checked = false;
+        self.autostart_status = None;
+        self.autostart_error = None;
+    }
+
+    /// Attach the native tray (Windows). Headless and non-Windows builds skip
+    /// this; a missing tray must not disable the panel.
+    pub fn attach_tray(&mut self, tray: Option<crate::tray::Tray>) {
+        self.tray = tray;
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let show = tray.take_show();
+        let quit = tray.quit_requested();
+        if show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        if quit {
+            self.quitting = true;
+            self.tray = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            // Close-to-tray: the process and the API session stay alive; the
+            // tray icon is the only way back. Quit is an explicit menu action.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn autostart_status(&mut self) -> AutostartStatus {
+        if !self.autostart_checked {
+            self.autostart_checked = true;
+            self.autostart_status = Some(autostart::status(self.stack_script.as_deref()));
+        }
+        self.autostart_status.clone().unwrap_or_default()
     }
 
     /// Attach an in-process pool API (demo/tests). Real use goes through
@@ -481,11 +542,12 @@ impl PanelApp {
         match PoolSession::spawn(base.clone(), token) {
             Ok(session) => self.pool = PoolUi::remote(session),
             Err(err) => {
-                let mut pool = PoolUi::default();
-                pool.conn = PoolConnectionState::Stopped;
-                pool.conn_detail = err.clone();
-                pool.error = Some(format!("pool IO thread: {err} ({base})"));
-                self.pool = pool;
+                self.pool = PoolUi {
+                    conn: PoolConnectionState::Stopped,
+                    conn_detail: err.clone(),
+                    error: Some(format!("pool IO thread: {err} ({base})")),
+                    ..PoolUi::default()
+                };
             }
         }
     }
@@ -631,7 +693,7 @@ impl PanelApp {
                     Task::Snapshot => TaskDone::Snapshot(api.snapshot().map(Box::new)),
                     Task::Action(action) => {
                         let result = api.action(&action);
-                        TaskDone::Action(action, result)
+                        TaskDone::Action(Box::new((action, result)))
                     }
                 };
                 let _ = tx.send(done);
@@ -702,19 +764,24 @@ impl PanelApp {
                     self.error = Some(format!("snapshot: {}", err.message));
                     self.last_refresh = Instant::now();
                 }
-                TaskDone::Action(action, Ok(res)) => {
-                    self.status = Some(self.action_status(action.name(), &res));
-                    self.capture_secret(&res);
-                    if res.ok {
-                        self.refresh_snapshot_sync();
+                TaskDone::Action(payload) => {
+                    let (action, result) = *payload;
+                    match result {
+                        Ok(res) => {
+                            self.status = Some(self.action_status(action.name(), &res));
+                            self.capture_secret(&res);
+                            if res.ok {
+                                self.refresh_snapshot_sync();
+                            }
+                        }
+                        Err(err) => {
+                            self.status = Some(StatusMsg {
+                                text: format!("{}: {}", action.name(), err.message),
+                                ok: false,
+                            });
+                            self.error = Some(err.message);
+                        }
                     }
-                }
-                TaskDone::Action(action, Err(err)) => {
-                    self.status = Some(StatusMsg {
-                        text: format!("{}: {}", action.name(), err.message),
-                        ok: false,
-                    });
-                    self.error = Some(err.message);
                 }
             }
         }
@@ -1239,6 +1306,7 @@ impl PanelApp {
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.configure(&ctx);
+        self.poll_tray(&ctx);
         self.poll_tasks();
         self.poll_events();
         self.poll_remote(&ctx);
@@ -3446,6 +3514,70 @@ impl PanelApp {
                 );
             });
         });
+        let autostart_state = self.autostart_status();
+        let autostart_error = self.autostart_error.clone();
+        let mut autostart_toggle = None;
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Автозапуск", "Autostart"),
+                tr(lang, "стек при входе в систему", "stack at login"),
+            );
+            if autostart_state.supported {
+                let mut enabled = autostart_state.enabled;
+                if ui
+                    .checkbox(
+                        &mut enabled,
+                        tr(
+                            lang,
+                            "Запускать rust-router при входе",
+                            "Start rust-router at login",
+                        ),
+                    )
+                    .changed()
+                {
+                    autostart_toggle = Some(enabled);
+                }
+            } else {
+                ui.label(
+                    RichText::new(&autostart_state.detail)
+                        .size(11.0)
+                        .color(p.faint),
+                );
+            }
+            if autostart_state.supported {
+                ui.label(
+                    RichText::new(&autostart_state.detail)
+                        .size(10.5)
+                        .color(p.faint),
+                );
+            }
+            if let Some(err) = &autostart_error {
+                ui.label(RichText::new(err).size(10.5).color(p.err));
+            }
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Windows: HKCU Run; Linux: XDG autostart. Запись запускает start-rust-stack с --no-panel.",
+                    "Windows: HKCU Run; Linux: XDG autostart. The entry runs start-rust-stack with --no-panel.",
+                ))
+                .size(10.0)
+                .color(p.faint),
+            );
+        });
+        if let Some(enabled) = autostart_toggle {
+            if let Some(script) = self.stack_script.clone() {
+                match autostart::set_enabled(&script, enabled) {
+                    Ok(status) => {
+                        self.autostart_status = Some(status);
+                        self.autostart_error = None;
+                    }
+                    Err(err) => self.autostart_error = Some(err),
+                }
+            }
+        }
         if prefs_lang != lang_before {
             self.prefs.lang = prefs_lang;
         }
@@ -4504,6 +4636,7 @@ pub fn run_native(app: PanelApp) -> eframe::Result<()> {
             // The style is applied on the first update; nothing here needs a
             // WebView or a backend binding.
             app.configure(&_cc.egui_ctx);
+            app.attach_tray(crate::tray::Tray::start());
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )

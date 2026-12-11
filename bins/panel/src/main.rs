@@ -28,6 +28,8 @@ struct Args {
     token: String,
     pool_api: String,
     pool_token: String,
+    stack_script: Option<String>,
+    tray_selftest: bool,
     lang: Option<Lang>,
 }
 
@@ -41,6 +43,10 @@ impl Default for Args {
             token: std::env::var("RR_UI_TOKEN").unwrap_or_default(),
             pool_api: std::env::var("RR_POOL_URL").unwrap_or_else(|_| DEFAULT_POOL_API.to_owned()),
             pool_token: std::env::var("RR_POOL_TOKEN").unwrap_or_default(),
+            stack_script: std::env::var("RR_STACK_SCRIPT")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            tray_selftest: false,
             lang: None,
         }
     }
@@ -60,6 +66,18 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.tray_selftest {
+        let tray = rr_ui::tray::Tray::start();
+        if let Some(tray) = tray {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(tray);
+            println!("tray selftest: ok (icon added and removed)");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("tray selftest: unavailable (non-Windows or Shell_NotifyIconW failed)");
+        return ExitCode::FAILURE;
+    }
+
     let mut app = if args.demo {
         PanelApp::demo()
     } else {
@@ -70,6 +88,7 @@ fn main() -> ExitCode {
     if let Some(lang) = args.lang {
         app.prefs_mut().lang = lang;
     }
+    app.set_stack_script(args.stack_script.clone());
 
     if args.headless {
         run_headless(&mut app, &args)
@@ -245,6 +264,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
             "--pool-token" => {
                 args.pool_token = it.next().ok_or("--pool-token needs a value")?;
             }
+            "--stack-script" => {
+                args.stack_script = Some(it.next().ok_or("--stack-script needs a path")?);
+            }
+            "--tray-selftest" => args.tray_selftest = true,
             "--lang" => {
                 let raw = it.next().ok_or("--lang needs ru or en")?;
                 args.lang =
