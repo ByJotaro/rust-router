@@ -222,6 +222,10 @@ mod imp {
             false
         }
     }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {}
+    }
 }
 
 pub use imp::Tray;
