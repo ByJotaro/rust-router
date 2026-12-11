@@ -55,7 +55,7 @@ as pending, do not assume it exists because a route or struct is present.
 |---|---|---|
 | `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint; per-key lifetime USD budget; durable SQLite control plane (keys, quotas, idempotency); Go admin routes `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` (honest book answer) | Go admin/UI breadth beyond those routes, full Responses input-item coverage |
 | `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool observed on the dev machine (230 lanes / 164 distinct `/64`; no retained artifact) | MASQUE/TUN modes, SOCKS5 UDP, full AS13335 sweep, Go admin-API breadth, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Provider-key add/enable/default/proxy editing (in progress); config editor; reasoning-policy editor; combos/usage tabs |
+| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test and bulk add/enable/default/provider-key editing, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Add-provider form; full YAML config editor; reasoning-policy editor; combos/usage tabs |
 | `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, durable control store, tests | wrouter does not use the SQLite store yet |
 | `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
 | `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
@@ -71,7 +71,9 @@ that as unavailable, not healthy.
 
 Requirements: Rust with the Windows GNU toolchain on Windows, plus the
 toolchain paths used by the scripts. The repository contains all build inputs;
-runtime data goes under `.run/` (or another explicitly chosen data root).
+build artifacts go to `dist/` and `D:/OMP_TMP/rr-target-main`, test/stand
+state goes to `D:/OMP_TMP/rust-router-*`, and each process takes an explicit
+`--data-root` for runtime data.
 
 Windows (PowerShell, from the repository root):
 
