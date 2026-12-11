@@ -13,18 +13,27 @@ current exact engine, but it costs a C build and FFI. Options found:
 | `openssl` / upstream `rustls` | OpenSSL / rustls | Cipher/group/ALPN knobs only; no arbitrary extension order/raw hello | C/Rust | Cannot reproduce the measured hello. |
 | hand FFI to `third_party/boringssl` | BoringSSL | Full | C + custom FFI | Reference oracle; fallback only. |
 
-## Decision
+## Decision — measured 2026-12-11
 
-Use `shaped-rustls` as the production gate transport. Keep the BoringSSL source
-and/or the Go `cliHelloSpec()` as the byte oracle. Acceptance:
+**Adopt `shaped-rustls 0.23.4600` + `aws-lc-rs`.** Do not use the `ring`
+backend for this profile: it cannot generate the required X25519MLKEM768 key
+share (`ClientHello key share group is not supported by this config`). Ring can
+only inject a placeholder share for a structural diff.
 
-1. `ClientHelloPlan::with_capture` produces a hello that matches the captured
-   Bun/opencode hello on cipher list, extension list/order, supported groups,
-   ALPN, and record framing; random/keyshare bytes may vary.
-2. A real minimal request through one test lane returns 200 with the OMP body.
-3. If the handshake fails because Cloudflare selects X25519MLKEM768 and the
-   chosen provider cannot complete it, fall back to `aws-lc-rs`; if that still
-   fails, use `wreq`/BoringSSL.
+Measured evidence:
+- The Go `cliHelloSpec()` oracle captured 1502 bytes.
+- `shaped-rustls` capture matched it with **0 differing unmasked bytes**: same
+  record length 1497, cipher list, 13-extension order, groups, sigalgs, ALPN,
+  key-share groups, and bodies; only random/session-id/keyshare payloads vary.
+- A real TLS 1.3 handshake through two independent live WARP lanes succeeded
+  (AES_128_GCM, ALPN http/1.1) and reached Cloudflare's quota accounting.
+- Both live POSTs returned `429 FreeUsageLimitError` with `Retry-After` summing
+  exactly to UTC midnight — a per-lane/`/64` day budget, not a TLS refusal.
+  The missing positive control is one POST after 00:00 UTC on a lane with
+  remaining budget; that is the final acceptance step.
+
+BoringSSL remains only a byte oracle/fallback. Fall back only if a measured
+failure appears under load; do not add FFI pre-emptively.
 
 ## Sources
 

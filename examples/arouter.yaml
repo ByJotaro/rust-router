@@ -1,0 +1,26 @@
+# Isolated arouter test stand. Test ports only (docs/PORTS.md).
+# Tokens below are obvious test placeholders, not secrets. Override them for
+# anything reachable beyond loopback, and never reuse them on the live stack.
+listen: 127.0.0.1:19001
+ui_listen: 127.0.0.1:19002
+admin_token: test-only-admin-token
+ui_token: test-only-ui-token
+mock: true
+mock_listen: 127.0.0.1:19100
+data_root: .run/docs-arouter
+
+# The embedded mock provider is a local fake upstream. The model names select
+# the relay cases (tool calls, split deltas, empty/reasoning turns, redirects).
+providers:
+  - name: mock
+    base_url: http://127.0.0.1:19100/v1
+    api_keys: []
+    models:
+      - mock
+      - mock-tools
+      - mock-split
+      - mock-invent
+      - mock-text
+      - mock-reasoning
+      - mock-empty
+      - mock-redirect

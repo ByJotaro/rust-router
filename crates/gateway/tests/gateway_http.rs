@@ -1,0 +1,422 @@
+//! End-to-end stand: real mock provider, real router, real gateway, real
+//! HTTP. Only the ports are ephemeral (29000-29999 per docs/PORTS.md).
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderMap, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use rr_gateway::ledger::MemoryLedger;
+use rr_gateway::mock;
+use rr_gateway::{Config, Gateway, ProviderConfig};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+
+static NEXT_PORT: AtomicU16 = AtomicU16::new(29000);
+
+async fn spawn(app: Router) -> SocketAddr {
+    for _ in 0..200 {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        if port >= 30000 {
+            NEXT_PORT.store(29000, Ordering::Relaxed);
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            return addr;
+        }
+    }
+    panic!("no free test port in 29000-29999");
+}
+
+struct Stand {
+    gateway: SocketAddr,
+    ui: SocketAddr,
+    ledger: Arc<MemoryLedger>,
+}
+
+async fn stand() -> Stand {
+    let mock_addr = spawn(mock::mock_app()).await;
+    let cfg = Config {
+        listen: None,
+        admin_token: None,
+        ui_token: Some(UI_TOKEN.into()),
+        api_keys: Vec::new(),
+        ui_listen: None,
+        data_root: "D:/OMP_TMP/rr-gateway-test".into(),
+        providers: vec![ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{mock_addr}/v1"),
+            models: [
+                "mock-text",
+                "mock-tools",
+                "mock-split",
+                "mock-invent",
+                "mock-reasoning",
+                "mock-empty",
+                "mock-redirect",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            api_keys: Vec::new(),
+            transport: "direct".into(),
+            proxy: None,
+        }],
+        mock: false,
+        mock_listen: None,
+        ledger: String::new(),
+        pool_url: None,
+        pool_token: None,
+        pool_static: Vec::new(),
+    };
+    let ledger = Arc::new(MemoryLedger::new());
+    let gateway = Gateway::new(cfg, ledger.clone());
+    let gateway_addr = spawn(gateway.app()).await;
+    let ui_addr = spawn(gateway.ui_app()).await;
+    Stand {
+        gateway: gateway_addr,
+        ui: ui_addr,
+        ledger,
+    }
+}
+
+const UI_TOKEN: &str = "ui-secret";
+
+async fn ui_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(format!("http://{addr}{path}"));
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+            Full::new(Bytes::from(value.to_string()))
+        }
+        None => Full::new(Bytes::new()),
+    };
+    let resp = client.request(builder.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
+async fn post(addr: SocketAddr, body: Value) -> (StatusCode, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes)
+}
+
+fn sse_events(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Concatenate the arguments of every tool-call delta, as an OpenAI client
+/// does, and parse the result as one JSON document.
+fn assembled_arguments(events: &[String]) -> String {
+    let mut args = String::new();
+    for event in events {
+        let Ok(v) = serde_json::from_str::<Value>(event) else {
+            continue;
+        };
+        let Some(choices) = v.get("choices").and_then(Value::as_array) else {
+            continue;
+        };
+        for choice in choices {
+            let Some(calls) = choice
+                .get("delta")
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for call in calls {
+                if let Some(a) = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    args.push_str(a);
+                }
+            }
+        }
+    }
+    args
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_stream_text_and_four_level_ledger() {
+    let s = stand().await;
+    let (status, body) = post(
+        s.gateway,
+        json!({"model": "mock-text", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"],
+        "MOCK_OK non-stream"
+    );
+
+    let requests = s.ledger.requests();
+    assert_eq!(requests.len(), 1);
+    let id = &requests[0].id;
+    assert!(!s.ledger.upstream_records(id).is_empty(), "upstream level");
+    assert_eq!(s.ledger.responses(id).len(), 1, "response level");
+    assert_eq!(s.ledger.usages(id).len(), 1, "usage level");
+    assert_eq!(s.ledger.usages(id)[0].total_tokens, 15);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_stream_tool_call_is_relayed() {
+    let s = stand().await;
+    let (status, body) = post(
+        s.gateway,
+        json!({
+            "model": "mock-tools",
+            "messages": [{"role": "user", "content": "time"}],
+            "tools": [{"type": "function", "function": {"name": "get_time", "parameters": {}}}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "get_time");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["command"], "echo MOCK_OK");
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_split_tool_name_is_joined_end_to_end() {
+    let s = stand().await;
+    let (status, body) = post(
+        s.gateway,
+        json!({
+            "model": "mock-split",
+            "stream": true,
+            "messages": [{"role": "user", "content": "read"}],
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = sse_events(&body);
+    let joined = events.join("|");
+    assert!(joined.contains("\"name\":\"read_file\""), "{joined}");
+    assert!(!joined.contains("\"name\":\"read\""), "{joined}");
+    assert!(joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    let args = assembled_arguments(&events);
+    let parsed: Value = serde_json::from_str(&args).expect("assembled args");
+    assert_eq!(parsed["command"], "echo MOCK_OK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_undeclared_tool_is_refused() {
+    let s = stand().await;
+    let (status, body) = post(
+        s.gateway,
+        json!({
+            "model": "mock-invent",
+            "stream": true,
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": [{"type": "function", "function": {"name": "allowed_tool", "parameters": {}}}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = sse_events(&body);
+    let joined = events.join("|");
+    assert!(!joined.contains("\"tool_calls\""), "{joined}");
+    assert!(joined.contains("get_weather is not declared"), "{joined}");
+    assert!(joined.contains("\"finish_reason\":\"stop\""), "{joined}");
+    assert_eq!(events.last().unwrap(), "[DONE]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_is_followed_with_the_post_body() {
+    let s = stand().await;
+    let (status, body) = post(
+        s.gateway,
+        json!({"model": "mock-redirect", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"],
+        "MOCK_OK non-stream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_api_authenticates_and_reports_real_stats() {
+    let stand = stand().await;
+
+    // Missing and wrong tokens are rejected; the listener is not open.
+    let (status, _, _) = ui_request(
+        stand.ui,
+        "GET",
+        "/api/v1/ui/snapshot",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = ui_request(
+        stand.ui,
+        "GET",
+        "/api/v1/ui/snapshot",
+        Some("wrong"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // One real turn for the counters.
+    let (status, _) = post(
+        stand.gateway,
+        json!({"model": "mock-text", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = ui_request(
+        stand.ui,
+        "GET",
+        "/api/v1/ui/snapshot",
+        Some(UI_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snap["gateway"]["requests_total"], 1);
+    assert_eq!(snap["gateway"]["tokens_in"], 10);
+    assert_eq!(snap["gateway"]["tokens_out"], 5);
+    assert_eq!(snap["gateway"]["active_requests"], 0);
+    assert_eq!(snap["providers"][0]["name"], "mock");
+    assert_eq!(snap["providers"][0]["requests"], 1);
+    assert_eq!(snap["providers"][0]["errors"], 0);
+    assert!(!snap["unavailable"].as_array().unwrap().is_empty());
+    assert!(snap["logs"].as_array().unwrap().len() >= 2);
+    assert!(snap["series"].as_array().unwrap().len() >= 1);
+
+    // SSE opens with a full snapshot event.
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("http://{}{}", stand.ui, rr_gateway::ui_api::EVENTS_PATH))
+        .header(AUTHORIZATION, format!("Bearer {UI_TOKEN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame())
+        .await
+        .expect("first SSE frame timed out")
+        .expect("sse stream ended")
+        .expect("sse frame error");
+    let first = String::from_utf8_lossy(&frame.into_data().unwrap()).to_string();
+    assert!(first.contains("event: snapshot"), "{first}");
+    assert!(first.contains("\"type\":\"snapshot\""), "{first}");
+    drop(resp);
+
+    // Unknown actions are a clear 400, not a silent success.
+    let (status, _, body) = ui_request(
+        stand.ui,
+        "POST",
+        "/api/v1/ui/actions",
+        Some(UI_TOKEN),
+        Some(json!({"action": "self_destruct"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: Value = serde_json::from_slice(&body).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("invalid action"));
+    assert!(err["supported"].as_array().unwrap().len() >= 7);
+
+    // Known action with no backend: a clear 400 and an explicit reason,
+    // never a fake success.
+    let (status, _, body) = ui_request(
+        stand.ui,
+        "POST",
+        "/api/v1/ui/actions",
+        Some(UI_TOKEN),
+        Some(json!({"action": "rotate_pool"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let result: rr_gateway::ui_api::ActionResult = serde_json::from_slice(&body).unwrap();
+    assert!(!result.ok);
+    assert!(result.message.contains("pool unavailable"), "{}", result.message);
+
+    // Real provider probe reaches the mock upstream.
+    let (status, _, body) = ui_request(
+        stand.ui,
+        "POST",
+        "/api/v1/ui/actions",
+        Some(UI_TOKEN),
+        Some(json!({"action": "test_provider", "name": "mock"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result: rr_gateway::ui_api::ActionResult = serde_json::from_slice(&body).unwrap();
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("HTTP 200"), "{}", result.message);
+
+    // Clearing logs is real.
+    let (status, _, body) = ui_request(
+        stand.ui,
+        "POST",
+        "/api/v1/ui/actions",
+        Some(UI_TOKEN),
+        Some(json!({"action": "clear_logs"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result: rr_gateway::ui_api::ActionResult = serde_json::from_slice(&body).unwrap();
+    assert!(result.ok);
+}

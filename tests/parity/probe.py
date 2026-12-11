@@ -82,6 +82,31 @@ def main() -> int:
             for c in (f.get("choices") or [])
             if (c.get("delta") or {}).get("tool_calls")
         )
+        tool_names = []
+        tool_arg_chars = 0
+        reasoning_chars = 0
+        finish_with_content = 0
+        for f in frames:
+            if not isinstance(f, dict):
+                continue
+            for c in f.get("choices") or []:
+                delta = c.get("delta") or {}
+                content = delta.get("content") or ""
+                reasoning_chars += len(
+                    delta.get("reasoning_content") or delta.get("reasoning") or ""
+                )
+                if c.get("finish_reason") and content:
+                    finish_with_content += 1
+                for tc in delta.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    name = fn.get("name") or ""
+                    if name:
+                        tool_names.append(name)
+                    tool_arg_chars += len(fn.get("arguments") or "")
+        result["tool_names"] = tool_names
+        result["tool_arg_chars"] = tool_arg_chars
+        result["reasoning_chars"] = reasoning_chars
+        result["finish_with_content"] = finish_with_content
     else:
         try:
             obj = json.loads(text)
@@ -90,6 +115,16 @@ def main() -> int:
             result["content_len"] = len(msg.get("content") or "")
             result["finish_reason"] = choice.get("finish_reason")
             result["tool_calls"] = len(msg.get("tool_calls") or [])
+            calls = msg.get("tool_calls") or []
+            result["tool_names"] = [
+                (tc.get("function") or {}).get("name") or "" for tc in calls
+            ]
+            result["tool_arg_chars"] = sum(
+                len((tc.get("function") or {}).get("arguments") or "") for tc in calls
+            )
+            result["reasoning_chars"] = len(
+                msg.get("reasoning_content") or msg.get("reasoning") or ""
+            )
             result["usage"] = obj.get("usage")
             result["error"] = obj.get("error")
         except Exception:

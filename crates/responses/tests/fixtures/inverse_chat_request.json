@@ -1,0 +1,34 @@
+{
+  "model": "m",
+  "messages": [
+    {"role": "system", "content": "sys"},
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx", "detail": "low"}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {"id": "call_z", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}
+      ]
+    },
+    {"role": "tool", "tool_call_id": "call_z", "content": "ok"}
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "f",
+        "description": "F",
+        "parameters": {"type": "object", "properties": {}}
+      }
+    }
+  ],
+  "max_tokens": 128,
+  "stream": true,
+  "reasoning_effort": "high"
+}

@@ -15,17 +15,17 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use shaped_rustls as rustls;
+
 use rustls::client::{
     CapturesClientHello, ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
     ClientHelloAlpnProtocols, ClientHelloContext, ClientHelloCustomizer, ClientHelloExactExtension,
     ClientHelloExactExtensions, ClientHelloExtensionOrder, ClientHelloKeySharePlan,
     ClientHelloPlan, ClientHelloRawKeyShare, ClientHelloRawKeyShares,
-    ClientHelloSignatureAlgorithms, ClientHelloSupportedVersions,
+    ClientHelloSupportedVersions,
 };
-use rustls::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
+use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 
 const HOST: &str = "opencode.ai";
 
@@ -54,10 +54,6 @@ fn ciphers() -> Vec<CipherSuite> {
 
 fn groups() -> Vec<NamedGroup> {
     GROUPS.iter().map(|v| NamedGroup::from(*v)).collect()
-}
-
-fn sigalgs() -> Vec<SignatureScheme> {
-    SIGALGS.iter().map(|v| SignatureScheme::from(*v)).collect()
 }
 
 fn sni_payload() -> Vec<u8> {
@@ -138,7 +134,6 @@ impl ClientHelloCustomizer for PlanCustomizer {
             ProtocolVersion::TLSv1_3,
             ProtocolVersion::TLSv1_2,
         ])?;
-        let algos = ClientHelloSignatureAlgorithms::try_from(sigalgs())?;
         let alpn = ClientHelloAlpnProtocols::try_from(vec![b"http/1.1".to_vec()])?;
 
         let mut keyshare_groups = vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519];
@@ -157,7 +152,6 @@ impl ClientHelloCustomizer for PlanCustomizer {
             exact(0, &sni_payload()),
             exact(23, &[]),                     // extended_master_secret
             exact(65281, &[0]),                 // renegotiation_info (empty)
-            exact(10, &groups_payload()),       // supported_groups
             exact(11, &[1, 0]),                 // ec_point_formats: uncompressed
             exact(35, &[]),                     // session_ticket (request)
             exact(16, &alpn_payload()),         // ALPN
@@ -173,7 +167,6 @@ impl ClientHelloCustomizer for PlanCustomizer {
             .with_advertised_cipher_suites(advertised_ciphers)
             .with_advertised_supported_groups(advertised_groups)
             .with_supported_versions(versions)
-            .with_signature_algorithms(algos)
             .with_alpn_protocols(alpn)
             .with_key_share_plan(key_share)
             .with_exact_extensions(exact_exts)
@@ -403,6 +396,11 @@ fn dump_hello(h: &Hello) -> String {
     );
     let _ = writeln!(
         s,
+        "random: {}",
+        hex(&h.random)
+    );
+    let _ = writeln!(
+        s,
         "session_id: len={} {}",
         h.session_id.len(),
         hex(&h.session_id)
@@ -473,9 +471,10 @@ fn diff(ours: &Hello, oracle: &Hello) -> (bool, String) {
     }
     check!(ours.record_type == oracle.record_type, "record type 0x{:02x} vs 0x{:02x}", ours.record_type, oracle.record_type);
     check!(ours.record_version == oracle.record_version, "record version 0x{:04x} vs 0x{:04x}", ours.record_version, oracle.record_version);
-    let rec_hdr_ours = 5 + ours.handshake_len;
-    let rec_hdr_oracle = 5 + oracle.handshake_len;
-    check!(rec_hdr_ours == rec_hdr_oracle, "record length (5+handshake_len) {} vs {}", rec_hdr_ours, rec_hdr_oracle);
+    check!(ours.record_len == oracle.record_len, "record_len field {} vs {}", ours.record_len, oracle.record_len);
+    let total_ours = 5 + ours.record_len;
+    let total_oracle = 5 + oracle.record_len;
+    check!(total_ours == total_oracle, "total record bytes {} vs {}", total_ours, total_oracle);
     check!(ours.handshake_type == oracle.handshake_type, "handshake type {} vs {}", ours.handshake_type, oracle.handshake_type);
     check!(ours.legacy_version == oracle.legacy_version, "legacy_version 0x{:04x} vs 0x{:04x}", ours.legacy_version, oracle.legacy_version);
     check!(ours.session_id.len() == oracle.session_id.len(), "session_id len {} vs {}", ours.session_id.len(), oracle.session_id.len());
@@ -527,6 +526,8 @@ fn main() {
     let mut out = String::from("hello");
     let mut raw_mlkem = false;
     let mut diff_path: Option<String> = None;
+    let mut live: Option<String> = None;
+    let mut handshake_only = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -539,12 +540,22 @@ fn main() {
                 i += 1;
                 diff_path = args.get(i).cloned();
             }
+            "--live" => {
+                i += 1;
+                live = args.get(i).cloned();
+            }
+            "--handshake-only" => handshake_only = true,
             other => {
                 eprintln!("unknown arg {other}");
                 std::process::exit(2);
             }
         }
         i += 1;
+    }
+
+    if let Some(proxy) = live {
+        run_live(&proxy, handshake_only, raw_mlkem, &out);
+        return;
     }
 
     // Fake server: accept one connection, read the ClientHello record, close.
@@ -578,7 +589,10 @@ fn main() {
         raw_mlkem,
         capture: capture.clone(),
     });
+    #[cfg(feature = "ring")]
     let provider = rustls::crypto::ring::default_provider();
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut cfg = match rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
     {
@@ -668,6 +682,303 @@ fn main() {
         println!("VERDICT: {}", if ok { "MATCH" } else { "DIFF" });
         if !ok {
             std::process::exit(6);
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Live lane: one shaped handshake / POST through an HTTP CONNECT egress.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct NoVerify {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // Spike-only: the free-tier gate is what is under test, not webpki.
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn alnum14(seed: u64) -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut x = seed as u32;
+    let mut out = String::with_capacity(14);
+    for _ in 0..14 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        out.push(ALPHABET[(x % 62) as usize] as char);
+    }
+    out
+}
+
+fn fnv32(s: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+fn ses_id(now: u64, seed: &str) -> String {
+    // Descending clock shape the 1.19.x TUI mints (opencode_headers.go).
+    let v = ((0x1B000000000u64.wrapping_sub(now)) << 12) | 0xFFE;
+    format!("ses_{:012x}{}", v & 0xFFFF_FFFF_FFFF, alnum14(fnv32(&format!("ses|{seed}|{now}")) as u64))
+}
+
+fn msg_id(ses: &str, now: u64) -> String {
+    // Ascending clock shape of mintCLIID (opencode/1.19.6 Identifier).
+    let h = fnv32(&format!("{ses}|{now}"));
+    let counter = 1 + (h % 16) as u64;
+    let value = now.wrapping_mul(0x1000).wrapping_add(counter);
+    format!("msg_{:012x}{}", value & 0xFFFF_FFFF_FFFF, alnum14(h as u64 ^ now))
+}
+
+fn read_connect_reply(tcp: &mut TcpStream) -> Result<(), String> {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        match tcp.read(&mut b) {
+            Ok(0) => return Err("proxy closed during CONNECT".into()),
+            Ok(_) => buf.push(b[0]),
+            Err(e) => return Err(format!("proxy CONNECT read: {e}")),
+        }
+        if buf.len() > 8192 {
+            return Err("proxy CONNECT reply too long".into());
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().next().unwrap_or("");
+    if !line.contains(" 200") {
+        return Err(format!("proxy CONNECT: {line}"));
+    }
+    Ok(())
+}
+
+fn run_live(proxy: &str, handshake_only: bool, raw_mlkem: bool, out: &str) {
+    let capture = Arc::new(HelloCapture::default());
+    let customizer = Arc::new(PlanCustomizer {
+        raw_mlkem,
+        capture: capture.clone(),
+    });
+    #[cfg(feature = "ring")]
+    let provider = rustls::crypto::ring::default_provider();
+    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let algs = provider.signature_verification_algorithms;
+
+    let mut cfg = match rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    {
+        Ok(b) => b
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify { algs }))
+            .with_no_client_auth(),
+        Err(e) => {
+            eprintln!("config error: {e}");
+            std::process::exit(1);
+        }
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.client_hello_customizer = Some(customizer);
+
+    let mut tcp = match TcpStream::connect(proxy) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("LIVE CONNECT {proxy}: {e}");
+            std::process::exit(7);
+        }
+    };
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
+    if let Err(e) = tcp.write_all(b"CONNECT opencode.ai:443 HTTP/1.1\r\nHost: opencode.ai:443\r\n\r\n") {
+        eprintln!("LIVE CONNECT write: {e}");
+        std::process::exit(7);
+    }
+    if let Err(e) = read_connect_reply(&mut tcp) {
+        eprintln!("LIVE {e}");
+        std::process::exit(7);
+    }
+
+    let server_name =
+        rustls::pki_types::ServerName::try_from(HOST.to_string()).expect("server name");
+    let mut conn = match rustls::ClientConnection::new(Arc::new(cfg), server_name) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("PLAN/CONNECTION ERROR: {e}");
+            std::process::exit(3);
+        }
+    };
+    // Drive the handshake explicitly: write the ClientHello, read the server
+    // flight. No application data is requested until the handshake completes.
+    let deadline = SystemTime::now() + Duration::from_secs(15);
+    while conn.wants_write() {
+        if let Err(e) = conn.write_tls(&mut tcp) {
+            eprintln!("HANDSHAKE WRITE ERROR: {e}");
+            dump_plan_hello(&capture, out);
+            std::process::exit(8);
+        }
+    }
+    while conn.is_handshaking() {
+        if SystemTime::now() > deadline {
+            eprintln!("HANDSHAKE TIMEOUT");
+            dump_plan_hello(&capture, out);
+            std::process::exit(8);
+        }
+        match conn.read_tls(&mut tcp) {
+            Ok(0) => {
+                eprintln!("HANDSHAKE EOF");
+                dump_plan_hello(&capture, out);
+                std::process::exit(8);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("HANDSHAKE READ ERROR: {e}");
+                dump_plan_hello(&capture, out);
+                std::process::exit(8);
+            }
+        }
+        if let Err(e) = conn.process_new_packets() {
+            eprintln!("HANDSHAKE PROCESS ERROR: {e}");
+            dump_plan_hello(&capture, out);
+            std::process::exit(8);
+        }
+        while conn.wants_write() {
+            let _ = conn.write_tls(&mut tcp);
+        }
+    }
+    dump_plan_hello(&capture, out);
+    println!(
+        "TLS OK: version={:?} cipher={:?} alpn={:?}",
+        conn.protocol_version(),
+        conn.negotiated_cipher_suite(),
+        conn.alpn_protocol()
+    );
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+    if handshake_only {
+        return;
+    }
+
+    let now = now_ms();
+    let ses = ses_id(now, proxy);
+    let msg = msg_id(&ses, now);
+    let ua = std::env::var("TLSALT_UA")
+        .unwrap_or_else(|_| "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4".into());
+    let body = std::env::var("TLSALT_BODY").unwrap_or_else(|_| {
+        r#"{"model":"deepseek-v4.1-flash-free","stream":true,"stream_options":{"include_usage":true},"max_tokens":8,"messages":[{"role":"system","content":"You are a title generator. You output ONLY a thread title. Nothing else."},{"role":"user","content":"ping"}]}"#.into()
+    });
+    let head = format!(
+        "POST /inference/openai/v1/chat/completions HTTP/1.1\r\n\
+         Host: opencode.ai\r\n\
+         Authorization: Bearer public\r\n\
+         Content-Type: application/json\r\n\
+         User-Agent: {ua}\r\n\
+         x-opencode-client: cli\r\n\
+         x-opencode-project: global\r\n\
+         x-opencode-request: {msg}\r\n\
+         x-opencode-session: {ses}\r\n\
+         x-opencode-session-id: {ses}\r\n\
+         Connection: keep-alive\r\n\
+         Accept: */*\r\n\
+         Accept-Encoding: gzip, deflate, br, zstd\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let request = format!("{head}{body}");
+    println!(
+        "POST lane={proxy} ses={ses} msg={msg} body_len={}",
+        body.len()
+    );
+    if let Err(e) = tls.write_all(request.as_bytes()) {
+        eprintln!("POST WRITE ERROR: {e}");
+        std::process::exit(9);
+    }
+    let _ = tls.flush();
+
+    let started = SystemTime::now();
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                if resp.len() >= 6000 {
+                    break;
+                }
+            }
+            Err(e) => {
+                if resp.is_empty() {
+                    eprintln!("RESPONSE READ ERROR: {e}");
+                }
+                break;
+            }
+        }
+        if started.elapsed().unwrap_or_default() > Duration::from_secs(25) {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&resp);
+    let status = text.lines().next().unwrap_or("<no response>").to_string();
+    println!("STATUS: {status}");
+    let body_at = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+    let snippet: String = text[body_at..].chars().take(2000).collect();
+    println!("BODY[{} bytes]: {}", resp.len().saturating_sub(body_at), snippet);
+    std::fs::write(format!("{out}.response.txt"), &resp).ok();
+}
+
+fn dump_plan_hello(capture: &Arc<HelloCapture>, out: &str) {
+    if let Some(hs) = capture.0.lock().unwrap().clone() {
+        // Prepend the record header rustls uses for the first flight.
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        std::fs::write(format!("{out}.live-record.bin"), &rec).ok();
+        if let Ok(h) = parse_hello(&rec) {
+            let dump = dump_hello(&h);
+            std::fs::write(format!("{out}.live-dump.txt"), &dump).ok();
+            print!("{dump}");
         }
     }
 }

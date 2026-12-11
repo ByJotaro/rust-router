@@ -1,0 +1,6 @@
+data: {"id":"c3","object":"chat.completion.chunk","created":1730000004,"model":"m","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}
+
+data: {"id":"c3","object":"chat.completion.chunk","created":1730000004,"model":"m","choices":[{"index":0,"delta":{"content":" tail"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}
+
+data: [DONE]
+

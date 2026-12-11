@@ -5,8 +5,12 @@ edition.workspace = true
 
 [dependencies]
 rr-common = { path = "../common" }
+rr-store = { path = "../store" }
+rr-pool = { path = "../pool" }
+rr-gate = { path = "../gate" }
+rr-net = { path = "../net" }
 axum = "0.8"
-bytes = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
 futures-util = "0.3"
 http = { workspace = true }
 http-body-util = "0.1"
@@ -15,9 +19,10 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+
+rr-gate = { path = "../gate", features = ["testing"] }

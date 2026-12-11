@@ -4,3 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+rr-common = { path = "../common" }
+rr-net = { path = "../net" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+rustls = { package = "shaped-rustls", version = "0.23.4600" }
+webpki-roots = "1"
+
+[features]
+# Compiles the plain-TCP transport adapter without TLS. Tests use it to run the
+# gate against a local mock; production builds leave it out.
+testing = []
+
+[dev-dependencies]
+rcgen = "0.13"

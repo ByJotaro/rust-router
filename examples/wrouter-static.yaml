@@ -1,0 +1,34 @@
+# Static pool example: external proxy fronts that already exist on loopback.
+# No process is started for these lanes; the StaticDriver trusts public_ip and
+# does not probe the front in this build. Replace the documentation addresses
+# (203.0.113.0/24) and the front ports with the real external fronts.
+api:
+  host: 127.0.0.1
+  port: 18787
+  auth_token: test-only-wrouter-token
+  allow_lan: false
+
+pool:
+  enabled: true
+  mode: static
+  lanes:
+    - id: static-a
+      socks: 127.0.0.1:28000
+      http: 127.0.0.1:28050
+      public_ip: 203.0.113.10
+      country: MD
+      managed: false
+    - id: static-b
+      socks: 127.0.0.1:28001
+      http: 127.0.0.1:28051
+      public_ip: 203.0.113.11
+      country: MD
+      managed: false
+
+# The control-plane example does not start a front. Enable it only when the
+# front is meant to be used by a local client.
+proxy:
+  enabled: false
+  http_listen: 127.0.0.1:28000
+  socks_listen: 127.0.0.1:28001
+  upstream: http

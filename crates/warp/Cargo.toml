@@ -1,0 +1,25 @@
+[package]
+name = "rr-warp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22"
+boringtun = "0.7.1"
+bytes = { workspace = true }
+http = { workspace = true }
+httparse = "1"
+rand = "0.8"
+rustls = { package = "shaped-rustls", version = "0.23.4600", default-features = false, features = ["std", "ring", "tls12", "logging"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = "0.5"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "iface-max-addr-count-4"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = { workspace = true }
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { workspace = true }

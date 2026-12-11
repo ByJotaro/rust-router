@@ -10,5 +10,10 @@ publish = false
 name = "hello-dump"
 path = "src/main.rs"
 
+[features]
+default = ["ring"]
+ring = ["shaped-rustls/ring"]
+aws-lc-rs = ["shaped-rustls/aws-lc-rs"]
+
 [dependencies]
-shaped-rustls = { version = "=0.23.4600", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+shaped-rustls = { version = "=0.23.4600", default-features = false, features = ["std", "tls12", "logging"] }

@@ -1,0 +1,17 @@
+{
+  "model": "tools-model",
+  "input": [
+    {"role": "user", "content": "Weather and time?"},
+    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+    {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+    {"type": "function_call", "call_id": "call_2", "name": "get_time", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "call_2", "output": [{"type": "input_text", "text": "12:00"}]}
+  ],
+  "tools": [
+    {"type": "function", "name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    {"type": "web_search"}
+  ],
+  "tool_choice": {"type": "function", "name": "get_weather"},
+  "parallel_tool_calls": false,
+  "stream": true
+}

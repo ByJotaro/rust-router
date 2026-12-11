@@ -1,2 +1,27 @@
-//! rr-store: Rust rewrite workspace crate (skeleton).
-pub const CRATE: &str = "rr-store";
+//! rr-store: configuration schemas, SQLite persistence, retention and the
+//! read-only importer from the Go daemons.
+//!
+//! The crate is the single owner of:
+//! - `config.yaml` shapes for `arouter` and `wrouter` (`config` module);
+//! - the SQLite schema (`schema` module, applied by `Store::open`);
+//! - 24 h detailed / 90 day aggregate retention (`Store::prune`);
+//! - an idempotent one-shot import of Go `config.yaml` and `state.db`
+//!   (`importer`, source opened read-only).
+
+pub mod clock;
+pub mod config;
+pub mod db;
+pub mod importer;
+pub mod schema;
+
+pub use config::{ArouterConfig, ConfigError, WrouterConfig};
+pub use db::{
+    lane_state_str, parse_lane_state, AccountRecord, EventRow, IdempotencyLookup,
+    IdempotencyRecord, NewEvent, NewRequest, PruneReport, RequestRow, Store, StoreError,
+    UsageAggregate, UsageDayRow, UsageModelRow, UsageProviderRow, DETAILED_TTL_SECS,
+    USAGE_TTL_DAYS,
+};
+pub use importer::{
+    detect_go_config, import_go_config, import_go_state, GoConfig, GoConfigKind, ImportOptions,
+    ImportReport,
+};

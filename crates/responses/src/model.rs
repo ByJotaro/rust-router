@@ -1,0 +1,315 @@
+//! Parsed Responses request and the request fields echoed on responses.
+//!
+//! Parsing is deliberately shallow: fields the adapter understands are typed,
+//! everything else is kept as [`Value`]. Unknown top-level fields are
+//! ignored (OpenAI evolves the schema), while semantically unsupported
+//! features fail explicitly in [`parse_request`].
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::error::AdapterError;
+
+/// The subset of `POST /v1/responses` this adapter consumes.
+///
+/// `input`, `instructions`, `tools`, `tool_choice`, `reasoning`, `metadata`
+/// and `text` stay as JSON because their shapes are unions. Unknown fields
+/// are ignored by serde, so a newer OpenAI field never breaks a request.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResponsesRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub instructions: Option<Value>,
+    #[serde(default)]
+    pub tools: Option<Value>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub store: Option<bool>,
+    #[serde(default)]
+    pub previous_response_id: Option<String>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub reasoning: Option<Value>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub text: Option<Value>,
+    #[serde(default)]
+    pub truncation: Option<String>,
+}
+
+impl ResponsesRequest {
+    pub fn stream(&self) -> bool {
+        self.stream.unwrap_or(false)
+    }
+
+    /// Validate the fields this gateway can honour.
+    ///
+    /// `previous_response_id` chaining and `store: true` are rejected: the
+    /// gateway is stateless, so pretending to remember a response would make
+    /// a later turn silently wrong.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        if self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return Err(AdapterError::invalid("field 'model' is required"));
+        }
+        if let Some(prev) = self
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(AdapterError::unsupported(format!(
+                "previous_response_id chaining is not supported (got '{prev}'); send the full input each turn"
+            )));
+        }
+        if self.store == Some(true) {
+            return Err(AdapterError::unsupported(
+                "store:true is not supported by this stateless gateway; send store:false or omit it",
+            ));
+        }
+        match &self.input {
+            None | Some(Value::Null) => Err(AdapterError::invalid("field 'input' is required")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Parse and validate one Responses request body.
+pub fn parse_request(body: &[u8]) -> Result<ResponsesRequest, AdapterError> {
+    let value: Value = serde_json::from_slice(body).map_err(AdapterError::json)?;
+    let req: ResponsesRequest = serde_json::from_value(value)
+        .map_err(|err| AdapterError::invalid(format!("invalid Responses request: {err}")))?;
+    req.validate()?;
+    Ok(req)
+}
+
+/// Which chat-completions field carries the output cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MaxTokensField {
+    /// Modern OpenAI field (`max_completion_tokens`).
+    #[default]
+    MaxCompletionTokens,
+    /// Legacy field (`max_tokens`) for providers that have not caught up.
+    MaxTokens,
+}
+
+impl MaxTokensField {
+    pub fn key(self) -> &'static str {
+        match self {
+            MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+            MaxTokensField::MaxTokens => "max_tokens",
+        }
+    }
+}
+
+/// Options for the Responses -> chat request direction.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChatRequestOptions {
+    /// Always send `stream:true` to the upstream (gated lanes reject false).
+    pub force_stream: bool,
+    /// Output-cap field name for the chat body.
+    pub max_tokens_field: MaxTokensField,
+}
+
+/// Request fields echoed on every Response object the adapter builds.
+///
+/// Kept separate from [`ResponsesRequest`] so the gateway can drop the raw
+/// input from memory after conversion while still emitting a spec-shaped
+/// envelope.
+#[derive(Debug, Clone)]
+pub struct ResponseContext {
+    pub model: String,
+    pub instructions: Value,
+    pub tools: Value,
+    pub tool_choice: Value,
+    pub max_output_tokens: Option<i64>,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub parallel_tool_calls: bool,
+    pub store: bool,
+    pub reasoning: Value,
+    pub metadata: Value,
+    pub text: Value,
+    pub truncation: String,
+    pub user: Value,
+    pub previous_response_id: Value,
+}
+
+impl ResponseContext {
+    pub fn from_request(req: &ResponsesRequest) -> Self {
+        Self {
+            model: req.model.clone().unwrap_or_default(),
+            instructions: echo_instructions(req.instructions.as_ref()),
+            tools: echo_tools(req.tools.as_ref()),
+            tool_choice: echo_tool_choice(req.tool_choice.as_ref()),
+            max_output_tokens: req.max_output_tokens,
+            temperature: req.temperature.unwrap_or(1.0),
+            top_p: req.top_p.unwrap_or(1.0),
+            parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
+            store: false,
+            reasoning: echo_reasoning(req.reasoning.as_ref()),
+            metadata: echo_metadata(req.metadata.as_ref()),
+            text: echo_text(req.text.as_ref()),
+            truncation: req
+                .truncation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("disabled")
+                .to_string(),
+            user: req
+                .user
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+            previous_response_id: Value::Null,
+        }
+    }
+}
+
+/// Render a Responses content value (string, parts array, or message object)
+/// as plain text. Used for `instructions` and tool outputs.
+pub(crate) fn flatten_text(value: &Value) -> String {
+    let mut out = String::new();
+    flatten_text_into(value, &mut out);
+    out
+}
+
+fn flatten_text_into(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => out.push_str(s),
+        Value::Array(parts) => {
+            for part in parts {
+                flatten_text_into(part, out);
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                out.push_str(s);
+                return;
+            }
+            if let Some(inner) = obj.get("content") {
+                flatten_text_into(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn echo_instructions(raw: Option<&Value>) -> Value {
+    match raw {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(other) => {
+            let text = flatten_text(other);
+            if text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(text)
+            }
+        }
+    }
+}
+
+fn echo_reasoning(raw: Option<&Value>) -> Value {
+    match raw {
+        None | Some(Value::Null) => json!({"effort": null, "summary": null}),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                json!({"effort": null, "summary": null})
+            } else {
+                json!({"effort": s, "summary": null})
+            }
+        }
+        Some(Value::Object(obj)) => {
+            let effort = obj
+                .get("effort")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null);
+            let summary = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null);
+            json!({"effort": effort, "summary": summary})
+        }
+        Some(_) => json!({"effort": null, "summary": null}),
+    }
+}
+
+fn echo_tools(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Array(items)) => Value::Array(items.clone()),
+        _ => Value::Array(Vec::new()),
+    }
+}
+
+fn echo_tool_choice(raw: Option<&Value>) -> Value {
+    match raw {
+        None | Some(Value::Null) => Value::String("auto".into()),
+        Some(v) => v.clone(),
+    }
+}
+
+fn echo_metadata(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        _ => Value::Object(Default::default()),
+    }
+}
+
+fn echo_text(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Object(obj)) if !obj.is_empty() => Value::Object(obj.clone()),
+        _ => json!({"format": {"type": "text"}}),
+    }
+}
+
+/// Read an integer from a JSON number (i64/u64/f64 with integral value).
+pub(crate) fn json_int(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = v.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    v.as_f64().and_then(|f| {
+        if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            Some(f as i64)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn get_int(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
+    obj.get(key).and_then(json_int)
+}
+
+pub(crate) fn get_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
+}

@@ -1,0 +1,475 @@
+//! Acceptance tests for the store-backed ledger and the pool/gate lane loop.
+//!
+//! The pool mock speaks the wrouter v1 control contract; each lease points at
+//! a local CONNECT proxy that tunnels to one plain-HTTP provider. The gate
+//! client uses `PlainTcp` so the wire path (CONNECT, request head, streaming
+//! body) is exercised without TLS.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router as AxumRouter;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use rr_gate::transport::PlainTcp;
+use rr_gate::GateClient;
+use rr_gateway::{
+    Config, Gateway, MemoryLedger, PoolClient, ProviderConfig, Router, StoreLedger,
+};
+
+const POOL_TOKEN: &str = "test-token";
+const PROVIDER_KEY: &str = "sk-secret-gate-test";
+
+#[derive(Default)]
+struct PoolMock {
+    events: Mutex<Vec<String>>,
+    acquires: AtomicUsize,
+    lane1: String,
+    lane2: String,
+}
+
+fn authorized(headers: &HeaderMap) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        == Some(&format!("Bearer {POOL_TOKEN}"))
+}
+
+async fn pool_acquire(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let n = st.acquires.fetch_add(1, Ordering::SeqCst);
+    st.events.lock().unwrap().push(format!("acquire-{n}"));
+    let (proxy, lease, ip) = if n == 0 {
+        (&st.lane1, "lease-1", "10.0.0.1")
+    } else {
+        (&st.lane2, "lease-2", "10.0.0.2")
+    };
+    axum::Json(json!({
+        "id": format!("lane-{}", n + 1),
+        "lease_id": lease,
+        "proxy_url": proxy,
+        "public_ip": ip,
+        "country": "xx",
+        "anycast": "false"
+    }))
+    .into_response()
+}
+
+async fn pool_release(
+    State(st): State<Arc<PoolMock>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.events.lock().unwrap().push(format!(
+        "release:{}",
+        value["lease_id"].as_str().unwrap_or("")
+    ));
+    axum::Json(json!({"released": true})).into_response()
+}
+
+async fn pool_redraw(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    st.events.lock().unwrap().push("redraw".into());
+    axum::Json(json!({"redrawn": true, "slot": 0, "id": "lane-1", "state": "starting"}))
+        .into_response()
+}
+
+async fn pool_rotate(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    st.events.lock().unwrap().push("rotate".into());
+    axum::Json(json!({"rotated": true, "respawned": 1})).into_response()
+}
+
+#[derive(Default)]
+struct UpstreamMock {
+    calls: AtomicU32,
+    bodies: Mutex<Vec<Vec<u8>>>,
+    auth: Mutex<Vec<String>>,
+}
+
+async fn upstream_chat(
+    State(st): State<Arc<UpstreamMock>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let call = st.calls.fetch_add(1, Ordering::SeqCst);
+    st.bodies.lock().unwrap().push(body.to_vec());
+    st.auth.lock().unwrap().push(
+        headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    );
+    if call == 0 {
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "FreeUsageLimitError",
+                    "message": "Free usage limit reached"
+                }
+            })),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("21877"));
+        return response;
+    }
+    axum::Json(json!({
+        "id": "chatcmpl-gate",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gate-test",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    }))
+    .into_response()
+}
+
+async fn spawn_app(app: AxumRouter) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+/// Minimal HTTP CONNECT proxy: one tunnel per accepted connection.
+async fn spawn_connect_proxy(upstream: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut head = vec![0u8; 4096];
+                let Ok(n) = client.read(&mut head).await else {
+                    return;
+                };
+                if !head[..n].starts_with(b"CONNECT ") {
+                    return;
+                }
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Ok(mut server) = TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn post_chat(addr: SocketAddr, body: &[u8]) -> (u16, Bytes) {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes)
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.run");
+    let _ = std::fs::create_dir_all(&root);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = root.join(format!("{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
+    let upstream_state = Arc::new(UpstreamMock::default());
+    let upstream = spawn_app(
+        AxumRouter::new()
+            .route("/v1/chat/completions", post(upstream_chat))
+            .with_state(upstream_state.clone()),
+    )
+    .await;
+    let lane1 = spawn_connect_proxy(upstream).await;
+    let lane2 = spawn_connect_proxy(upstream).await;
+    let pool_state = Arc::new(PoolMock {
+        lane1: format!("http://{lane1}"),
+        lane2: format!("http://{lane2}"),
+        ..Default::default()
+    });
+    let pool_addr = spawn_app(
+        AxumRouter::new()
+            .route("/api/v1/pool/acquire", post(pool_acquire))
+            .route("/api/v1/pool/release", post(pool_release))
+            .route("/api/v1/pool/redraw", post(pool_redraw))
+            .route("/api/v1/pool/rotate", post(pool_rotate))
+            .with_state(pool_state.clone()),
+    )
+    .await;
+
+    let cfg = Config {
+        data_root: temp_dir("pool-gate").to_string_lossy().into_owned(),
+        pool_url: Some(format!("http://{pool_addr}")),
+        pool_token: Some(POOL_TOKEN.into()),
+        providers: vec![ProviderConfig {
+            name: "gate".into(),
+            base_url: format!("http://{upstream}/v1"),
+            models: vec!["gate-test".into()],
+            api_keys: vec![PROVIDER_KEY.into()],
+            transport: "gate".into(),
+            proxy: None,
+        }],
+        ..Default::default()
+    };
+    let ledger = Arc::new(MemoryLedger::new());
+    let router = Router::new(cfg.clone(), ledger.clone())
+        .with_gate_client("gate", Arc::new(GateClient::new(Arc::new(PlainTcp))))
+        .with_pool(PoolClient::new(
+            format!("http://{pool_addr}"),
+            Some(POOL_TOKEN.into()),
+        ));
+    let gateway = Gateway::new_with_router(cfg, ledger.clone(), None, router);
+    let gateway_addr = spawn_app(gateway.app()).await;
+
+    let body = br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    assert!(String::from_utf8_lossy(&response).contains("\"content\":\"ok\""));
+
+    let events = pool_state.events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            "acquire-0".to_string(),
+            "release:lease-1".to_string(),
+            "redraw".to_string(),
+            "acquire-1".to_string(),
+            "release:lease-2".to_string(),
+        ],
+        "lease lifecycle: {events:?}"
+    );
+
+    let bodies = upstream_state.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "one refused attempt and one accepted");
+    assert_eq!(bodies[0], bodies[1], "the retry must carry the same body");
+
+    let auth = upstream_state.auth.lock().unwrap().clone();
+    // The free gate authenticates the public client, not the configured
+    // provider key; the key is used by direct transports only.
+    assert_eq!(auth, vec!["Bearer public".to_string(); 2]);
+
+    // The upstream level is keyed by request id; inspect every capture.
+    let mut seen = 0;
+    for entry in ledger.requests() {
+        for rec in ledger.upstream_records(&entry.id) {
+            seen += 1;
+            assert!(
+                rec.headers
+                    .iter()
+                    .all(|(name, value)| name != "authorization" || value == "[redacted]"),
+                "credential leaked into ledger: {:?}",
+                rec.headers
+            );
+            assert!(!format!("{:?}", rec.headers).contains(PROVIDER_KEY));
+        }
+    }
+    assert_eq!(seen, 2, "two upstream attempts in the ledger");
+}
+
+#[tokio::test]
+async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
+    let upstream = rr_gateway::mock::mock_app();
+    let upstream_addr = spawn_app(upstream).await;
+    let dir = temp_dir("store-restart");
+    let db = dir.join("arouter.db");
+    let cfg = Config {
+        data_root: dir.to_string_lossy().into_owned(),
+        providers: vec![ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{upstream_addr}/v1"),
+            models: vec!["mock-text".into()],
+            api_keys: Vec::new(),
+            transport: "direct".into(),
+            proxy: None,
+        }],
+        ..Default::default()
+    };
+    let store = Arc::new(StoreLedger::open(&db).unwrap());
+    let gateway = Gateway::new_with_store(cfg.clone(), store.clone(), Some(store.clone()));
+    let gateway_addr = spawn_app(gateway.app()).await;
+    let body = br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+
+    // Reopen the same file as a fresh process would.
+    let reopened = Arc::new(StoreLedger::open(&db).unwrap());
+    let totals = reopened.usage_totals(90).unwrap();
+    assert_eq!(totals.requests, 1);
+    assert!(totals.prompt_tokens > 0, "usage row persisted: {totals:?}");
+    assert!(
+        !reopened.recent_events(10).is_empty(),
+        "gateway log rows persisted as events"
+    );
+
+    let restarted = Gateway::new_with_store(cfg, Arc::new(rr_gateway::NoopLedger), Some(reopened.clone()));
+    let snapshot = restarted.snapshot();
+    assert_eq!(snapshot.gateway.requests_total, 1);
+    assert!(snapshot.gateway.tokens_in > 0);
+    assert_eq!(snapshot.providers.len(), 1);
+    assert!(snapshot.providers[0].requests >= 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn no_pool_keeps_direct_provider_behaviour() {
+    let upstream = rr_gateway::mock::mock_app();
+    let upstream_addr = spawn_app(upstream).await;
+    let cfg = Config {
+        providers: vec![ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{upstream_addr}/v1"),
+            models: vec!["mock-text".into()],
+            api_keys: Vec::new(),
+            transport: "direct".into(),
+            proxy: None,
+        }],
+        ..Default::default()
+    };
+    let ledger = Arc::new(MemoryLedger::new());
+    let gateway = Gateway::new(cfg, ledger);
+    let addr = spawn_app(gateway.app()).await;
+    let body = br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    let snap = gateway.snapshot();
+    assert_eq!(snap.pool.total, 0);
+    assert!(snap.pool.lanes.is_empty());
+    assert!(snap
+        .unavailable
+        .iter()
+        .any(|u| u.starts_with("pool: no pool")));
+}
+
+#[tokio::test]
+async fn pool_refresh_reads_lanes_from_v2_snapshot() {
+    let pool_state = Arc::new(PoolMock {
+        lane1: "http://127.0.0.1:1".into(),
+        lane2: "http://127.0.0.1:2".into(),
+        ..Default::default()
+    });
+    let pool_addr = spawn_app(
+        AxumRouter::new()
+            .route("/api/v2/pool/snapshot", axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
+                axum::Json(json!({
+                    "epoch": 1,
+                    "enabled": true,
+                    "state": "running",
+                    "size": 2,
+                    "up": 1,
+                    "unique_groups": 1,
+                    "lanes": [{
+                        "id": "lane-1",
+                        "proxy": st.lane1,
+                        "public_ip": "10.0.0.1",
+                        "group64": "10.0.0.0/64",
+                        "state": "up",
+                        "score": 1.0,
+                        "last_ok_ms": 7,
+                        "last_error": null
+                    }]
+                }))
+            }))
+            .route("/api/v1/pool/stats", axum::routing::get(|State(st): State<Arc<PoolMock>>| async move {
+                let _ = st;
+                axum::Json(json!({
+                    "acquire_ok": 9,
+                    "acquire_fail": 1,
+                    "rotate_total": 3,
+                    "backends": [{"id": "lane-1", "requests": 42}]
+                }))
+            }))
+            .with_state(pool_state),
+    )
+    .await;
+    let cfg = Config {
+        pool_url: Some(format!("http://{pool_addr}")),
+        pool_token: Some(POOL_TOKEN.into()),
+        ..Default::default()
+    };
+    let gateway = Gateway::new(cfg, Arc::new(rr_gateway::NoopLedger));
+    gateway.refresh_pool_view().await;
+    let snap = gateway.snapshot();
+    assert_eq!(snap.pool.up, 1);
+    assert_eq!(snap.pool.total, 2);
+    assert_eq!(snap.pool.acquire_ok, 9);
+    assert_eq!(snap.pool.lanes.len(), 1);
+    assert_eq!(snap.pool.lanes[0].requests, 42);
+}
+
+#[tokio::test]
+async fn pool_refresh_failure_is_reported_not_faked() {
+    let cfg = Config {
+        pool_url: Some("http://127.0.0.1:1".into()),
+        pool_token: Some(POOL_TOKEN.into()),
+        ..Default::default()
+    };
+    let gateway = Gateway::new(cfg, Arc::new(rr_gateway::NoopLedger));
+    gateway.refresh_pool_view().await;
+    let snap = gateway.snapshot();
+    assert_eq!(snap.pool.total, 0);
+    assert!(
+        snap.unavailable
+            .iter()
+            .any(|u| u.contains("pool refresh failed")),
+        "{:?}",
+        snap.unavailable
+    );
+}

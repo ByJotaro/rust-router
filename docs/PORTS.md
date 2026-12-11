@@ -8,6 +8,9 @@ Test:
 - arouter gateway: 19001
 - arouter admin/UI: 19002
 - mock upstream: 19100
+- WARP stand wrouter API: 18887
+- WARP stand arouter gateway: 18901
+- WARP stand UI API: 18902
 - ephemeral unit tests: 29000-29999
 
 All listeners bind 127.0.0.1. Each test process uses `--data-root .run/<name>/`.

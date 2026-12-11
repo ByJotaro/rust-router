@@ -9,6 +9,7 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+tokio = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe"] }

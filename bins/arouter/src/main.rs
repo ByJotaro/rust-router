@@ -1,3 +1,305 @@
-fn main() {
-    println!("{} {} (skeleton)", "arouter", rr_common::CRATE);
+//! `arouter`: OpenAI-compatible gateway for the Rust rewrite.
+//!
+//! Usage:
+//!   arouter [--listen 127.0.0.1:19001] [--data-root .run/arouter]
+//!           [--config path.yaml] [--mock] [--mock-listen 127.0.0.1:19100]
+//!
+//! Without `--config` the binary starts the local mock stack: the gateway on
+//! 19001 and a fake provider on 19100. Every test process gets its own
+//! `--data-root`; the four-level ledger is persisted to `<data-root>/arouter.db`
+//! (SQLite by default; JSONL stays available with `--ledger jsonl|both`).
+
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context};
+use rr_gateway::{
+    Config, Gateway, JsonlLedger, Ledger, NoopLedger, StoreLedger, TeeLedger,
+};
+
+struct Args {
+    listen: Option<String>,
+    data_root: PathBuf,
+    config: Option<PathBuf>,
+    mock: bool,
+    no_mock: bool,
+    mock_listen: Option<String>,
+    ui_listen: Option<String>,
+    no_ui: bool,
+    ui_token: Option<String>,
+    admin_token: Option<String>,
+    ledger: Option<String>,
+    pool_url: Option<String>,
+    pool_token: Option<String>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            data_root: PathBuf::from(".run/arouter"),
+            config: None,
+            mock: false,
+            no_mock: false,
+            mock_listen: None,
+            ui_listen: None,
+            no_ui: false,
+            ui_token: None,
+            admin_token: None,
+            ledger: None,
+            pool_url: None,
+            pool_token: None,
+        }
+    }
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut args = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--listen" => args.listen = Some(next_value(&mut it, "--listen")?),
+            "--data-root" => args.data_root = PathBuf::from(next_value(&mut it, "--data-root")?),
+            "--config" => args.config = Some(PathBuf::from(next_value(&mut it, "--config")?)),
+            "--mock" => args.mock = true,
+            "--no-mock" => args.no_mock = true,
+            "--mock-listen" => {
+                args.mock_listen = Some(next_value(&mut it, "--mock-listen")?)
+            }
+            "--ui-listen" => args.ui_listen = Some(next_value(&mut it, "--ui-listen")?),
+            "--no-ui" => args.no_ui = true,
+            "--ui-token" => args.ui_token = Some(next_value(&mut it, "--ui-token")?),
+            "--admin-token" => {
+                args.admin_token = Some(next_value(&mut it, "--admin-token")?)
+            }
+            "--ledger" => args.ledger = Some(next_value(&mut it, "--ledger")?),
+            "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
+            "--pool-token" => {
+                args.pool_token = Some(next_value(&mut it, "--pool-token")?)
+            }
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument {other}\n\n{}", usage()),
+        }
+    }
+    Ok(args)
+}
+
+fn next_value(it: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<String> {
+    it.next()
+        .with_context(|| format!("{flag} requires a value"))
+}
+
+fn usage() -> &'static str {
+    "usage: arouter [--listen 127.0.0.1:19001] [--data-root PATH] [--config PATH] \
+     [--mock] [--no-mock] [--mock-listen 127.0.0.1:19100] \
+     [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
+     [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN]"
+}
+
+fn print_usage() {
+    println!("{}", usage());
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(false)
+        .init();
+
+    let mut args = parse_args()?;
+    let mut cfg = match args.config.as_deref() {
+        Some(path) => Config::load(path).map_err(anyhow::Error::msg)?,
+        None => Config::mock_default(),
+    };
+    if let Some(listen) = args.listen {
+        cfg.listen = Some(listen);
+    }
+    if args.mock {
+        cfg.mock = true;
+    }
+    if args.no_mock {
+        cfg.mock = false;
+    }
+    if let Some(addr) = args.mock_listen {
+        cfg.mock_listen = Some(addr);
+    }
+    cfg.data_root = args.data_root.to_string_lossy().into_owned();
+    if let Some(kind) = args.ledger.take() {
+        cfg.ledger = kind;
+    }
+    if let Some(url) = args.pool_url.take() {
+        cfg.pool_url = Some(url);
+    }
+    if let Some(token) = args.pool_token.take() {
+        cfg.pool_token = Some(token);
+    }
+    if args.no_ui {
+        cfg.ui_listen = None;
+    } else if let Some(addr) = args.ui_listen.clone() {
+        cfg.ui_listen = Some(addr);
+    } else if cfg.ui_listen.is_none() {
+        cfg.ui_listen = Some("127.0.0.1:19002".into());
+    } else if cfg.ui_listen.as_deref().is_some_and(|addr| addr.trim().is_empty()) {
+        // Explicit empty value in a config disables the listener.
+        cfg.ui_listen = None;
+    }
+
+    if let Ok(token) = std::env::var("AROUTER_ADMIN_TOKEN") {
+        if cfg.admin_token.as_deref().unwrap_or("").is_empty() {
+            cfg.admin_token = Some(token);
+        }
+    }
+    if let Some(token) = args.admin_token.take() {
+        cfg.admin_token = Some(token.clone());
+        if cfg.ui_token.as_deref().unwrap_or("").is_empty() {
+            cfg.ui_token = Some(token);
+        }
+    }
+
+    // The UI listener is authenticated. Prefer an explicit token, then the
+    // environment, then a per-process random one printed once below. The
+    // OpenAI listener keeps its own `admin_token`/api_keys policy.
+    if cfg.ui_listen.is_some() {
+        if let Some(token) = args.ui_token.take() {
+            cfg.ui_token = Some(token);
+        }
+        if let Ok(token) = std::env::var("AROUTER_UI_TOKEN") {
+            if cfg.ui_token.as_deref().unwrap_or("").is_empty() {
+                cfg.ui_token = Some(token);
+            }
+        }
+        if cfg.ui_token.as_deref().unwrap_or("").is_empty()
+            && cfg.admin_token.as_deref().unwrap_or("").is_empty()
+        {
+            cfg.ui_token = Some(random_token());
+        }
+    }
+
+    std::fs::create_dir_all(&args.data_root)
+        .with_context(|| format!("create data root {}", args.data_root.display()))?;
+    // The default sink is the SQLite store: panel totals and request rows
+    // survive a restart. JSONL remains available for a byte-level tail.
+    let ledger_kind = if cfg.ledger.trim().is_empty() {
+        "sqlite"
+    } else {
+        cfg.ledger.trim()
+    };
+    let mut sinks: Vec<Arc<dyn Ledger>> = Vec::new();
+    let store = if matches!(ledger_kind, "sqlite" | "both") {
+        let store = Arc::new(
+            StoreLedger::open(args.data_root.join("arouter.db"))
+                .context("open SQLite ledger")?,
+        );
+        sinks.push(store.clone());
+        Some(store)
+    } else {
+        None
+    };
+    if matches!(ledger_kind, "jsonl" | "both") {
+        sinks.push(Arc::new(
+            JsonlLedger::new(args.data_root.join("gateway-ledger.jsonl"))
+                .context("open gateway ledger")?,
+        ));
+    }
+    if !matches!(ledger_kind, "sqlite" | "jsonl" | "both" | "none") {
+        bail!("unknown --ledger {ledger_kind:?}: want sqlite, jsonl, both, or none");
+    }
+    let ledger: Arc<dyn Ledger> = match sinks.len() {
+        0 => Arc::new(NoopLedger),
+        1 => sinks.remove(0),
+        _ => Arc::new(TeeLedger::new(sinks)),
+    };
+    if let Some(store) = &store {
+        println!("[arouter] ledger sqlite {}", store.path().display());
+    }
+
+    if cfg.mock {
+        let addr = cfg
+            .mock_listen
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:19100".to_string());
+        tracing::info!(addr, "mock provider listening");
+        tokio::spawn(async move {
+            if let Err(e) = rr_gateway::mock::serve_mock(&addr).await {
+                tracing::error!(error = %e, "mock provider stopped");
+            }
+        });
+    }
+
+    let listen = cfg
+        .listen
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:19001".to_string());
+    let ui_listen = cfg.ui_listen.clone();
+    let ui_token = cfg
+        .ui_token
+        .clone()
+        .or_else(|| cfg.admin_token.clone())
+        .filter(|t| !t.is_empty());
+    let gateway = Gateway::new_with_store(cfg, ledger, store);
+
+    if gateway.pool.is_some() {
+        let pool_gateway = gateway.clone();
+        tokio::spawn(async move {
+            pool_gateway.refresh_pool_view().await;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                pool_gateway.refresh_pool_view().await;
+            }
+        });
+    }
+
+    if let Some(addr) = ui_listen {
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("bind ui listener on {addr}"))?;
+        let bound = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or(addr);
+        if let Some(token) = ui_token {
+            println!("[arouter] UI API http://{bound} token={token}");
+        } else {
+            println!("[arouter] UI API http://{bound} (disabled: no token)");
+        }
+        let ui_gateway = gateway.clone();
+        tokio::spawn(async move {
+            if let Err(e) = rr_gateway::server::serve_ui_listener(listener, ui_gateway).await {
+                tracing::error!(error = %e, "ui api stopped");
+            }
+        });
+    }
+
+    rr_gateway::server::serve(&listen, gateway)
+        .await
+        .with_context(|| format!("serve on {listen}"))
+}
+
+/// Per-process admin token for the local panel. Not a cryptographic secret:
+/// it keeps accidental cross-process access out on a loopback-only listener.
+fn random_token() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    let mut h = DefaultHasher::new();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut h);
+    std::process::id().hash(&mut h);
+    let a = h.finish();
+    let mut h2 = DefaultHasher::new();
+    a.hash(&mut h2);
+    std::thread::current().id().hash(&mut h2);
+    format!("{a:016x}{:016x}", h2.finish())
 }

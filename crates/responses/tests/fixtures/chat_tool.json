@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-tool",
+  "object": "chat.completion",
+  "created": 1730000001,
+  "model": "tools-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
+          {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+}

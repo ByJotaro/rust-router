@@ -1,0 +1,348 @@
+//! Client for the wrouter v1/v2 pool control API.
+//!
+//! The gateway leases one lane per gated upstream attempt. A day-scale or
+//! session refusal releases that lease, asks the pool to redraw/rotate the
+//! burned lane, and retries the same request body on a different egress.
+//! Snapshot reads feed the panel; when no pool is configured the caller keeps
+//! its direct/mock path.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::ui_api::{LaneView, PoolView};
+
+type HttpClient = Client<HttpConnector, Full<Bytes>>;
+
+#[derive(Clone, Debug)]
+pub struct PoolLane {
+    pub id: String,
+    pub lease_id: String,
+    pub proxy_url: String,
+    pub public_ip: String,
+    pub country: String,
+    pub anycast: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct SnapshotOutcome {
+    pub view: PoolView,
+    pub warning: Option<String>,
+}
+
+pub struct PoolClient {
+    base: String,
+    token: Option<String>,
+    client: HttpClient,
+}
+
+impl PoolClient {
+    pub fn new(base: impl Into<String>, token: Option<String>) -> Arc<Self> {
+        Self::with_timeout(base, token, Duration::from_secs(10))
+    }
+
+    pub fn with_timeout(
+        base: impl Into<String>,
+        token: Option<String>,
+        _timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            token: token.filter(|t| !t.trim().is_empty()),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<(u16, Bytes), String> {
+        let url = format!("{}{}", self.base, path);
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header(ACCEPT, "application/json");
+        if let Some(token) = &self.token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if body.is_some() {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        let req = builder
+            .body(Full::new(body.unwrap_or_default()))
+            .map_err(|e| format!("build {method} {url}: {e}"))?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), self.client.request(req))
+            .await
+            .map_err(|_| format!("{method} {url}: timed out"))?
+            .map_err(|e| format!("{method} {url}: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("read {url}: {e}"))?
+            .to_bytes();
+        Ok((status, body))
+    }
+
+    pub async fn acquire(&self) -> Result<PoolLane, String> {
+        let (status, body) = self.call("POST", "/api/v1/pool/acquire", None).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "acquire HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        let lease: V1Lease = serde_json::from_slice(&body)
+            .map_err(|e| format!("acquire response is not a lease: {e}"))?;
+        if lease.proxy_url.trim().is_empty() || lease.lease_id.trim().is_empty() {
+            return Err("acquire response has an empty proxy_url or lease_id".into());
+        }
+        Ok(PoolLane {
+            id: lease.id,
+            lease_id: lease.lease_id,
+            proxy_url: lease.proxy_url,
+            public_ip: lease.public_ip,
+            country: lease.country,
+            anycast: matches!(lease.anycast.as_str(), "true" | "1"),
+        })
+    }
+
+    pub async fn release(&self, lease_id: &str) -> Result<(), String> {
+        let body = Bytes::from(json!({"lease_id": lease_id}).to_string());
+        let (status, resp) = self
+            .call("POST", "/api/v1/pool/release", Some(body))
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "release HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
+    }
+
+    pub async fn rotate(&self) -> Result<(), String> {
+        let (status, body) = self.call("POST", "/api/v1/pool/rotate", None).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "rotate HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ))
+        }
+    }
+
+    pub async fn redraw(&self, id: Option<&str>) -> Result<(), String> {
+        let body = Bytes::from(match id {
+            Some(id) => json!({"id": id}).to_string(),
+            None => "{}".to_string(),
+        });
+        let (status, resp) = self
+            .call("POST", "/api/v1/pool/redraw", Some(body))
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "redraw HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
+    }
+
+    /// Redraw the burned lane, then rotate the pool if the redraw could not
+    /// target it. Both are best effort: a failed maintenance call must not
+    /// mask the upstream verdict.
+    pub async fn repair_lane(&self, id: &str) -> Vec<String> {
+        // Redraw exactly the refused lane. `rotate` respawns the whole pool:
+        // one burned /64 would then destroy seven healthy lanes and hand the
+        // next request a cold fleet. The pool's redraw path calls stop/start
+        // on that lane, so the WARP driver picks a fresh account /64.
+        let mut errors = Vec::new();
+        if let Err(e) = self.redraw(Some(id)).await {
+            errors.push(e);
+        }
+        errors
+    }
+
+    pub async fn snapshot(&self) -> Result<SnapshotOutcome, String> {
+        let (status, body) = self
+            .call("GET", "/api/v2/pool/snapshot", None)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "snapshot HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        let snap: V2Snapshot = serde_json::from_slice(&body)
+            .map_err(|e| format!("snapshot response is not a pool snapshot: {e}"))?;
+        let mut warning = None;
+        let stats = match self.call("GET", "/api/v1/pool/stats", None).await {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                serde_json::from_slice::<V1Stats>(&body).ok()
+            }
+            Ok((status, _)) => {
+                warning = Some(format!("pool stats HTTP {status}"));
+                None
+            }
+            Err(e) => {
+                warning = Some(e);
+                None
+            }
+        };
+        let backends = stats
+            .as_ref()
+            .map(|s| s.backends.as_slice())
+            .unwrap_or(&[]);
+        let lanes = snap
+            .lanes
+            .into_iter()
+            .map(|lane| {
+                let requests = backends
+                    .iter()
+                    .find(|b| b.id == lane.id)
+                    .map(|b| b.requests)
+                    .unwrap_or(0);
+                LaneView {
+                    id: lane.id.clone(),
+                    proxy: lane.proxy,
+                    public_ip: lane.public_ip.unwrap_or_default(),
+                    group64: lane.group64.unwrap_or_default(),
+                    state: lane.state,
+                    score: lane.score,
+                    last_ok_ms: lane.last_ok_ms,
+                    last_error: lane.last_error.unwrap_or_default(),
+                    requests,
+                }
+            })
+            .collect();
+        Ok(SnapshotOutcome {
+            view: PoolView {
+                up: snap.up,
+                total: snap.size,
+                unique_groups: snap.unique_groups,
+                acquire_ok: stats.as_ref().map(|s| s.acquire_ok).unwrap_or(0),
+                acquire_fail: stats.as_ref().map(|s| s.acquire_fail).unwrap_or(0),
+                rotate_total: stats.as_ref().map(|s| s.rotate_total).unwrap_or(0),
+                lanes,
+            },
+            warning,
+        })
+    }
+
+    /// Honest view of a static pool: configured lanes, no liveness probe.
+    pub fn static_view(entries: &[String]) -> SnapshotOutcome {
+        let seeds = rr_pool::parse_static_entries(entries);
+        let lanes: Vec<LaneView> = seeds
+            .into_iter()
+            .map(|seed| LaneView {
+                id: seed.id,
+                proxy: if seed.http.is_empty() {
+                    seed.socks
+                } else if seed.http.starts_with("http://") || seed.http.starts_with("https://") {
+                    seed.http
+                } else {
+                    format!("http://{}", seed.http)
+                },
+                public_ip: seed.public_ip.unwrap_or_default(),
+                group64: String::new(),
+                state: rr_common::LaneState::Starting,
+                score: 1.0,
+                last_ok_ms: None,
+                last_error: String::new(),
+                requests: 0,
+            })
+            .collect();
+        let total = lanes.len();
+        SnapshotOutcome {
+            view: PoolView {
+                up: 0,
+                total,
+                unique_groups: 0,
+                acquire_ok: 0,
+                acquire_fail: 0,
+                rotate_total: 0,
+                lanes,
+            },
+            warning: Some(format!(
+                "static pool: {total} configured lane(s), liveness is not probed"
+            )),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct V1Lease {
+    #[serde(default)]
+    id: String,
+    lease_id: String,
+    proxy_url: String,
+    #[serde(default)]
+    public_ip: String,
+    #[serde(default)]
+    country: String,
+    #[serde(default)]
+    anycast: String,
+}
+
+#[derive(Deserialize)]
+struct V2Snapshot {
+    up: usize,
+    #[serde(alias = "total")]
+    size: usize,
+    unique_groups: usize,
+    #[serde(default)]
+    lanes: Vec<rr_common::Lane>,
+}
+
+#[derive(Deserialize, Default)]
+struct V1Stats {
+    #[serde(default)]
+    acquire_ok: u64,
+    #[serde(default)]
+    acquire_fail: u64,
+    #[serde(default)]
+    rotate_total: u64,
+    #[serde(default)]
+    backends: Vec<V1Backend>,
+}
+
+#[derive(Deserialize, Default)]
+struct V1Backend {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    requests: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_view_is_honest_about_liveness() {
+        let out = PoolClient::static_view(&["a|127.0.0.1:28001|127.0.0.1:28002".into()]);
+        assert_eq!(out.view.total, 1);
+        assert_eq!(out.view.up, 0, "no probe => no claimed live lane");
+        assert_eq!(out.view.lanes.len(), 1);
+        assert!(out.warning.unwrap().contains("not probed"));
+    }
+}

@@ -6,6 +6,9 @@ members = [
   "crates/store",
   "crates/net",
   "crates/gate",
+  "crates/responses",
+  "crates/control",
+  "crates/warp",
   "crates/pool",
   "crates/gateway",
   "crates/ui",
@@ -13,6 +16,7 @@ members = [
   "bins/wrouter",
   "bins/panel",
   "bins/mockup",
+  "bins/gate-probe",
 ]
 
 [workspace.package]

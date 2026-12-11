@@ -1,0 +1,122 @@
+//! Headless render tests for the egui shell. `egui_kittest` drives the app
+//! through a real egui context without opening a window.
+
+use egui_kittest::{kittest::Queryable, Harness};
+use rr_ui::app::PanelApp;
+use rr_ui::egui;
+
+fn harness() -> Harness<'static, PanelApp> {
+    Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_max_steps(16)
+        .build_eframe(|_cc| PanelApp::demo())
+}
+
+#[test]
+fn shell_renders_tabs_and_mock_data() {
+    let mut h = harness();
+
+    // Home is the default screen and carries the mock snapshot.
+    assert!(h.query_by_label("Главная").is_some(), "home heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Link, "opencode")
+            .is_some(),
+        "provider row"
+    );
+    assert!(h.query_by_label("Провайдеры").is_some(), "provider table");
+    assert!(
+        h.query_by_label_contains("184.2k").is_some(),
+        "provider request counter"
+    );
+
+    // Keys tab and its rows.
+    h.get_by_label_contains("02  Ключи").click();
+    h.run();
+    assert!(h.query_by_label("Ключи").is_some(), "keys heading");
+    assert!(h.query_by_label("omp-main").is_some(), "virtual key row");
+    assert!(h.query_by_label("frontend").is_some(), "second key row");
+
+    // Pool tab.
+    h.get_by_label_contains("03  Пул / Egress").click();
+    h.run();
+    assert!(h.query_by_label("Пул / Egress").is_some(), "pool heading");
+    assert!(h.query_by_label("lane-01").is_some(), "lane row");
+    assert!(
+        h.query_all_by_label_contains("2a01:4f8").count() >= 2,
+        "lane /64 groups rendered"
+    );
+
+    // Logs tab: 10k virtualized rows, first row rendered.
+    h.get_by_label_contains("04  Журналы").click();
+    h.run();
+    assert!(h.query_by_label("Журналы").is_some(), "logs heading");
+    assert!(
+        h.query_by_label_contains("#00000").is_some(),
+        "first log row rendered"
+    );
+
+    // Settings tab.
+    h.get_by_label_contains("05  Настройки").click();
+    h.run();
+    assert!(h.query_by_label("Настройки").is_some(), "settings heading");
+    assert!(h.query_all_by_label("eframe").count() >= 2, "about row");
+    assert!(h.query_all_by_label("egui").count() >= 2, "about egui row");
+}
+
+#[test]
+fn provider_detail_opens_from_home() {
+    let mut h = harness();
+    h.get_by_role_and_label(egui::accesskit::Role::Link, "opencode")
+        .click();
+    h.run();
+    // The detail screen renders the provider heading and the back button.
+    assert!(h.query_by_label_contains("https://opencode.ai").is_some());
+    assert!(h.query_by_label("‹ Провайдеры").is_some());
+    assert!(h.query_by_label("Ключи провайдера").is_some());
+    assert!(h.query_by_label("oc-k01").is_some());
+    // Back returns to Home.
+    h.get_by_label("‹ Провайдеры").click();
+    h.run();
+    assert!(h.query_by_label("Главная").is_some());
+}
+
+#[test]
+fn language_toggle_switches_both_ways() {
+    let mut h = harness();
+    h.get_by_label("EN").click();
+    h.run();
+    assert!(
+        h.query_by_label_contains("01  Home").is_some(),
+        "EN nav label"
+    );
+    assert!(h.query_by_label("Home").is_some(), "EN heading");
+
+    h.get_by_label("RU").click();
+    h.run();
+    assert!(
+        h.query_by_label_contains("01  Главная").is_some(),
+        "RU nav label restored"
+    );
+}
+
+#[test]
+fn rotate_action_updates_demo_snapshot() {
+    let mut h = harness();
+    h.get_by_label_contains("03  Пул / Egress").click();
+    h.run();
+    let before = h
+        .state()
+        .snapshot()
+        .expect("demo snapshot")
+        .pool
+        .rotate_total;
+    h.get_by_label("Ротировать пул").click();
+    h.run();
+    let after = h
+        .state()
+        .snapshot()
+        .expect("demo snapshot")
+        .pool
+        .rotate_total;
+    assert_eq!(after, before + 1);
+}

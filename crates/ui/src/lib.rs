@@ -1,2 +1,27 @@
-//! rr-ui: Rust rewrite workspace crate (skeleton).
-pub const CRATE: &str = "rr-ui";
+//! rr-ui: egui/eframe shell and UI API client for the rust-router panel.
+//!
+//! The panel is a native egui application: no WebView, no Wails bindings.
+//! All backend access goes through [`api::UiApi`]; [`demo::DemoApi`] provides
+//! deterministic data for tests, screenshots and `panel --demo`.
+
+pub mod api;
+pub mod app;
+pub mod demo;
+pub mod i18n;
+pub mod model;
+pub mod session;
+pub mod sparkline;
+pub mod theme;
+pub mod widgets;
+
+pub use app::{render_headless, run_native, HeadlessReport, PanelApp};
+pub use session::{ConnectionState, LiveMsg, RemoteSession};
+pub use eframe::egui;
+
+/// eframe version this shell is built against. Keep in sync with Cargo.toml.
+pub const EFRAME_VERSION: &str = "0.38";
+/// egui version this shell is built against.
+pub const EGUI_VERSION: &str = "0.38";
+
+/// Crate version, surfaced in Settings -> About.
+pub const UI_VERSION: &str = env!("CARGO_PKG_VERSION");

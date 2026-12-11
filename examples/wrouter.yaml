@@ -1,0 +1,27 @@
+# Isolated wrouter control-plane stand. Test ports only (docs/PORTS.md).
+# The token below is an obvious test placeholder, not a secret.
+api:
+  host: 127.0.0.1
+  port: 18787
+  auth_token: test-only-wrouter-token
+  allow_lan: false
+
+pool:
+  enabled: true
+  # mock = synthetic control-plane lanes; no WARP/mihomo dataplane is started.
+  mode: mock
+  size: 2
+  base_socks: 28000
+  base_http: 28050
+  rotation: sticky_destination
+  rotation_ttl_s: 600
+  health_interval_ms: 1000
+
+# Keep the stand's listeners explicit. Disable the loopback HTTP/SOCKS front
+# for the control-plane-only stand; set enabled: true and choose test ports to
+# exercise the proxy front separately.
+proxy:
+  enabled: false
+  http_listen: 127.0.0.1:28000
+  socks_listen: 127.0.0.1:28001
+  upstream: direct
