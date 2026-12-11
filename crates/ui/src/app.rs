@@ -16,17 +16,23 @@ use rr_common::LaneState;
 
 use crate::api::{ApiError, ApiMode, EventStream, UiApi};
 use crate::autostart::{self, AutostartStatus};
+use crate::bypass::{parse_catalog, parse_state, BypassUi};
+use crate::combos::{CombosState, STEP_KINDS};
+use crate::config_editor::ConfigState;
 use crate::demo::{DemoApi, DemoPoolApi};
+use crate::gateway_client::{probe_gateway, GatewayProbe};
 use crate::i18n::{tr, Lang};
+use crate::journal::{parse_detail, parse_export, JournalState};
 use crate::model::{
-    compact_int, format_age, format_clock_ms, money, ActionResult, KeyState, KeyView, LevelFilter,
-    LogEntry, LogLevel, PanelSnapshot, PoolSectionError, PoolSnapshot, ProviderState, ProviderView,
-    RequestRow, UiAction, UiEvent, UiStatus, UsageEvent,
+    compact_int, format_age, format_clock_ms, money, ActionResult, HealthRow, KeyState, KeyView,
+    LevelFilter, LogEntry, LogLevel, PanelSnapshot, PoolSectionError, PoolSnapshot, ProviderState,
+    ProviderView, RequestRow, UiAction, UiEvent, UiStatus, UsageEvent,
 };
 use crate::pool_api::{PoolAction, PoolApi, PoolConnectionState, PoolMsg, PoolSession};
 use crate::session::{ConnectionState, LiveMsg, RemoteSession};
 use crate::sparkline::Sparkline;
 use crate::theme::{self, Palette, CORNER, PALETTE};
+use crate::usage::UsageState;
 use crate::widgets::{badge, bar, card, dot, hline, kpi, kv, section};
 use crate::{EFRAME_VERSION, EGUI_VERSION, UI_VERSION};
 
@@ -38,16 +44,22 @@ pub enum Screen {
     Logs,
     Settings,
     Network,
+    Usage,
+    Combos,
+    Config,
     ProviderDetail,
 }
 
-const TABS: [(Screen, &str, &str, &str); 6] = [
+const TABS: [(Screen, &str, &str, &str); 9] = [
     (Screen::Home, "01", "Главная", "Home"),
     (Screen::Keys, "02", "Ключи", "Keys"),
     (Screen::Pool, "03", "Пул / Egress", "Pool / Egress"),
     (Screen::Logs, "04", "Журналы", "Logs"),
     (Screen::Settings, "05", "Настройки", "Settings"),
     (Screen::Network, "06", "Сеть", "Network"),
+    (Screen::Usage, "07", "Аналитика", "Usage"),
+    (Screen::Combos, "08", "Комбо", "Combos"),
+    (Screen::Config, "09", "Конфиг", "Config"),
 ];
 
 #[derive(Clone, Debug)]
@@ -100,6 +112,11 @@ struct PoolUi {
     connect_server: String,
     armed_delete: Option<String>,
     armed_rotate: bool,
+    warp_mode: String,
+    warp_mode_touched: bool,
+    pool_enabled: bool,
+    pool_size: usize,
+    pool_set_touched: bool,
 }
 
 impl Default for PoolUi {
@@ -123,6 +140,11 @@ impl Default for PoolUi {
             connect_server: String::new(),
             armed_delete: None,
             armed_rotate: false,
+            warp_mode: "proxy".to_owned(),
+            warp_mode_touched: false,
+            pool_enabled: true,
+            pool_size: 0,
+            pool_set_touched: false,
         }
     }
 }
@@ -206,6 +228,19 @@ impl PoolUi {
                 self.connect_server = server.addr.clone();
             }
         }
+        if let Some(status) = &snapshot.status {
+            if !self.warp_mode_touched && !status.mode.is_empty() {
+                self.warp_mode = status.mode.clone();
+            }
+        }
+        if !self.pool_set_touched {
+            if let Some(pool) = &snapshot.pool {
+                self.pool_enabled = pool.enabled;
+                if pool.size > 0 {
+                    self.pool_size = pool.size;
+                }
+            }
+        }
         self.snap = Some(snapshot);
         self.last_refresh = Instant::now();
     }
@@ -243,7 +278,81 @@ struct ProviderEdit {
     models: String,
     transport: String,
     proxy: String,
+    timeout_s: u64,
+    auth_mode: String,
+    user_agent: String,
+    responses_api: bool,
+    responses_models: String,
+    key_swap: String,
+    error_policy: String,
+    sync_prune: bool,
     confirm_delete: bool,
+}
+
+/// Add-provider form. Validation is local and explicit; the backend result is
+/// always shown, including a partial/unsupported answer.
+#[derive(Clone)]
+struct ProviderAdd {
+    name: String,
+    base_url: String,
+    models: String,
+    api_keys: String,
+    transport: String,
+    proxy: String,
+    error: Option<String>,
+}
+
+impl ProviderAdd {
+    fn empty() -> Self {
+        Self {
+            name: String::new(),
+            base_url: String::new(),
+            models: String::new(),
+            api_keys: String::new(),
+            transport: "direct".to_owned(),
+            proxy: String::new(),
+            error: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("provider name is required".to_owned());
+        }
+        if self.name.chars().any(|c| c.is_whitespace()) {
+            return Err("provider name must not contain spaces".to_owned());
+        }
+        let base = self.base_url.trim();
+        if base.is_empty() {
+            return Err("base_url is required".to_owned());
+        }
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err("base_url must start with http:// or https://".to_owned());
+        }
+        Ok(())
+    }
+
+    fn action(&self) -> Result<UiAction, String> {
+        self.validate()?;
+        Ok(UiAction::UpsertProvider {
+            name: self.name.trim().to_owned(),
+            base_url: self.base_url.trim().to_owned(),
+            models: split_csv(&self.models),
+            api_keys: parse_provider_keys(&self.api_keys),
+            transport: self.transport.clone(),
+            proxy: (!self.proxy.trim().is_empty()).then(|| self.proxy.trim().to_owned()),
+            auth_mode: None,
+            user_agent: None,
+            headers: None,
+            disabled_models: None,
+            model_reasoning: None,
+            timeout_s: None,
+            responses_api: None,
+            responses_models: None,
+            key_swap: None,
+            error_policy: None,
+        })
+    }
 }
 
 /// Bulk-add draft for the provider key pool. Scoped to one provider so the
@@ -252,6 +361,15 @@ struct ProviderEdit {
 struct ProviderKeysForm {
     provider: String,
     add_text: String,
+}
+
+/// Split a comma-separated text field into trimmed, non-empty values.
+fn split_csv(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 struct SparkCache {
@@ -323,14 +441,21 @@ impl LogsState {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Task {
     Snapshot,
     Action(UiAction),
+    GatewayProbe {
+        base: String,
+        token: String,
+        model: String,
+    },
 }
 
 enum TaskDone {
     Snapshot(Result<Box<PanelSnapshot>, ApiError>),
     Action(Box<(UiAction, Result<ActionResult, ApiError>)>),
+    GatewayProbe(Result<GatewayProbe, String>),
 }
 
 pub struct PanelApp {
@@ -363,7 +488,17 @@ pub struct PanelApp {
     quota_edit: Option<QuotaEdit>,
     key_create: Option<KeyCreate>,
     provider_edit: Option<ProviderEdit>,
+    provider_add: Option<ProviderAdd>,
     provider_keys_form: Option<ProviderKeysForm>,
+    journal: JournalState,
+    usage: UsageState,
+    config: ConfigState,
+    combos: CombosState,
+    bypass: BypassUi,
+    last_probe: Option<GatewayProbe>,
+    probe_busy: bool,
+    pending_clipboard: Option<String>,
+    model_sync_message: Option<(String, String, bool)>,
     created_secret: Option<(String, String)>,
     pool: PoolUi,
     tray: Option<crate::tray::Tray>,
@@ -471,7 +606,17 @@ impl PanelApp {
             quota_edit: None,
             key_create: None,
             provider_edit: None,
+            provider_add: None,
             provider_keys_form: None,
+            journal: JournalState::new(),
+            usage: UsageState::default(),
+            config: ConfigState::new(),
+            combos: CombosState::default(),
+            bypass: BypassUi::new(),
+            last_probe: None,
+            probe_busy: false,
+            pending_clipboard: None,
+            model_sync_message: None,
             created_secret: None,
             pool: PoolUi::default(),
             tray: None,
@@ -511,11 +656,15 @@ impl PanelApp {
             return;
         };
         let show = tray.take_show();
+        let test = tray.take_test();
         let quit = tray.quit_requested();
         if show {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        if test {
+            self.run_gateway_test();
         }
         if quit {
             self.quitting = true;
@@ -662,6 +811,18 @@ impl PanelApp {
 
     fn apply_snapshot(&mut self, snap: PanelSnapshot) {
         self.spark.fill(&snap.series);
+        self.config.sync_from_snapshot(&snap.config_yaml);
+        self.journal
+            .sync_snapshot(&snap.requests, snap.requests_total);
+        self.bypass.adopt(
+            &snap.bypass,
+            snap.providers
+                .iter()
+                .flat_map(|provider| provider.model_ids())
+                .next()
+                .as_deref()
+                .unwrap_or(""),
+        );
         self.snap = Some(snap);
         self.logs.dirty = true;
         self.error = None;
@@ -689,10 +850,17 @@ impl PanelApp {
         let label: &'static str = match &task {
             Task::Snapshot => "snapshot",
             Task::Action(a) => a.name(),
+            Task::GatewayProbe { .. } => "gateway test",
         };
-        let Some(api) = self.local_api() else {
-            self.busy = None;
-            return;
+        let api = match &task {
+            Task::GatewayProbe { .. } => None,
+            _ => match self.local_api() {
+                Some(api) => Some(api),
+                None => {
+                    self.busy = None;
+                    return;
+                }
+            },
         };
         let tx = self.task_tx.clone();
         self.busy = Some(label);
@@ -700,10 +868,19 @@ impl PanelApp {
             .name("rr-ui-task".into())
             .spawn(move || {
                 let done = match task {
-                    Task::Snapshot => TaskDone::Snapshot(api.snapshot().map(Box::new)),
-                    Task::Action(action) => {
-                        let result = api.action(&action);
-                        TaskDone::Action(Box::new((action, result)))
+                    Task::Snapshot => match api {
+                        Some(api) => TaskDone::Snapshot(api.snapshot().map(Box::new)),
+                        None => return,
+                    },
+                    Task::Action(action) => match api {
+                        Some(api) => {
+                            let result = api.action(&action);
+                            TaskDone::Action(Box::new((action, result)))
+                        }
+                        None => return,
+                    },
+                    Task::GatewayProbe { base, token, model } => {
+                        TaskDone::GatewayProbe(probe_gateway(&base, &token, &model))
                     }
                 };
                 let _ = tx.send(done);
@@ -743,18 +920,15 @@ impl PanelApp {
             let result = api.action(&action);
             match result {
                 Ok(res) => {
-                    self.status = Some(StatusMsg {
-                        text: res.message.clone(),
-                        ok: res.ok,
-                    });
-                    self.capture_secret(&res);
-                    if res.ok {
+                    let ok = res.ok;
+                    self.finish_action(&action, res);
+                    if ok {
                         self.refresh_snapshot_sync();
                     }
                 }
                 Err(err) => {
                     self.status = Some(StatusMsg {
-                        text: err.message.clone(),
+                        text: format!("{}: {}", action.name(), err.message),
                         ok: false,
                     });
                     self.error = Some(err.message);
@@ -778,9 +952,9 @@ impl PanelApp {
                     let (action, result) = *payload;
                     match result {
                         Ok(res) => {
-                            self.status = Some(self.action_status(action.name(), &res));
-                            self.capture_secret(&res);
-                            if res.ok {
+                            let ok = res.ok;
+                            self.finish_action(&action, res);
+                            if ok {
                                 self.refresh_snapshot_sync();
                             }
                         }
@@ -790,6 +964,30 @@ impl PanelApp {
                                 ok: false,
                             });
                             self.error = Some(err.message);
+                        }
+                    }
+                }
+                TaskDone::GatewayProbe(result) => {
+                    self.probe_busy = false;
+                    match result {
+                        Ok(probe) => {
+                            let summary = probe.summary();
+                            self.status = Some(StatusMsg {
+                                text: summary,
+                                ok: probe.ok,
+                            });
+                            self.last_probe = Some(probe);
+                        }
+                        Err(err) => {
+                            self.status = Some(StatusMsg {
+                                text: format!("gateway probe: {err}"),
+                                ok: false,
+                            });
+                            self.last_probe = Some(GatewayProbe {
+                                ok: false,
+                                error: err,
+                                ..GatewayProbe::default()
+                            });
                         }
                     }
                 }
@@ -833,8 +1031,7 @@ impl PanelApp {
                 }
                 LiveMsg::ActionDone(action, Ok(result)) => {
                     self.busy = None;
-                    self.status = Some(self.action_status(action.name(), &result));
-                    self.capture_secret(&result);
+                    self.finish_action(&action, result);
                 }
                 LiveMsg::ActionDone(action, Err(err)) => {
                     self.busy = None;
@@ -982,6 +1179,242 @@ impl PanelApp {
         if !result.secret.is_empty() {
             self.created_secret = Some((result.key_id.clone(), result.secret.clone()));
         }
+    }
+
+    /// Single fan-in for local, task-thread and remote action completions:
+    /// status, secret, typed `data`, and screen-specific state transitions.
+    fn finish_action(&mut self, action: &UiAction, result: ActionResult) {
+        self.status = Some(self.action_status(action.name(), &result));
+        self.capture_secret(&result);
+        if result.ok {
+            self.capture_action_data(action, &result);
+            match action {
+                UiAction::SaveConfig { .. } => {
+                    self.config.saved();
+                    self.config.notice = Some("config applied".to_owned());
+                }
+                UiAction::ReloadConfig => {
+                    self.config.dirty = false;
+                    self.config.synced = false;
+                    self.config.confirm_reload = false;
+                    self.config.notice = Some("config reloaded".to_owned());
+                }
+                UiAction::UpsertProvider { .. } => {
+                    self.provider_add = None;
+                    self.provider_edit = None;
+                }
+                UiAction::ClearLogs { kind } => {
+                    self.journal.confirm_clear = false;
+                    if kind == "request" {
+                        self.journal.rows.clear();
+                        self.journal.total = 0;
+                        self.journal.notice = Some("request journal cleared".to_owned());
+                    }
+                }
+                UiAction::ComboSave { .. } => {
+                    self.combos.draft = None;
+                    self.combos.draft_errors.clear();
+                    self.combos.loaded = false;
+                }
+                UiAction::ComboDelete { id } => {
+                    self.combos.confirm_delete = None;
+                    self.combos.items.retain(|combo| &combo.id != id);
+                }
+                UiAction::BypassRun { .. } => {
+                    self.bypass.requested_state = false;
+                }
+                UiAction::BypassReset => {
+                    self.bypass.requested_state = false;
+                }
+                _ => {}
+            }
+        } else {
+            match action {
+                UiAction::SaveConfig { .. } => {
+                    self.config.save_failed(result.message.clone());
+                }
+                UiAction::QueryRequests { .. } => {
+                    self.journal.loading = false;
+                    self.journal.error = Some(result.message.clone());
+                }
+                UiAction::QueryEgress { .. } => {
+                    self.journal.loading = false;
+                    self.journal.egress_error = Some(result.message.clone());
+                }
+                UiAction::RequestDetail { .. } => {
+                    self.journal.detail_error = Some(result.message.clone());
+                }
+                UiAction::ExportLogs { .. } => {
+                    self.journal.export_notice = Some(result.message.clone());
+                }
+                UiAction::ComboList | UiAction::ComboSave { .. } | UiAction::ComboTest { .. } => {
+                    self.combos.loading = false;
+                    self.combos.error = Some(result.message.clone());
+                }
+                UiAction::UsageAnalytics { .. } | UiAction::DailyUsage { .. } => {
+                    self.usage.loading = false;
+                    self.usage.error = Some(result.message.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn capture_action_data(&mut self, action: &UiAction, result: &ActionResult) {
+        let Some(data) = &result.data else {
+            return;
+        };
+        match action {
+            UiAction::QueryRequests { .. } => self.journal.apply_page(data),
+            UiAction::RequestDetail { .. } => match parse_detail(data) {
+                Ok(detail) => {
+                    self.journal.detail = Some(detail);
+                    self.journal.detail_error = None;
+                }
+                Err(err) => self.journal.detail_error = Some(err),
+            },
+            UiAction::ExportLogs { .. } => {
+                let export = parse_export(data);
+                if !export.content.is_empty() {
+                    self.pending_clipboard = Some(export.content.clone());
+                }
+                let location = if export.path.is_empty() {
+                    "copied to clipboard".to_owned()
+                } else {
+                    format!("file {} · copied to clipboard", export.path)
+                };
+                self.journal.export_notice = Some(if export.content.is_empty() {
+                    location
+                } else {
+                    format!(
+                        "{location} · {} rows · {} bytes",
+                        export.count,
+                        export.content.len()
+                    )
+                });
+            }
+            UiAction::QueryEgress { .. } => self.journal.apply_egress(data),
+            UiAction::UsageAnalytics { .. } => {
+                self.usage.loading = false;
+                if let Err(err) = self.usage.apply_analytics(data) {
+                    self.usage.error = Some(err);
+                } else if self
+                    .usage
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.contains("payload"))
+                {
+                    self.usage.error = None;
+                }
+            }
+            UiAction::DailyUsage { .. } => {
+                if let Err(err) = self.usage.apply_daily(data) {
+                    self.usage.error = Some(err);
+                }
+            }
+            UiAction::Healthcheck { .. } => {
+                let rows = data
+                    .get("health")
+                    .cloned()
+                    .or_else(|| data.get("rows").cloned())
+                    .unwrap_or_else(|| data.clone());
+                match serde_json::from_value::<Vec<HealthRow>>(rows) {
+                    Ok(rows) => {
+                        if let Some(snap) = &mut self.snap {
+                            snap.health = rows;
+                            if let Some(ts) = data.get("checked_at_ms").and_then(|v| v.as_i64()) {
+                                snap.health_checked_at_ms = ts;
+                            }
+                        }
+                    }
+                    Err(err) => self.error = Some(format!("healthcheck data: {err}")),
+                }
+            }
+            UiAction::ComboList => self.combos.apply_list(data),
+            UiAction::ComboSave { .. } => {
+                self.combos.loaded = false;
+                self.combos.notice = Some(result.message.clone());
+            }
+            UiAction::ComboTest { .. } => {
+                self.combos.test_result = Some(crate::combos::ComboTestResult {
+                    ok: result.ok,
+                    message: result.message.clone(),
+                    data: serde_json::to_string_pretty(data).unwrap_or_default(),
+                });
+            }
+            UiAction::BypassCatalog => match parse_catalog(data) {
+                Ok(catalog) => {
+                    self.bypass.notice = Some(format!("{} catalog variants", catalog.len()));
+                    if let Some(snap) = &mut self.snap {
+                        snap.bypass.catalog = catalog;
+                    }
+                    self.bypass.requested_catalog = true;
+                }
+                Err(err) => self.bypass.notice = Some(err),
+            },
+            UiAction::BypassState | UiAction::BypassRun { .. } | UiAction::BypassApply { .. } => {
+                match parse_state(data) {
+                    Ok(state) => {
+                        let fallback = self
+                            .snap
+                            .as_ref()
+                            .and_then(|snap| {
+                                snap.providers
+                                    .iter()
+                                    .flat_map(|provider| provider.model_ids())
+                                    .next()
+                            })
+                            .unwrap_or_default();
+                        self.bypass.adopt(&state, &fallback);
+                        if let Some(snap) = &mut self.snap {
+                            snap.bypass = state;
+                        }
+                    }
+                    Err(err) => self.bypass.notice = Some(err),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_gateway_test(&mut self) {
+        if self.probe_busy {
+            return;
+        }
+        let Some(snap) = self.snap.as_ref() else {
+            self.status = Some(StatusMsg {
+                text: "gateway test: no snapshot yet".to_owned(),
+                ok: false,
+            });
+            return;
+        };
+        let base = snap.settings.gateway_addr.clone();
+        let model = snap
+            .providers
+            .iter()
+            .flat_map(|provider| provider.model_ids())
+            .next()
+            .unwrap_or_default();
+        if base.is_empty() {
+            self.status = Some(StatusMsg {
+                text: "gateway test: settings.gateway_addr is empty".to_owned(),
+                ok: false,
+            });
+            return;
+        }
+        if model.is_empty() {
+            self.status = Some(StatusMsg {
+                text: "gateway test: no enabled model in snapshot".to_owned(),
+                ok: false,
+            });
+            return;
+        }
+        self.probe_busy = true;
+        self.spawn(Task::GatewayProbe {
+            base,
+            token: String::new(),
+            model,
+        });
     }
 
     fn action_status(&self, action_name: &str, result: &ActionResult) -> StatusMsg {
@@ -1339,6 +1772,9 @@ impl PanelApp {
             // arrive; 2 Hz is cheap and does not repaint the network thread.
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        if let Some(text) = self.pending_clipboard.take() {
+            ctx.copy_text(text);
+        }
 
         self.top_bar(ui);
         self.nav(ui);
@@ -1365,6 +1801,9 @@ impl PanelApp {
                             Screen::Logs => {}
                             Screen::Settings => self.settings(ui),
                             Screen::Network => self.network(ui),
+                            Screen::Usage => self.usage(ui),
+                            Screen::Combos => self.combos(ui),
+                            Screen::Config => self.config_screen(ui),
                             Screen::ProviderDetail => self.provider_detail(ui),
                         });
                 }
@@ -1376,6 +1815,8 @@ impl PanelApp {
         let lang = self.prefs.lang;
         let mut open_provider: Option<String> = None;
         let mut pending: Option<UiAction> = None;
+        let mut open_add = false;
+        let mut healthcheck_all = false;
         if self.snap.is_none() {
             self.empty_state(ui, lang);
             return;
@@ -1385,7 +1826,20 @@ impl PanelApp {
             let gate = &snap.gateway;
             let pool = &snap.pool;
             let cost_reason = snap.unavailable_for("cost");
-            let pool_reason = snap.unavailable_for("pool");
+            // The gateway's own pool may be absent in the split deployment:
+            // wrouter is the pool daemon and the panel has its own connection.
+            // Show that live snapshot instead of calling the pool unavailable.
+            let live_pool = self
+                .pool
+                .snap
+                .as_ref()
+                .and_then(|snapshot| snapshot.pool.as_ref());
+            let live_status = self
+                .pool
+                .snap
+                .as_ref()
+                .and_then(|snapshot| snapshot.status.as_ref());
+            let pool_reason = snap.unavailable_for("pool").filter(|_| live_pool.is_none());
             let book_reason = snap.unavailable_for("book");
             headline(
                 ui,
@@ -1398,8 +1852,14 @@ impl PanelApp {
                 ),
             );
             if !snap.unavailable.is_empty() {
-                ui.add_space(6.0);
-                unavailable_banner(ui, &p, lang, &snap.unavailable);
+                let mut unavailable = snap.unavailable.clone();
+                if live_pool.is_some() {
+                    unavailable.retain(|entry| !entry.starts_with("pool:"));
+                }
+                if !unavailable.is_empty() {
+                    ui.add_space(6.0);
+                    unavailable_banner(ui, &p, lang, &unavailable);
+                }
             }
             ui.add_space(8.0);
             let spend_value = if cost_reason.is_some() {
@@ -1415,27 +1875,39 @@ impl PanelApp {
                     gate.errors_5m, gate.latency_p95_ms
                 )
             };
-            let pool_value = if pool_reason.is_some() && pool.total == 0 {
-                "n/a".to_owned()
-            } else {
-                format!("{}/{}", pool.up, pool.total)
-            };
-            let pool_sub = if let Some(reason) = pool_reason {
-                if pool.total == 0 {
-                    truncate_text(reason, 74)
+            let (pool_up, pool_total, pool_sub, pool_ok) = if let Some(live) = live_pool {
+                let up = live.up();
+                let total = if live.size > 0 {
+                    live.size
                 } else {
+                    live.backends.len()
+                };
+                let unique = live_status.map(|status| status.pool_unique).unwrap_or(0);
+                (
+                    up,
+                    total,
+                    format!("{} unique /64 · wrouter", unique),
+                    up == total,
+                )
+            } else if pool_reason.is_some() && pool.total == 0 {
+                (0, 0, truncate_text(pool_reason.unwrap_or(""), 74), false)
+            } else {
+                (
+                    pool.up,
+                    pool.total,
                     format!(
                         "{} unique /64 · rot {}",
                         pool.unique_groups, pool.rotate_total
-                    )
-                }
-            } else {
-                format!(
-                    "{} unique /64 · rot {}",
-                    pool.unique_groups, pool.rotate_total
+                    ),
+                    pool.up == pool.total,
                 )
             };
-            ui.columns(4, |cols| {
+            let pool_value = if pool_total == 0 {
+                "n/a".to_owned()
+            } else {
+                format!("{pool_up}/{pool_total}")
+            };
+            ui.columns(5, |cols| {
                 kpi(
                     &mut cols[0],
                     &p,
@@ -1478,13 +1950,26 @@ impl PanelApp {
                     tr(lang, "Пул", "Pool"),
                     &pool_value,
                     &pool_sub,
-                    if pool_reason.is_some() && pool.total == 0 {
+                    if pool_total == 0 {
                         p.faint
-                    } else if pool.up == pool.total {
+                    } else if pool_ok {
                         p.ok
                     } else {
                         p.warn
                     },
+                );
+                let open_breakers = snap
+                    .providers
+                    .iter()
+                    .filter(|provider| provider.breaker == "open")
+                    .count();
+                kpi(
+                    &mut cols[4],
+                    &p,
+                    tr(lang, "Breaker open", "Breakers open"),
+                    &open_breakers.to_string(),
+                    tr(lang, "провайдеры в блокировке", "providers tripped"),
+                    if open_breakers == 0 { p.ok } else { p.err },
                 );
             });
             ui.add_space(10.0);
@@ -1547,6 +2032,30 @@ impl PanelApp {
                                 .color(p.faint),
                             );
                         }
+                    } else if live_pool.is_some() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            dot(ui, if pool_ok { p.ok } else { p.warn }, 3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {} {} · wrouter",
+                                    pool_up,
+                                    pool_total,
+                                    tr(lang, "подняты", "up")
+                                ))
+                                .size(10.5)
+                                .color(p.dim),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "История доступности и лайны — на вкладке «Сеть».",
+                                "Availability history and lanes are in Network.",
+                            ))
+                            .size(10.5)
+                            .color(p.faint),
+                        );
                     } else {
                         ui.add(Sparkline::new(&self.spark.pool_up).height(82.0).color(p.ok));
                         ui.add_space(4.0);
@@ -1580,6 +2089,23 @@ impl PanelApp {
                         "click a name for detail",
                     ),
                 );
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "+ Провайдер", "+ Provider")).clicked() {
+                        open_add = true;
+                    }
+                    if ui
+                        .button(tr(lang, "Healthcheck", "Healthcheck"))
+                        .on_hover_text(tr(
+                            lang,
+                            "проверить маршруты всех провайдеров",
+                            "probe every provider route",
+                        ))
+                        .clicked()
+                    {
+                        healthcheck_all = true;
+                    }
+                });
+                ui.add_space(4.0);
                 provider_table(ui, &p, lang, &snap.providers, &mut open_provider);
             });
             ui.add_space(10.0);
@@ -1661,6 +2187,118 @@ impl PanelApp {
                     self.screen = Screen::Logs;
                 }
             });
+        }
+        if open_add && self.provider_add.is_none() {
+            self.provider_add = Some(ProviderAdd::empty());
+        }
+        if healthcheck_all {
+            pending = Some(UiAction::Healthcheck {
+                provider: String::new(),
+            });
+        }
+        if let Some(mut form) = self.provider_add.take() {
+            let mut keep = true;
+            let mut save = false;
+            egui::Window::new(tr(lang, "Новый провайдер", "New provider"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Grid::new("provider-add-grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(tr(lang, "Имя", "Name"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.name)
+                                    .desired_width(340.0)
+                                    .hint_text("my-provider"),
+                            );
+                            ui.end_row();
+                            ui.label("base_url");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.base_url)
+                                    .desired_width(340.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("https://api.example/v1"),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Модели", "Models"));
+                            ui.add(
+                                egui::TextEdit::multiline(&mut form.models)
+                                    .desired_rows(2)
+                                    .desired_width(340.0)
+                                    .hint_text(tr(
+                                        lang,
+                                        "через запятую; пусто = wildcard",
+                                        "comma separated; empty = wildcard",
+                                    )),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "API-ключи", "API keys"));
+                            ui.add(
+                                egui::TextEdit::multiline(&mut form.api_keys)
+                                    .desired_rows(2)
+                                    .desired_width(340.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text(tr(
+                                        lang,
+                                        "по одному в строке; пусто = без ключей",
+                                        "one per line; empty = no keys",
+                                    )),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Транспорт", "Transport"));
+                            ui.horizontal(|ui| {
+                                for mode in ["direct", "gate"] {
+                                    ui.selectable_value(&mut form.transport, mode.to_owned(), mode);
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(tr(lang, "Прокси", "Proxy"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.proxy)
+                                    .desired_width(340.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("http://127.0.0.1:port"),
+                            );
+                            ui.end_row();
+                        });
+                    if let Some(err) = &form.error {
+                        ui.label(RichText::new(err).size(10.5).color(p.info));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(tr(lang, "Создать", "Create"))
+                            .on_hover_text(tr(
+                                lang,
+                                "upsert_provider: ключи и модели применяются сразу",
+                                "upsert_provider: models and keys apply immediately",
+                            ))
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if save {
+                match form.action() {
+                    Ok(action) => {
+                        form.error = None;
+                        pending = Some(action);
+                        keep = true;
+                    }
+                    Err(err) => {
+                        form.error = Some(err);
+                        keep = true;
+                    }
+                }
+            }
+            if keep {
+                self.provider_add = Some(form);
+            }
         }
         if let Some(name) = open_provider {
             self.selected_provider = Some(name);
@@ -2117,6 +2755,23 @@ impl PanelApp {
                         .size(11.0)
                         .color(p.warn),
                 );
+                if self
+                    .pool
+                    .snap
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.pool.as_ref())
+                    .is_some()
+                {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Пул обслуживает wrouter: лайны, ротация и redraw — на вкладке «Сеть».",
+                            "wrouter serves the pool: lanes, rotation and redraw live in Network.",
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                }
             }
             ui.add_space(8.0);
             let available = pool_reason.is_none();
@@ -2396,12 +3051,322 @@ impl PanelApp {
         }
     }
 
+    /// Bypass panel: manual emergency enumeration. It never starts on its
+    /// own; Run is disabled with a visible reason until catalog/model exist.
+    fn bypass_panel(&mut self, ui: &mut Ui, pending: &mut Vec<UiAction>) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Bypass (proxy pool)", "Bypass (proxy pool)"),
+                tr(
+                    lang,
+                    "ручной перебор идентичностей; ничего не запускается само",
+                    "manual identity enumeration; never starts on its own",
+                ),
+            );
+            let Some(snap) = self.snap.as_ref() else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "без snapshot состояние bypass неизвестно",
+                        "no snapshot: bypass state is unknown",
+                    ))
+                    .size(11.0)
+                    .color(p.warn),
+                );
+                return;
+            };
+            let state = snap.bypass.clone();
+            ui.horizontal_wrapped(|ui| {
+                badge(
+                    ui,
+                    &p,
+                    if state.running {
+                        tr(lang, "ИДЁТ", "RUNNING")
+                    } else {
+                        tr(lang, "ПРОСТОЙ", "IDLE")
+                    },
+                    if state.running { p.warn } else { p.dim },
+                );
+                if !state.phase.is_empty() {
+                    ui.label(mono(&state.phase, 10.5, p.info));
+                }
+                if ui
+                    .button(tr(lang, "Каталог", "Catalog"))
+                    .on_hover_text(tr(
+                        lang,
+                        "bypass_catalog: варианты UA/параметров из живого запроса",
+                        "bypass_catalog: UA/param variants from the live request",
+                    ))
+                    .clicked()
+                {
+                    pending.push(UiAction::BypassCatalog);
+                }
+                if ui
+                    .button(tr(lang, "Состояние", "State"))
+                    .on_hover_text("bypass_state")
+                    .clicked()
+                {
+                    pending.push(UiAction::BypassState);
+                }
+                if let Some(notice) = &self.bypass.notice {
+                    ui.label(RichText::new(notice).size(10.5).color(p.info));
+                }
+            });
+            if !state.error.is_empty() {
+                ui.label(
+                    RichText::new(truncate_text(&state.error, 200))
+                        .size(10.5)
+                        .color(p.err),
+                );
+            }
+            ui.add_space(6.0);
+            egui::Grid::new("bypass-active-grid")
+                .num_columns(4)
+                .spacing([14.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(tr(lang, "Активная идентичность", "Active identity"));
+                    ui.label(mono(
+                        &if state.active.tool_kit.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            state.active.tool_kit.clone()
+                        },
+                        10.5,
+                        p.text,
+                    ));
+                    ui.label("model");
+                    ui.label(mono(
+                        if state.active.model.is_empty() {
+                            "—"
+                        } else {
+                            &state.active.model
+                        },
+                        10.5,
+                        p.dim,
+                    ));
+                    ui.end_row();
+                    ui.label("UA");
+                    ui.label(
+                        RichText::new(truncate_text(&state.active.ua, 90))
+                            .size(10.0)
+                            .monospace()
+                            .color(p.faint),
+                    );
+                    ui.label("session");
+                    ui.label(mono(
+                        &if state.active.session.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            truncate_text(&state.active.session, 22)
+                        },
+                        10.0,
+                        p.faint,
+                    ));
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            if !state.catalog.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            state.catalog.len(),
+                            tr(lang, "вариантов каталога", "catalog variants")
+                        ))
+                        .size(10.5)
+                        .color(p.dim),
+                    );
+                    for item in state.catalog.iter().take(8) {
+                        badge(ui, &p, &item.label, p.accent);
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(lang, "Свежих egress", "Fresh egress"));
+                let fresh = ui.add(egui::DragValue::new(&mut self.bypass.fresh).range(1..=64));
+                name_widget(
+                    &fresh,
+                    egui::accesskit::Role::SpinButton,
+                    "fresh egress count",
+                );
+                ui.label("model");
+                ui.add(
+                    TextEdit::singleline(&mut self.bypass.model)
+                        .desired_width(210.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("deepseek-v4.1-flash-free"),
+                );
+                ui.checkbox(
+                    &mut self.bypass.all_params,
+                    tr(lang, "все параметры", "all params"),
+                );
+                let run_error = self.bypass.can_run(&state).err();
+                let run = ui
+                    .add_enabled(
+                        run_error.is_none(),
+                        Button::new(tr(lang, "Запустить", "Run")),
+                    )
+                    .on_hover_text(
+                        run_error
+                            .clone()
+                            .unwrap_or_else(|| tr(lang, "bypass_run", "bypass_run").to_owned()),
+                    );
+                if run.clicked() {
+                    match self.bypass.run_action(&state) {
+                        Ok(action) => pending.push(action),
+                        Err(err) => self.bypass.notice = Some(err),
+                    }
+                }
+                if let Some(reason) = run_error {
+                    ui.label(
+                        RichText::new(truncate_text(&reason, 100))
+                            .size(10.0)
+                            .color(p.warn),
+                    );
+                }
+            });
+            if !state.lanes.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(lang, "Лайны", "Lanes"))
+                        .size(11.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ScrollArea::horizontal()
+                    .id_salt("bypass-lanes-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("bypass-lanes-grid")
+                            .num_columns(5)
+                            .spacing([12.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(ui, &p, &["id", "proxy", "HTTP", "model", "error"]);
+                                for lane in &state.lanes {
+                                    ui.label(mono(&lane.id, 10.0, p.text));
+                                    ui.label(mono(&lane.proxy, 10.0, p.dim));
+                                    ui.label(mono(&lane.status.to_string(), 10.0, p.info));
+                                    ui.label(mono(&lane.model, 10.0, p.dim));
+                                    ui.label(
+                                        RichText::new(truncate_text(&lane.err, 80))
+                                            .size(10.0)
+                                            .color(p.err),
+                                    )
+                                    .on_hover_text(&lane.err);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+            if !state.rows.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(lang, "Результаты перебора", "Enumeration results"))
+                        .size(11.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ScrollArea::horizontal()
+                    .id_salt("bypass-rows-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("bypass-rows-grid")
+                            .num_columns(7)
+                            .spacing([12.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(ui, &p, &["", "id", "kit", "HTTP", "IP", "ms", "error"]);
+                                for row in &state.rows {
+                                    let picked = self.bypass.apply_id == row.id;
+                                    let radio = ui.selectable_value(
+                                        &mut self.bypass.apply_id,
+                                        row.id.clone(),
+                                        "",
+                                    );
+                                    name_widget(
+                                        &radio,
+                                        egui::accesskit::Role::RadioButton,
+                                        format!("select {}", row.id),
+                                    );
+                                    let _ = picked;
+                                    ui.label(mono(&row.id, 10.0, p.text));
+                                    ui.label(mono(&row.kit, 10.0, p.dim));
+                                    ui.label(mono(
+                                        &row.status.to_string(),
+                                        10.0,
+                                        if (200..300).contains(&row.status) {
+                                            p.ok
+                                        } else {
+                                            p.err
+                                        },
+                                    ));
+                                    ui.label(mono(&row.public_ip, 10.0, p.dim));
+                                    ui.label(mono(&row.latency_ms.to_string(), 10.0, p.faint));
+                                    ui.label(
+                                        RichText::new(truncate_text(&row.err, 60))
+                                            .size(10.0)
+                                            .color(p.err),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(tr(lang, "Применить победителя", "Apply winner"))
+                        .on_hover_text("bypass_apply")
+                        .clicked()
+                    {
+                        match self.bypass.apply_action() {
+                            Ok(action) => pending.push(action),
+                            Err(err) => self.bypass.notice = Some(err),
+                        }
+                    }
+                    let reset_id = ui.make_persistent_id("bypass-reset-armed");
+                    let armed = ui.data(|data| data.get_temp::<bool>(reset_id).unwrap_or(false));
+                    let label = if armed {
+                        tr(lang, "Сбросить? ещё раз", "Reset? click again")
+                    } else {
+                        tr(lang, "Сбросить", "Reset")
+                    };
+                    if ui.button(label).clicked() {
+                        if armed {
+                            ui.data_mut(|data| data.insert_temp(reset_id, false));
+                            pending.push(self.bypass.reset_action());
+                        } else {
+                            ui.data_mut(|data| data.insert_temp(reset_id, true));
+                        }
+                    }
+                });
+            } else if !state.running {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "результатов нет: выберите каталог, модель и запустите",
+                        "no results: load the catalog, pick a model and run",
+                    ))
+                    .size(10.0)
+                    .color(p.faint),
+                );
+            }
+        });
+    }
+
     fn network(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let lang = self.prefs.lang;
         let mut pending: Option<PoolAction> = None;
         let mut refresh = false;
-        let pool = &mut self.pool;
+        let mut ui_actions: Vec<UiAction> = Vec::new();
 
         headline(
             ui,
@@ -2413,6 +3378,8 @@ impl PanelApp {
                 "wrouter directly: accounts, servers and pool",
             ),
         );
+        self.bypass_panel(ui, &mut ui_actions);
+        let pool = &mut self.pool;
         ui.add_space(6.0);
         let mode = pool.mode();
         let conn = pool.conn;
@@ -2514,6 +3481,9 @@ impl PanelApp {
             });
             if refresh {
                 self.refresh_pool();
+            }
+            for action in ui_actions.drain(..) {
+                self.dispatch_action(action);
             }
             return;
         }
@@ -2727,6 +3697,62 @@ impl PanelApp {
                                 .size(10.5)
                                 .color(p.err),
                         );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Режим WARP", "WARP mode"));
+                    for mode_name in ["proxy", "vpn"] {
+                        if ui
+                            .selectable_label(pool.warp_mode == mode_name, mode_name)
+                            .on_hover_text(if mode_name == "vpn" {
+                                tr(
+                                    lang,
+                                    "VPN/TUN может вернуть 501, если демон собран без него",
+                                    "VPN/TUN may return 501 when the daemon lacks it",
+                                )
+                            } else {
+                                tr(lang, "SOCKS/HTTP прокси", "SOCKS/HTTP proxy")
+                            })
+                            .clicked()
+                        {
+                            pool.warp_mode = mode_name.to_owned();
+                            pool.warp_mode_touched = true;
+                        }
+                    }
+                    if ui
+                        .button(tr(lang, "Применить режим", "Apply mode"))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::SetMode {
+                            mode: pool.warp_mode.clone(),
+                        });
+                    }
+                    ui.separator();
+                    if ui
+                        .button(tr(lang, "Сменить IP", "Swap IP"))
+                        .on_hover_text(tr(
+                            lang,
+                            "swap_ip: переподключить WARP на новый выход",
+                            "swap_ip: reconnect WARP to a new exit",
+                        ))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::SwapIp);
+                    }
+                    if ui
+                        .button(tr(lang, "Глубокий скан", "Deep scan"))
+                        .on_hover_text(tr(
+                            lang,
+                            "deep_scan_servers: расширенный перебор endpoint'ов",
+                            "deep_scan_servers: wider endpoint scan",
+                        ))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::DeepScanServers {
+                            timeout_ms: pool.scan_timeout_ms,
+                            ipv4: pool.scan_ipv4,
+                        });
                     }
                 });
             });
@@ -3169,6 +4195,29 @@ impl PanelApp {
                     }
                 });
                 ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Пул", "Pool"));
+                    ui.checkbox(&mut pool.pool_enabled, tr(lang, "включён", "enabled"));
+                    ui.label(tr(lang, "размер", "size"));
+                    let size = ui.add(egui::DragValue::new(&mut pool.pool_size).range(0..=64));
+                    name_widget(&size, egui::accesskit::Role::SpinButton, "pool size");
+                    if ui
+                        .button(tr(lang, "Применить набор", "Apply pool set"))
+                        .on_hover_text(tr(
+                            lang,
+                            "set_pool: пересоздать набор лайнов; применяется демоном",
+                            "set_pool: rebuild the lane set; applied by the daemon",
+                        ))
+                        .clicked()
+                    {
+                        pool.pool_set_touched = true;
+                        pending = Some(PoolAction::SetPool {
+                            enabled: pool.pool_enabled,
+                            size: pool.pool_size,
+                        });
+                    }
+                });
+                ui.add_space(6.0);
                 if pool_view.backends.is_empty() {
                     ui.label(
                         RichText::new(tr(lang, "лайнов нет", "no lanes"))
@@ -3194,6 +4243,7 @@ impl PanelApp {
                                             "Exit IP",
                                             "Colo",
                                             "Endpoint",
+                                            "ms",
                                             "HTTP",
                                             tr(lang, "Ошибка", "Error"),
                                         ],
@@ -3220,6 +4270,15 @@ impl PanelApp {
                                             p.dim,
                                         ));
                                         ui.label(mono(&backend.endpoint, 10.0, p.faint));
+                                        ui.label(mono(
+                                            &if backend.latency_ms == 0 {
+                                                "—".to_owned()
+                                            } else {
+                                                backend.latency_ms.to_string()
+                                            },
+                                            10.0,
+                                            p.dim,
+                                        ));
                                         ui.label(mono(&backend.http_addr, 10.0, p.faint));
                                         ui.label(
                                             RichText::new(if backend.err.is_empty() {
@@ -3250,11 +4309,133 @@ impl PanelApp {
             }
         });
 
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Логи wrouter", "wrouter logs"),
+                "GET /api/v1/logs",
+            );
+            if let Some(err) = &snapshot.logs_error {
+                pool_error_line(ui, &p, lang, err);
+            } else if snapshot.logs.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "строк нет", "no lines"))
+                        .size(10.5)
+                        .color(p.warn),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("pool-logs-scroll")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for line in &snapshot.logs {
+                            ui.label(mono(line, 10.0, p.dim));
+                        }
+                    });
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Активность", "Activity"),
+                "GET /api/v1/activity",
+            );
+            if let Some(err) = &snapshot.activity_error {
+                pool_error_line(ui, &p, lang, err);
+            } else if snapshot.activity.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "событий нет", "no events"))
+                        .size(10.5)
+                        .color(p.warn),
+                );
+            } else {
+                egui::Grid::new("pool-activity-grid")
+                    .num_columns(5)
+                    .spacing([12.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        table_head(
+                            ui,
+                            &p,
+                            &[
+                                tr(lang, "Время", "Time"),
+                                tr(lang, "Действие", "Action"),
+                                tr(lang, "Детали", "Detail"),
+                                "ok",
+                                tr(lang, "Ошибка", "Error"),
+                            ],
+                        );
+                        for event in &snapshot.activity {
+                            ui.label(mono(&event.time, 10.0, p.dim));
+                            ui.label(mono(&event.action, 10.0, p.text));
+                            ui.label(
+                                RichText::new(truncate_text(&event.detail, 90))
+                                    .size(10.0)
+                                    .color(p.faint),
+                            );
+                            ui.label(mono(
+                                if event.ok { "ok" } else { "fail" },
+                                10.0,
+                                if event.ok { p.ok } else { p.err },
+                            ));
+                            ui.label(
+                                RichText::new(truncate_text(&event.err, 60))
+                                    .size(10.0)
+                                    .color(p.err),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Соединения", "Connections"),
+                &format!("GET /api/v1/connections · {}", snapshot.connections.count),
+            );
+            if let Some(err) = &snapshot.connections_error {
+                pool_error_line(ui, &p, lang, err);
+            } else if snapshot.connections.connections.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "соединений нет", "no connections"))
+                        .size(10.5)
+                        .color(p.warn),
+                );
+            } else {
+                egui::Grid::new("pool-connections-grid")
+                    .num_columns(5)
+                    .spacing([12.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        table_head(ui, &p, &["proto", "local", "remote", "state", "pid"]);
+                        for conn in &snapshot.connections.connections {
+                            ui.label(mono(&conn.proto, 10.0, p.info));
+                            ui.label(mono(&conn.local, 10.0, p.dim));
+                            ui.label(mono(&conn.remote, 10.0, p.text));
+                            ui.label(mono(&conn.state, 10.0, p.dim));
+                            ui.label(mono(&conn.pid, 10.0, p.faint));
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+
         if refresh {
             self.refresh_pool();
         }
         if let Some(action) = pending {
             self.dispatch_pool(action);
+        }
+        for action in ui_actions.drain(..) {
+            self.dispatch_action(action);
         }
     }
 
@@ -3265,6 +4446,48 @@ impl PanelApp {
             self.empty_state(ui, lang);
             return;
         }
+        let mut pending: Vec<UiAction> = Vec::new();
+        headline(
+            ui,
+            &p,
+            tr(lang, "Журналы", "Logs"),
+            tr(
+                lang,
+                "демон, журнал запросов и egress-события",
+                "daemon, request journal and egress events",
+            ),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (branch, ru, en) in [
+                (crate::journal::LogsBranch::Daemon, "Демон", "Daemon"),
+                (crate::journal::LogsBranch::Request, "Запросы", "Requests"),
+                (crate::journal::LogsBranch::Egress, "Egress", "Egress"),
+            ] {
+                if ui
+                    .selectable_label(self.journal.branch == branch, tr(lang, ru, en))
+                    .clicked()
+                {
+                    self.journal.branch = branch;
+                    self.journal.error = None;
+                    self.journal.notice = None;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        match self.journal.branch {
+            crate::journal::LogsBranch::Daemon => self.daemon_logs(ui, &mut pending),
+            crate::journal::LogsBranch::Request => self.request_journal(ui, &mut pending, &p, lang),
+            crate::journal::LogsBranch::Egress => self.egress_journal(ui, &mut pending, &p, lang),
+        }
+        for action in pending {
+            self.dispatch_action(action);
+        }
+    }
+
+    fn daemon_logs(&mut self, ui: &mut Ui, _pending: &mut Vec<UiAction>) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
         if self.logs.dirty {
             let snap = self.snap.as_ref().unwrap();
             let mut logs = std::mem::replace(&mut self.logs, LogsState::new());
@@ -3272,89 +4495,1399 @@ impl PanelApp {
             ui.ctx().request_repaint();
             self.logs = logs;
         }
-        {
-            let snap = self.snap.as_ref().unwrap();
-            headline(
-                ui,
-                &p,
-                tr(lang, "Журналы", "Logs"),
-                tr(
-                    lang,
-                    "SET-фильтр, поиск, виртуализированный список",
-                    "level filter, search, virtualized list",
-                ),
+        let snap = self.snap.as_ref().unwrap();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Поиск", "Search"))
+                    .size(11.5)
+                    .color(p.dim),
             );
+            let search = TextEdit::singleline(&mut self.logs.query)
+                .hint_text(tr(lang, "target или текст", "target or message"))
+                .desired_width(260.0);
+            if ui.add(search).changed() {
+                self.logs.dirty = true;
+            }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, "Поиск", "Search"))
-                        .size(11.5)
-                        .color(p.dim),
-                );
-                let search = TextEdit::singleline(&mut self.logs.query)
-                    .hint_text(tr(lang, "target или текст", "target or message"))
-                    .desired_width(260.0);
-                if ui.add(search).changed() {
+            for (filter, ru, en) in [
+                (LevelFilter::All, "Все", "All"),
+                (LevelFilter::Info, "Info", "Info"),
+                (LevelFilter::Warn, "Warn", "Warn"),
+                (LevelFilter::Error, "Error", "Error"),
+            ] {
+                if ui
+                    .selectable_label(self.logs.level == filter, tr(lang, ru, en))
+                    .clicked()
+                {
+                    self.logs.level = filter;
                     self.logs.dirty = true;
                 }
-                ui.add_space(6.0);
-                for (filter, ru, en) in [
-                    (LevelFilter::All, "Все", "All"),
-                    (LevelFilter::Info, "Info", "Info"),
-                    (LevelFilter::Warn, "Warn", "Warn"),
-                    (LevelFilter::Error, "Error", "Error"),
-                ] {
-                    if ui
-                        .selectable_label(self.logs.level == filter, tr(lang, ru, en))
-                        .clicked()
-                    {
-                        self.logs.level = filter;
-                        self.logs.dirty = true;
+            }
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.logs.follow, tr(lang, "Хвост", "Follow"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        self.logs.filtered.len(),
+                        snap.logs.len()
+                    ))
+                    .size(10.5)
+                    .monospace()
+                    .color(p.faint),
+                );
+            });
+        });
+        ui.add_space(6.0);
+        let row_h = 17.0;
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.stroke))
+            .corner_radius(CORNER)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                let viewport_h = (ui.available_height() - 12.0).max(120.0);
+                ScrollArea::vertical()
+                    .id_salt("logs-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(viewport_h)
+                    .stick_to_bottom(self.logs.follow)
+                    .show_rows(ui, row_h, self.logs.filtered.len(), |ui, range| {
+                        for row in range {
+                            let Some(entry) = snap.logs.get(self.logs.filtered[row]) else {
+                                continue;
+                            };
+                            log_row(ui, &p, entry, row_h);
+                        }
+                    });
+            });
+    }
+
+    fn request_journal(
+        &mut self,
+        ui: &mut Ui,
+        pending: &mut Vec<UiAction>,
+        p: &Palette,
+        lang: Lang,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let f = &mut self.journal.filters;
+            ui.label(tr(lang, "Модель", "Model"));
+            ui.add(
+                TextEdit::singleline(&mut f.model)
+                    .desired_width(140.0)
+                    .hint_text("muse"),
+            );
+            ui.label(tr(lang, "Статус", "Status"));
+            ui.add(
+                TextEdit::singleline(&mut f.status)
+                    .desired_width(90.0)
+                    .hint_text("ok / error"),
+            );
+            ui.label(tr(lang, "С", "Since"));
+            ui.add(
+                TextEdit::singleline(&mut f.since)
+                    .desired_width(130.0)
+                    .hint_text("2026-12-11"),
+            );
+            ui.label(tr(lang, "Текст", "Text"));
+            ui.add(
+                TextEdit::singleline(&mut f.q)
+                    .desired_width(160.0)
+                    .hint_text("trace / error"),
+            );
+            ui.label("limit");
+            ui.add(egui::DragValue::new(&mut self.journal.limit).range(1..=2_000));
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr(lang, "Найти", "Query")).clicked() {
+                self.journal.offset = 0;
+                self.journal.loading = true;
+                pending.push(self.journal.query_action());
+            }
+            if ui
+                .button(tr(lang, "Сбросить фильтры", "Reset filters"))
+                .clicked()
+            {
+                self.journal.filters = crate::journal::JournalFilters::default();
+            }
+            if ui
+                .add_enabled(self.journal.can_prev(), Button::new("‹"))
+                .clicked()
+            {
+                self.journal.prev_page();
+                self.journal.loading = true;
+                pending.push(self.journal.query_action());
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{}–{} / {}",
+                    self.journal.offset + 1,
+                    (self.journal.offset + self.journal.limit).min(self.journal.total as u32),
+                    self.journal.total
+                ))
+                .size(10.5)
+                .monospace()
+                .color(p.dim),
+            );
+            if ui
+                .add_enabled(self.journal.can_next(), Button::new("›"))
+                .clicked()
+            {
+                self.journal.next_page();
+                self.journal.loading = true;
+                pending.push(self.journal.query_action());
+            }
+            ui.separator();
+            let export_format = egui::ComboBox::from_id_salt("journal-export-format")
+                .width(70.0)
+                .selected_text(&self.journal.export_format)
+                .show_ui(ui, |ui| {
+                    for fmt in ["csv", "json"] {
+                        ui.selectable_value(&mut self.journal.export_format, fmt.to_owned(), fmt);
                     }
+                });
+            name_widget(
+                &export_format.response,
+                egui::accesskit::Role::ComboBox,
+                "export format",
+            );
+            if ui
+                .button(tr(lang, "Экспорт", "Export"))
+                .on_hover_text(tr(
+                    lang,
+                    "export_logs: путь пишет демон, содержимое копируется",
+                    "export_logs: daemon writes the file; content is copied",
+                ))
+                .clicked()
+            {
+                pending.push(self.journal.export_action());
+            }
+            let clear_label = if self.journal.confirm_clear {
+                tr(lang, "Очистить? ещё раз", "Clear? click again")
+            } else {
+                tr(lang, "Очистить", "Clear")
+            };
+            if ui.button(RichText::new(clear_label).color(p.err)).clicked() {
+                if self.journal.confirm_clear {
+                    self.journal.confirm_clear = false;
+                    pending.push(self.journal.clear_action());
+                } else {
+                    self.journal.confirm_clear = true;
                 }
+            }
+            if self.journal.loading {
+                ui.spinner();
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(err) = &self.journal.error {
+            ui.label(
+                RichText::new(format!("query_requests: {}", truncate_text(err, 200)))
+                    .size(10.5)
+                    .color(p.err),
+            );
+        }
+        if let Some(notice) = &self.journal.export_notice {
+            ui.label(RichText::new(notice).size(10.5).color(p.info));
+        }
+        if let Some(notice) = &self.journal.notice {
+            ui.label(RichText::new(notice).size(10.5).color(p.warn));
+        }
+        if self.journal.source == crate::journal::JournalSource::Snapshot {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "показан хвост из snapshot; «Найти» включает серверные фильтры и пагинацию",
+                    "showing the snapshot tail; Query enables server filters and pagination",
+                ))
+                .size(10.0)
+                .color(p.faint),
+            );
+        }
+        ui.add_space(4.0);
+        let rows = self.journal.rows.clone();
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.stroke))
+            .corner_radius(CORNER)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ScrollArea::both()
+                    .id_salt("request-journal-scroll")
+                    .max_height((ui.available_height() - 24.0).max(160.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("request-journal-grid")
+                            .num_columns(11)
+                            .spacing([10.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    p,
+                                    &[
+                                        tr(lang, "Время", "Time"),
+                                        "ID",
+                                        tr(lang, "Модель", "Model"),
+                                        tr(lang, "Провайдер", "Provider"),
+                                        tr(lang, "Статус", "Status"),
+                                        "att",
+                                        "wait",
+                                        "retry",
+                                        "lane / acc",
+                                        "g64",
+                                        tr(lang, "Ошибка", "Error"),
+                                    ],
+                                );
+                                for row in &rows {
+                                    ui.label(mono(&row.time_label(), 10.0, p.dim));
+                                    if ui
+                                        .link(mono(&row.id.to_string(), 10.0, p.info))
+                                        .on_hover_text(tr(
+                                            lang,
+                                            "request_detail: попытки и upstream-события",
+                                            "request_detail: attempts and upstream events",
+                                        ))
+                                        .clicked()
+                                    {
+                                        pending.push(UiAction::RequestDetail { id: row.id });
+                                    }
+                                    ui.label(mono(&row.requested_model, 10.0, p.text))
+                                        .on_hover_text(&row.model);
+                                    ui.label(mono(&row.provider, 10.0, p.dim));
+                                    let (color, label) = if row.ok() {
+                                        (p.ok, row.status.clone())
+                                    } else {
+                                        (
+                                            p.err,
+                                            if row.http_status > 0 {
+                                                row.http_status.to_string()
+                                            } else {
+                                                row.status.clone()
+                                            },
+                                        )
+                                    };
+                                    ui.label(mono(&label, 10.0, color));
+                                    ui.label(mono(&row.attempts.to_string(), 10.0, p.dim));
+                                    ui.label(mono(&format!("{}ms", row.waited_ms), 10.0, p.faint));
+                                    ui.label(mono(&format!("{}ms", row.retry_ms), 10.0, p.faint));
+                                    let lane = if row.account.is_empty() {
+                                        row.lane_id.clone()
+                                    } else {
+                                        format!("{} / {}", row.lane_id, row.account)
+                                    };
+                                    ui.label(mono(&truncate_text(&lane, 26), 10.0, p.dim))
+                                        .on_hover_text(format!(
+                                            "{}\nip: {}\ncombo: {} {}",
+                                            lane,
+                                            row.public_ip,
+                                            row.combo_name,
+                                            row.combo_path.join(" -> ")
+                                        ));
+                                    ui.label(mono(&row.group64, 10.0, p.faint));
+                                    ui.label(
+                                        RichText::new(truncate_text(&row.error, 80))
+                                            .size(10.0)
+                                            .color(if row.error.is_empty() {
+                                                p.faint
+                                            } else {
+                                                p.err
+                                            }),
+                                    )
+                                    .on_hover_text(&row.error);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        if let Some(detail) = &self.journal.detail {
+            let mut close = false;
+            egui::Window::new(format!(
+                "{} #{}",
+                tr(lang, "Детали запроса", "Request detail"),
+                detail.id
+            ))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .show(ui.ctx(), |ui| {
+                egui::Grid::new("request-detail-meta")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("ts");
+                        ui.label(mono(&detail.ts, 10.5, p.text));
+                        ui.end_row();
+                        ui.label(tr(lang, "Модель", "Model"));
+                        ui.label(mono(
+                            &format!("{} ← {}", detail.model, detail.requested_model),
+                            10.5,
+                            p.text,
+                        ));
+                        ui.end_row();
+                        ui.label(tr(lang, "Провайдер", "Provider"));
+                        ui.label(mono(&detail.provider, 10.5, p.dim));
+                        ui.end_row();
+                        ui.label(tr(lang, "Статус", "Status"));
+                        ui.label(mono(
+                            &format!("{} / HTTP {}", detail.status, detail.http_status),
+                            10.5,
+                            if detail.http_status >= 400 {
+                                p.err
+                            } else {
+                                p.ok
+                            },
+                        ));
+                        ui.end_row();
+                        ui.label("duration");
+                        ui.label(mono(&format!("{} ms", detail.duration_ms), 10.5, p.dim));
+                        ui.end_row();
+                        ui.label("error");
+                        ui.label(
+                            RichText::new(truncate_text(&detail.error, 120))
+                                .size(10.5)
+                                .color(p.err),
+                        );
+                        ui.end_row();
+                    });
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.logs.follow, tr(lang, "Хвост", "Follow"))
-                    .changed()
-                {
-                    // The checkbox is the only owner of the follow flag.
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Попытки", "Attempts"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text),
+                );
+                egui::Grid::new("request-detail-attempts")
+                    .num_columns(7)
+                    .spacing([10.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        table_head(
+                            ui,
+                            p,
+                            &["#", "provider", "lane", "HTTP", "wait", "retry", "error"],
+                        );
+                        for attempt in &detail.attempts {
+                            ui.label(mono(&attempt.attempt.to_string(), 10.0, p.dim));
+                            ui.label(mono(&attempt.provider, 10.0, p.dim));
+                            ui.label(mono(&attempt.lane, 10.0, p.faint));
+                            ui.label(mono(&attempt.status.to_string(), 10.0, p.dim));
+                            ui.label(mono(&format!("{}ms", attempt.waited_ms), 10.0, p.faint));
+                            ui.label(mono(&format!("{}ms", attempt.retry_ms), 10.0, p.faint));
+                            ui.label(
+                                RichText::new(truncate_text(&attempt.error, 70))
+                                    .size(10.0)
+                                    .color(p.err),
+                            );
+                            ui.end_row();
+                        }
+                        if detail.attempts.is_empty() {
+                            ui.label(tr(lang, "попытки не пришли", "no attempts in payload"));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(lang, "Upstream-события", "Upstream events"))
+                        .size(11.5)
+                        .strong()
+                        .color(p.text),
+                );
+                for event in &detail.upstream {
                     ui.label(
                         RichText::new(format!(
-                            "{} / {}",
-                            self.logs.filtered.len(),
-                            snap.logs.len()
+                            "{}  {}  HTTP {}  {}",
+                            event.ts, event.kind, event.status, event.message
                         ))
-                        .size(10.5)
+                        .size(10.0)
                         .monospace()
-                        .color(p.faint),
+                        .color(p.dim),
+                    );
+                }
+                if detail.upstream.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "событий нет", "no events"))
+                            .size(10.0)
+                            .color(p.faint),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.collapsing(tr(lang, "Сырой JSON", "Raw JSON"), |ui| {
+                    let mut raw = serde_json::to_string_pretty(&detail.raw)
+                        .unwrap_or_else(|_| detail.raw.to_string());
+                    ui.add(
+                        TextEdit::multiline(&mut raw)
+                            .desired_rows(10)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
                     );
                 });
+                if ui.button(tr(lang, "Закрыть", "Close")).clicked() {
+                    close = true;
+                }
             });
-            ui.add_space(6.0);
-            let row_h = 17.0;
-            Frame::new()
-                .fill(p.panel)
-                .stroke(Stroke::new(1.0, p.stroke))
-                .corner_radius(CORNER)
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    let viewport_h = (ui.available_height() - 12.0).max(120.0);
-                    ScrollArea::vertical()
-                        .id_salt("logs-scroll")
-                        .auto_shrink([false, false])
-                        .max_height(viewport_h)
-                        .stick_to_bottom(self.logs.follow)
-                        .show_rows(ui, row_h, self.logs.filtered.len(), |ui, range| {
-                            for row in range {
-                                let Some(entry) = snap.logs.get(self.logs.filtered[row]) else {
-                                    continue;
-                                };
-                                log_row(ui, &p, entry, row_h);
-                            }
-                        });
+            if close {
+                self.journal.detail = None;
+            }
+        }
+        if let Some(err) = &self.journal.detail_error {
+            ui.label(
+                RichText::new(format!("request_detail: {}", truncate_text(err, 200)))
+                    .size(10.5)
+                    .color(p.err),
+            );
+        }
+    }
+
+    fn egress_journal(
+        &mut self,
+        ui: &mut Ui,
+        pending: &mut Vec<UiAction>,
+        p: &Palette,
+        lang: Lang,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr(lang, "С", "Since"));
+            ui.add(
+                TextEdit::singleline(&mut self.journal.filters.since)
+                    .desired_width(140.0)
+                    .hint_text("2026-12-11"),
+            );
+            if ui
+                .button(tr(lang, "Загрузить egress", "Load egress"))
+                .clicked()
+            {
+                self.journal.loading = true;
+                pending.push(self.journal.egress_query_action());
+            }
+            if ui.button(tr(lang, "Экспорт", "Export")).clicked() {
+                pending.push(self.journal.export_action());
+            }
+            if self.journal.loading {
+                ui.spinner();
+            }
+        });
+        if let Some(err) = &self.journal.egress_error {
+            ui.label(
+                RichText::new(format!("query_egress: {}", truncate_text(err, 200)))
+                    .size(10.5)
+                    .color(p.err),
+            );
+        }
+        if let Some(notice) = &self.journal.export_notice {
+            ui.label(RichText::new(notice).size(10.5).color(p.info));
+        }
+        ui.add_space(4.0);
+        let rows = self.journal.egress.clone();
+        if rows.is_empty() {
+            ui.label(
+                RichText::new(if self.journal.egress_loaded {
+                    tr(lang, "egress-событий нет", "no egress events")
+                } else {
+                    tr(lang, "нажмите «Загрузить egress»", "press Load egress")
+                })
+                .size(10.5)
+                .color(p.warn),
+            );
+            return;
+        }
+        ScrollArea::both()
+            .id_salt("egress-journal-scroll")
+            .max_height((ui.available_height() - 20.0).max(200.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("egress-journal-grid")
+                    .num_columns(6)
+                    .spacing([12.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        table_head(
+                            ui,
+                            p,
+                            &[
+                                tr(lang, "Время", "Time"),
+                                tr(lang, "Тип", "Kind"),
+                                tr(lang, "Прокси", "Proxy"),
+                                tr(lang, "Событие", "Event"),
+                                "ms",
+                                tr(lang, "Детали", "Detail"),
+                            ],
+                        );
+                        for row in &rows {
+                            ui.label(mono(&row.ts, 10.0, p.dim));
+                            ui.label(mono(&row.kind, 10.0, p.info));
+                            ui.label(mono(&row.proxy, 10.0, p.dim));
+                            ui.label(
+                                RichText::new(truncate_text(&row.message, 80))
+                                    .size(10.0)
+                                    .color(p.text),
+                            );
+                            ui.label(mono(
+                                &row.latency_ms
+                                    .map(|value| format!("{value}"))
+                                    .unwrap_or_else(|| "—".to_owned()),
+                                10.0,
+                                p.faint,
+                            ));
+                            let detail = format!(
+                                "{} {} status={} ip={}",
+                                row.provider, row.kind, row.status, row.ip
+                            );
+                            ui.label(
+                                RichText::new(truncate_text(&detail, 100))
+                                    .size(10.0)
+                                    .color(p.faint),
+                            )
+                            .on_hover_text(detail);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn usage(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        if self.snap.is_none() {
+            self.empty_state(ui, lang);
+            return;
+        }
+        let mut pending: Vec<UiAction> = Vec::new();
+        if !self.usage.requested_once && !self.usage.loading {
+            self.usage.requested_once = true;
+            self.usage.loading = true;
+            pending.push(self.usage.analytics_action());
+            pending.push(self.usage.daily_action());
+        }
+        let payload = self.usage.view(self.snap.as_ref());
+        headline(
+            ui,
+            &p,
+            tr(lang, "Аналитика", "Usage"),
+            tr(
+                lang,
+                "окно, модели, провайдеры и дневной ряд",
+                "window totals, per-model and per-provider rows, daily series",
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            for days in [90_u32, 365] {
+                let label = format!("{days}d");
+                if ui
+                    .selectable_label(self.usage.selected_days == days, label)
+                    .clicked()
+                {
+                    self.usage.select_days(days);
+                    self.usage.requested_once = false;
+                    self.usage.error = None;
+                }
+            }
+            if ui
+                .button(tr(lang, "Обновить", "Refresh"))
+                .on_hover_text(tr(
+                    lang,
+                    "usage_analytics + daily_usage",
+                    "usage_analytics + daily_usage",
+                ))
+                .clicked()
+            {
+                self.usage.requested_once = false;
+            }
+            if self.usage.loading {
+                ui.spinner();
+            }
+            if let Some(err) = &self.usage.error {
+                ui.label(
+                    RichText::new(truncate_text(err, 180))
+                        .size(10.5)
+                        .color(p.err),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        let totals = &payload.totals;
+        let total_tokens = totals.total_tokens();
+        let window = if payload.window_days > 0 {
+            payload.window_days
+        } else {
+            self.usage.selected_days
+        };
+        ui.columns(4, |cols| {
+            kpi(
+                &mut cols[0],
+                &p,
+                tr(lang, "Запросы", "Requests"),
+                &compact_int(totals.requests.max(0) as u64),
+                &format!(
+                    "{window} {} · {} err",
+                    tr(lang, "дней", "days"),
+                    totals.errors
+                ),
+                p.accent,
+            );
+            kpi(
+                &mut cols[1],
+                &p,
+                tr(lang, "Токены", "Tokens"),
+                &compact_int(total_tokens),
+                &format!(
+                    "in {} · out {}",
+                    compact_int(totals.prompt.max(0) as u64),
+                    compact_int(totals.completion.max(0) as u64)
+                ),
+                p.info,
+            );
+            kpi(
+                &mut cols[2],
+                &p,
+                tr(lang, "Расход", "Spend"),
+                &money(totals.cost_cents.max(0) as u64),
+                &format!(
+                    "cache r {} / w {}",
+                    compact_int(totals.cache_read.max(0) as u64),
+                    compact_int(totals.cache_write.max(0) as u64)
+                ),
+                p.warn,
+            );
+            kpi(
+                &mut cols[3],
+                &p,
+                tr(lang, "Ошибки", "Errors"),
+                &compact_int(totals.errors.max(0) as u64),
+                &format!("reasoning {}", compact_int(totals.reasoning.max(0) as u64)),
+                if totals.errors == 0 { p.ok } else { p.warn },
+            );
+        });
+        ui.add_space(10.0);
+        ui.columns(2, |cols| {
+            card(&mut cols[0], &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Дневные запросы", "Daily requests"),
+                    &format!("{} · {}", window, payload.note),
+                );
+                let series = UsageState::request_series(&payload);
+                if series.is_empty() {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "дневной ряд не получен",
+                            "daily series was not returned",
+                        ))
+                        .size(11.0)
+                        .color(p.warn),
+                    );
+                } else {
+                    ui.add(Sparkline::new(&series).height(78.0).color(p.accent));
+                }
+            });
+            card(&mut cols[1], &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Completion по дням", "Daily completion tokens"),
+                    tr(lang, "daily_usage.series", "daily_usage.series"),
+                );
+                let series = UsageState::completion_series(&payload);
+                if series.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "нет данных", "no data"))
+                            .size(11.0)
+                            .color(p.faint),
+                    );
+                } else {
+                    ui.add(Sparkline::new(&series).height(78.0).color(p.err));
+                }
+            });
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "По моделям", "Per model"),
+                &format!("{} {}", payload.models.len(), tr(lang, "строк", "rows")),
+            );
+            if payload.models.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "строк по моделям нет", "no per-model rows"))
+                        .size(11.0)
+                        .color(p.warn),
+                );
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("usage-models-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("usage-models-grid")
+                            .num_columns(6)
+                            .spacing([12.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "Модель", "Model"),
+                                        tr(lang, "Провайдер", "Provider"),
+                                        tr(lang, "Запросы", "Requests"),
+                                        tr(lang, "Токены", "Tokens"),
+                                        tr(lang, "Ошибки", "Errors"),
+                                        tr(lang, "Расход", "Cost"),
+                                    ],
+                                );
+                                for row in &payload.models {
+                                    ui.label(mono(&row.model, 10.5, p.text));
+                                    ui.label(mono(&row.provider, 10.5, p.dim));
+                                    ui.label(mono(
+                                        &compact_int(row.requests.max(0) as u64),
+                                        10.5,
+                                        p.text,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(if row.total > 0 {
+                                            row.total.max(0) as u64
+                                        } else {
+                                            row.prompt.max(0).saturating_add(row.completion.max(0))
+                                                as u64
+                                        }),
+                                        10.5,
+                                        p.dim,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(row.errors.max(0) as u64),
+                                        10.5,
+                                        if row.errors > 0 { p.warn } else { p.faint },
+                                    ));
+                                    ui.label(mono(
+                                        &money(row.cost_cents.max(0) as u64),
+                                        10.5,
+                                        p.dim,
+                                    ));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "По провайдерам", "Per provider"),
+                &format!("{} {}", payload.providers.len(), tr(lang, "строк", "rows")),
+            );
+            if payload.providers.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "строк по провайдерам нет", "no per-provider rows"))
+                        .size(11.0)
+                        .color(p.warn),
+                );
+            } else {
+                egui::Grid::new("usage-providers-grid")
+                    .num_columns(5)
+                    .spacing([12.0, 6.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        table_head(
+                            ui,
+                            &p,
+                            &[
+                                tr(lang, "Провайдер", "Provider"),
+                                tr(lang, "Запросы", "Requests"),
+                                tr(lang, "Токены", "Tokens"),
+                                tr(lang, "Ошибки", "Errors"),
+                                tr(lang, "Расход", "Cost"),
+                            ],
+                        );
+                        for row in &payload.providers {
+                            ui.label(mono(&row.provider, 10.5, p.text));
+                            ui.label(mono(&compact_int(row.requests.max(0) as u64), 10.5, p.text));
+                            ui.label(mono(
+                                &compact_int(if row.total > 0 {
+                                    row.total.max(0) as u64
+                                } else {
+                                    row.prompt.max(0).saturating_add(row.completion.max(0)) as u64
+                                }),
+                                10.5,
+                                p.dim,
+                            ));
+                            ui.label(mono(
+                                &compact_int(row.errors.max(0) as u64),
+                                10.5,
+                                if row.errors > 0 { p.warn } else { p.faint },
+                            ));
+                            ui.label(mono(&money(row.cost_cents.max(0) as u64), 10.5, p.dim));
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "По дням", "Daily rows"),
+                &format!("{} {}", payload.days.len(), tr(lang, "дней", "days")),
+            );
+            if payload.days.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "дневных строк нет", "no daily rows"))
+                        .size(11.0)
+                        .color(p.warn),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("usage-days-scroll")
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("usage-days-grid")
+                            .num_columns(7)
+                            .spacing([12.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "День", "Day"),
+                                        tr(lang, "Запросы", "Requests"),
+                                        tr(lang, "Ошибки", "Errors"),
+                                        tr(lang, "Prompt", "Prompt"),
+                                        tr(lang, "Completion", "Completion"),
+                                        "Cache r/w",
+                                        tr(lang, "Расход", "Cost"),
+                                    ],
+                                );
+                                for day in payload.days.iter().rev() {
+                                    ui.label(mono(&day.day, 10.0, p.text));
+                                    ui.label(mono(
+                                        &compact_int(day.requests.max(0) as u64),
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(day.errors.max(0) as u64),
+                                        10.0,
+                                        if day.errors > 0 { p.warn } else { p.faint },
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(day.prompt.max(0) as u64),
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(day.completion.max(0) as u64),
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    ui.label(mono(
+                                        &format!(
+                                            "{}/{}",
+                                            compact_int(day.cache_read.max(0) as u64),
+                                            compact_int(day.cache_write.max(0) as u64)
+                                        ),
+                                        10.0,
+                                        p.faint,
+                                    ));
+                                    ui.label(mono(
+                                        &money(day.cost_cents.max(0) as u64),
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+        for action in pending {
+            self.dispatch_action(action);
+        }
+    }
+
+    fn combos(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        if self.snap.is_none() {
+            self.empty_state(ui, lang);
+            return;
+        }
+        let mut pending: Vec<UiAction> = Vec::new();
+        if !self.combos.loaded && !self.combos.loading {
+            self.combos.loading = true;
+            pending.push(UiAction::ComboList);
+        }
+        headline(
+            ui,
+            &p,
+            tr(lang, "Комбо", "Combos"),
+            tr(
+                lang,
+                "графовые пресеты: start / step / condition / finish",
+                "graph presets: start / step / condition / finish",
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr(lang, "Новый пресет", "New preset")).clicked() {
+                self.combos.begin_new();
+            }
+            if ui
+                .button(tr(lang, "Обновить список", "Refresh list"))
+                .clicked()
+            {
+                self.combos.loading = true;
+                pending.push(UiAction::ComboList);
+            }
+            if self.combos.loading {
+                ui.spinner();
+            }
+            if let Some(err) = &self.combos.error {
+                ui.label(
+                    RichText::new(truncate_text(err, 180))
+                        .size(10.5)
+                        .color(p.err),
+                );
+            }
+            if let Some(notice) = &self.combos.notice {
+                ui.label(RichText::new(notice).size(10.5).color(p.info));
+            }
+        });
+        ui.add_space(8.0);
+        let items = self.combos.items.clone();
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Пресеты", "Presets"),
+                &format!("{} {}", items.len(), tr(lang, "записей", "records")),
+            );
+            if items.is_empty() {
+                ui.label(
+                    RichText::new(if self.combos.loaded {
+                        tr(lang, "пресетов нет", "no presets")
+                    } else {
+                        tr(lang, "список не загружен", "list not loaded")
+                    })
+                    .size(11.0)
+                    .color(p.warn),
+                );
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("combos-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("combos-grid")
+                            .num_columns(6)
+                            .spacing([12.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "Имя", "Name"),
+                                        "ID",
+                                        tr(lang, "Модель", "Model"),
+                                        tr(lang, "Узлы", "Steps"),
+                                        tr(lang, "Изменён", "Updated"),
+                                        tr(lang, "Действия", "Actions"),
+                                    ],
+                                );
+                                for combo in &items {
+                                    ui.label(
+                                        RichText::new(&combo.name)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.label(mono(&combo.id, 10.0, p.faint));
+                                    ui.label(mono(&combo.model, 10.5, p.dim));
+                                    ui.label(mono(&combo.steps.len().to_string(), 10.5, p.dim));
+                                    ui.label(mono(&combo.updated_at, 10.0, p.faint));
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button(tr(lang, "Правка", "Edit")).clicked()
+                                        {
+                                            self.combos.begin_edit(&combo.id);
+                                        }
+                                        let armed = self.combos.confirm_delete.as_deref()
+                                            == Some(&combo.id);
+                                        let label = if armed {
+                                            tr(lang, "Удалить? ещё раз", "Delete? again")
+                                        } else {
+                                            tr(lang, "Удалить", "Delete")
+                                        };
+                                        if ui.small_button(label).clicked() {
+                                            if armed {
+                                                self.combos.confirm_delete = None;
+                                                pending.push(UiAction::ComboDelete {
+                                                    id: combo.id.clone(),
+                                                });
+                                            } else {
+                                                self.combos.confirm_delete = Some(combo.id.clone());
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+        if let Some(mut draft) = self.combos.draft.take() {
+            let mut keep = true;
+            let mut save = false;
+            let mut test = false;
+            ui.add_space(10.0);
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    if draft.id.is_empty() {
+                        tr(lang, "Новый пресет", "New preset")
+                    } else {
+                        tr(lang, "Правка пресета", "Edit preset")
+                    },
+                    tr(
+                        lang,
+                        "`on` — классы ошибок, `to` — переход вперёд по id",
+                        "`on` is error classes, `to` jumps forward to a step id",
+                    ),
+                );
+                egui::Grid::new("combo-meta")
+                    .num_columns(4)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(tr(lang, "Имя", "Name"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.name)
+                                .desired_width(240.0)
+                                .hint_text("fallback"),
+                        );
+                        ui.label(tr(lang, "Модель", "Model"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.model)
+                                .desired_width(240.0)
+                                .hint_text("muse-spark"),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ScrollArea::horizontal()
+                    .id_salt("combo-steps-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("combo-steps-grid")
+                            .num_columns(10)
+                            .spacing([8.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        "ID",
+                                        tr(lang, "Тип", "Kind"),
+                                        tr(lang, "Провайдер", "Provider"),
+                                        tr(lang, "Модель", "Model"),
+                                        "on",
+                                        "to",
+                                        "stop",
+                                        "quota",
+                                        "",
+                                        "",
+                                    ],
+                                );
+                                let mut remove: Option<usize> = None;
+                                for (index, step) in draft.steps.iter_mut().enumerate() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut step.id)
+                                            .desired_width(74.0)
+                                            .font(egui::TextStyle::Monospace),
+                                    );
+                                    let kind = egui::ComboBox::from_id_salt(("combo-kind", index))
+                                        .width(92.0)
+                                        .selected_text(if step.kind.is_empty() {
+                                            "step"
+                                        } else {
+                                            &step.kind
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for kind in STEP_KINDS {
+                                                ui.selectable_value(
+                                                    &mut step.kind,
+                                                    kind.to_owned(),
+                                                    kind,
+                                                );
+                                            }
+                                        });
+                                    name_widget(
+                                        &kind.response,
+                                        egui::accesskit::Role::ComboBox,
+                                        format!("step kind {}", index + 1),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut step.provider)
+                                            .desired_width(100.0)
+                                            .hint_text("provider"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut step.model)
+                                            .desired_width(130.0)
+                                            .hint_text("model"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut step.on)
+                                            .desired_width(130.0)
+                                            .hint_text("quota, auth"),
+                                    )
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "классы: quota|auth|network|gate_terminal|pool_exhausted|*",
+                                        "classes: quota|auth|network|gate_terminal|pool_exhausted|*",
+                                    ));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut step.to)
+                                            .desired_width(74.0)
+                                            .hint_text("next-id"),
+                                    );
+                                    ui.add(egui::Checkbox::without_text(&mut step.stop));
+                                    ui.add(egui::Checkbox::without_text(&mut step.quota_only));
+                                    if ui.small_button("×").clicked() {
+                                        remove = Some(index);
+                                    }
+                                    ui.label("");
+                                    ui.end_row();
+                                }
+                                if let Some(index) = remove {
+                                    draft.remove_step(index);
+                                }
+                            });
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "+ Узел", "+ Step")).clicked() {
+                        draft.add_step();
+                    }
+                    if ui.button(tr(lang, "Сохранить", "Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.button(tr(lang, "Сухой тест", "Dry-run test")).clicked() {
+                        test = true;
+                    }
+                    if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
+                        keep = false;
+                    }
                 });
+                if !self.combos.draft_errors.is_empty() {
+                    ui.add_space(4.0);
+                    for err in &self.combos.draft_errors {
+                        ui.label(RichText::new(format!("• {err}")).size(10.5).color(p.err));
+                    }
+                }
+                let warnings = draft.warnings();
+                for warning in warnings {
+                    ui.label(
+                        RichText::new(format!("! {warning}"))
+                            .size(10.0)
+                            .color(p.warn),
+                    );
+                }
+                if let Some(result) = &self.combos.test_result {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&result.message)
+                            .size(11.0)
+                            .color(if result.ok { p.ok } else { p.err }),
+                    );
+                    if !result.data.is_empty() {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut result.data.clone())
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    }
+                }
+            });
+            if save || test {
+                match draft.validate() {
+                    Ok(()) => {
+                        self.combos.draft_errors.clear();
+                        if save {
+                            let view = draft.to_view();
+                            pending.push(UiAction::ComboSave { combo: view });
+                            keep = false;
+                        }
+                        if test {
+                            pending.push(UiAction::ComboTest {
+                                model: draft.model.trim().to_owned(),
+                                steps: draft.steps.iter().map(|s| s.to_step()).collect(),
+                            });
+                            self.combos.test_result = Some(crate::combos::ComboTestResult {
+                                ok: true,
+                                message: tr(lang, "тест отправлен", "test sent").to_owned(),
+                                data: String::new(),
+                            });
+                        }
+                    }
+                    Err(errors) => self.combos.draft_errors = errors,
+                }
+            }
+            if keep {
+                self.combos.draft = Some(draft);
+            }
+        }
+        for action in pending {
+            self.dispatch_action(action);
+        }
+    }
+
+    fn config_screen(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        let mut pending: Option<UiAction> = None;
+        if self.snap.is_none() {
+            self.empty_state(ui, lang);
+            return;
+        }
+        headline(
+            ui,
+            &p,
+            tr(lang, "Конфигурация", "Configuration"),
+            tr(
+                lang,
+                "redacted YAML: правка, проверка и применение",
+                "redacted YAML: edit, validate and apply",
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if self.config.dirty {
+                badge(ui, &p, tr(lang, "НЕ СОХРАНЕНО", "UNSAVED"), p.warn);
+            } else if self.config.synced {
+                badge(ui, &p, tr(lang, "СИНХРОНИЗИРОВАНО", "IN SYNC"), p.ok);
+            }
+            if let Some(notice) = &self.config.notice {
+                ui.label(RichText::new(notice).size(10.5).color(p.info));
+            }
+            if let Some(err) = &self.config.error {
+                ui.label(
+                    RichText::new(truncate_text(err, 220))
+                        .size(10.5)
+                        .color(p.err),
+                );
+            }
+        });
+        ui.add_space(6.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(
+                    lang,
+                    "YAML (секреты вырезаны сервером)",
+                    "YAML (secrets redacted by server)",
+                ),
+                &format!(
+                    "{} {}",
+                    self.config.text.lines().count(),
+                    tr(lang, "строк", "lines")
+                ),
+            );
+            let mut text = self.config.text.clone();
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .desired_rows(22)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor(),
+            );
+            if response.changed() {
+                self.config.edit(text);
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tr(lang, "Проверить", "Validate"))
+                .on_hover_text(tr(
+                    lang,
+                    "локальная проверка формы; применение проверит демон",
+                    "local shape check; the daemon validates on save",
+                ))
+                .clicked()
+            {
+                self.config.error = match self.config.validate() {
+                    Ok(()) => {
+                        self.config.notice = Some(
+                            tr(lang, "структура выглядит корректной", "shape looks valid")
+                                .to_owned(),
+                        );
+                        None
+                    }
+                    Err(err) => Some(err),
+                };
+            }
+            if ui
+                .add_enabled(
+                    !self.config.saving,
+                    Button::new(tr(lang, "Сохранить и применить", "Save and apply")),
+                )
+                .clicked()
+            {
+                match self.config.save_action() {
+                    Ok(action) => {
+                        self.config.saving = true;
+                        self.config.error = None;
+                        pending = Some(action);
+                    }
+                    Err(err) => self.config.error = Some(err),
+                }
+            }
+            let reload_label = if self.config.confirm_reload {
+                tr(
+                    lang,
+                    "Перезагрузить? несохранённое будет потеряно",
+                    "Reload? unsaved edits are lost",
+                )
+            } else {
+                tr(lang, "Перезагрузить с диска", "Reload from disk")
+            };
+            if ui.button(reload_label).clicked() {
+                if self.config.confirm_reload {
+                    self.config.dirty = false;
+                    self.config.synced = false;
+                    self.config.confirm_reload = false;
+                    pending = Some(self.config.reload_action());
+                } else {
+                    self.config.confirm_reload = true;
+                }
+            }
+            if self.config.confirm_reload && ui.small_button("×").clicked() {
+                self.config.confirm_reload = false;
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Панель никогда не показывает секреты сверх того, что прислал демон в config_yaml.",
+                "The panel never displays secrets beyond what the daemon sends in config_yaml.",
+            ))
+            .size(10.5)
+            .color(p.faint),
+        );
+        if let Some(action) = pending {
+            self.dispatch_action(action);
         }
     }
 
@@ -3661,7 +6194,9 @@ impl PanelApp {
             self.request_refresh();
         }
         if pending_clear {
-            self.dispatch_action(UiAction::ClearLogs);
+            self.dispatch_action(UiAction::ClearLogs {
+                kind: "request".to_owned(),
+            });
         }
     }
 
@@ -3691,7 +6226,7 @@ impl PanelApp {
         };
         if keys_form
             .as_ref()
-            .map_or(true, |form| form.provider != provider.name)
+            .is_none_or(|form| form.provider != provider.name)
         {
             keys_form = Some(ProviderKeysForm {
                 provider: provider.name.clone(),
@@ -3745,6 +6280,14 @@ impl PanelApp {
                     "direct".to_owned()
                 },
                 proxy: String::new(),
+                timeout_s: provider.timeout_s,
+                auth_mode: provider.auth_mode.clone(),
+                user_agent: provider.user_agent.clone(),
+                responses_api: provider.responses_api,
+                responses_models: provider.responses_models.join(", "),
+                key_swap: provider.key_swap.clone(),
+                error_policy: provider.error_policy.clone(),
+                sync_prune: false,
                 confirm_delete: false,
             });
         }
@@ -3761,7 +6304,7 @@ impl PanelApp {
                     ),
                 );
                 egui::Grid::new("provider-edit")
-                    .num_columns(2)
+                    .num_columns(4)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         ui.label(tr(lang, "base_url", "base_url"));
@@ -3770,6 +6313,12 @@ impl PanelApp {
                                 .desired_width(360.0)
                                 .font(egui::TextStyle::Monospace),
                         );
+                        ui.label(tr(lang, "Транспорт", "Transport"));
+                        ui.horizontal(|ui| {
+                            for mode in ["direct", "gate"] {
+                                ui.selectable_value(&mut form.transport, mode.to_owned(), mode);
+                            }
+                        });
                         ui.end_row();
                         ui.label(tr(lang, "Модели", "Models"));
                         ui.add(
@@ -3781,20 +6330,96 @@ impl PanelApp {
                                     "comma separated; empty = wildcard",
                                 )),
                         );
-                        ui.end_row();
-                        ui.label(tr(lang, "Транспорт", "Transport"));
-                        ui.horizontal(|ui| {
-                            for mode in ["direct", "gate"] {
-                                ui.selectable_value(&mut form.transport, mode.to_owned(), mode);
-                            }
-                        });
-                        ui.end_row();
                         ui.label(tr(lang, "Прокси", "Proxy"));
                         ui.add(
                             egui::TextEdit::singleline(&mut form.proxy)
-                                .desired_width(360.0)
+                                .desired_width(240.0)
                                 .hint_text("http://127.0.0.1:port")
                                 .font(egui::TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                        ui.label("timeout_s");
+                        let timeout =
+                            ui.add(egui::DragValue::new(&mut form.timeout_s).range(1..=3600));
+                        name_widget(&timeout, egui::accesskit::Role::SpinButton, "timeout_s");
+                        ui.label("auth_mode");
+                        let auth = egui::ComboBox::from_id_salt("provider-auth-mode")
+                            .selected_text(&form.auth_mode)
+                            .show_ui(ui, |ui| {
+                                for mode in ["bearer", "header", "none", "public"] {
+                                    ui.selectable_value(&mut form.auth_mode, mode.to_owned(), mode);
+                                }
+                            });
+                        name_widget(&auth.response, egui::accesskit::Role::ComboBox, "auth_mode");
+                        ui.end_row();
+                        ui.label("user_agent");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.user_agent)
+                                .desired_width(360.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(tr(lang, "пусто = по умолчанию", "empty = default")),
+                        );
+                        ui.label(tr(lang, "Ответы / Responses", "Responses API"));
+                        ui.add(egui::Checkbox::without_text(&mut form.responses_api));
+                        ui.end_row();
+                        ui.label("responses_models");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.responses_models)
+                                .desired_width(360.0)
+                                .hint_text("muse-spark, …"),
+                        );
+                        ui.label("key_swap");
+                        let key_swap = egui::ComboBox::from_id_salt("provider-key-swap")
+                            .selected_text(if form.key_swap.is_empty() {
+                                "default"
+                            } else {
+                                &form.key_swap
+                            })
+                            .show_ui(ui, |ui| {
+                                for mode in ["", "rotate", "sticky", "off"] {
+                                    ui.selectable_value(
+                                        &mut form.key_swap,
+                                        mode.to_owned(),
+                                        if mode.is_empty() { "default" } else { mode },
+                                    );
+                                }
+                            });
+                        name_widget(
+                            &key_swap.response,
+                            egui::accesskit::Role::ComboBox,
+                            "key_swap",
+                        );
+                        ui.end_row();
+                        ui.label("error_policy");
+                        let error_policy = egui::ComboBox::from_id_salt("provider-error-policy")
+                            .selected_text(if form.error_policy.is_empty() {
+                                "default"
+                            } else {
+                                &form.error_policy
+                            })
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    "",
+                                    "classify_retry",
+                                    "fail_fast",
+                                    "quota_stop",
+                                    "rotate_egress",
+                                ] {
+                                    ui.selectable_value(
+                                        &mut form.error_policy,
+                                        mode.to_owned(),
+                                        if mode.is_empty() { "default" } else { mode },
+                                    );
+                                }
+                            });
+                        name_widget(
+                            &error_policy.response,
+                            egui::accesskit::Role::ComboBox,
+                            "error_policy",
+                        );
+                        ui.checkbox(
+                            &mut form.sync_prune,
+                            tr(lang, "sync: удалить исчезнувшие", "sync: prune missing"),
                         );
                         ui.end_row();
                     });
@@ -3812,17 +6437,21 @@ impl PanelApp {
                         pending = Some(UiAction::UpsertProvider {
                             name: form.name.clone(),
                             base_url: form.base_url.trim().to_owned(),
-                            models: form
-                                .models
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|m| !m.is_empty())
-                                .map(str::to_owned)
-                                .collect(),
+                            models: split_csv(&form.models),
                             api_keys: Vec::new(),
                             transport: form.transport.clone(),
                             proxy: (!form.proxy.trim().is_empty())
                                 .then(|| form.proxy.trim().to_owned()),
+                            auth_mode: Some(form.auth_mode.clone()),
+                            user_agent: Some(form.user_agent.trim().to_owned()),
+                            headers: None,
+                            disabled_models: None,
+                            model_reasoning: None,
+                            timeout_s: Some(form.timeout_s),
+                            responses_api: Some(form.responses_api),
+                            responses_models: Some(split_csv(&form.responses_models)),
+                            key_swap: Some(form.key_swap.clone()),
+                            error_policy: Some(form.error_policy.clone()),
                         });
                         edit_saved = true;
                     }
@@ -3893,6 +6522,109 @@ impl PanelApp {
                     p.warn
                 },
             );
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Healthcheck", "Healthcheck"),
+                tr(
+                    lang,
+                    "последние пробы маршрутов и моделей",
+                    "latest route and model probes",
+                ),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .button(tr(lang, "Проверить сейчас", "Run healthcheck"))
+                    .clicked()
+                {
+                    pending = Some(UiAction::Healthcheck {
+                        provider: provider.name.clone(),
+                    });
+                }
+                ui.label(
+                    RichText::new(tr(lang, "action: healthcheck", "action: healthcheck"))
+                        .size(10.0)
+                        .color(p.faint),
+                );
+            });
+            ui.add_space(4.0);
+            let rows: Vec<&crate::model::HealthRow> = snap
+                .health
+                .iter()
+                .filter(|row| row.name.is_empty() || row.name == provider.name)
+                .collect();
+            if rows.is_empty() {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "проб ещё не было — нажмите «Проверить сейчас»",
+                        "no probes yet — run a healthcheck",
+                    ))
+                    .size(10.5)
+                    .color(p.warn),
+                );
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("provider-healthcheck-scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("provider-healthcheck-grid")
+                            .num_columns(6)
+                            .spacing([12.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "Провайдер", "Provider"),
+                                        tr(lang, "Маршрут", "Route"),
+                                        tr(lang, "Итог", "Status"),
+                                        "HTTP",
+                                        "ms",
+                                        tr(lang, "Ошибка", "Error"),
+                                    ],
+                                );
+                                for row in rows {
+                                    ui.label(mono(&row.name, 10.0, p.text));
+                                    ui.label(mono(
+                                        &if row.route.is_empty() {
+                                            row.channel_type.clone()
+                                        } else {
+                                            row.route.clone()
+                                        },
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    ui.label(
+                                        RichText::new(if row.ok {
+                                            tr(lang, "ok", "ok")
+                                        } else {
+                                            tr(lang, "fail", "fail")
+                                        })
+                                        .size(10.0)
+                                        .color(if row.ok { p.ok } else { p.err }),
+                                    );
+                                    ui.label(mono(&row.http.to_string(), 10.0, p.dim));
+                                    ui.label(mono(&row.latency_ms.to_string(), 10.0, p.dim));
+                                    ui.label(
+                                        RichText::new(truncate_text(&row.last_err, 90))
+                                            .size(10.0)
+                                            .color(if row.last_err.is_empty() {
+                                                p.faint
+                                            } else {
+                                                p.err
+                                            }),
+                                    )
+                                    .on_hover_text(&row.last_err);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
         });
         ui.add_space(10.0);
         card(ui, &p, |ui| {
@@ -4045,6 +6777,26 @@ impl PanelApp {
                                 key_id: key.id.clone(),
                             });
                         }
+                        let health = if !key.health_available {
+                            (p.faint, "unknown")
+                        } else if key.healthy {
+                            (p.ok, "healthy")
+                        } else {
+                            (p.err, "unhealthy")
+                        };
+                        ui.label(RichText::new(health.1).size(10.0).color(health.0));
+                        let backoff = if key.backoff_secs > 0 {
+                            format!("{}s", key.backoff_secs)
+                        } else if key.backoff_until_ms > 0 {
+                            format!(
+                                "{}s",
+                                (key.backoff_until_ms - snap.generated_at_ms).max(0) / 1000
+                            )
+                        } else {
+                            "—".to_owned()
+                        };
+                        ui.label(mono(&backoff, 10.0, p.dim))
+                            .on_hover_text(format!("failures: {}", key.failures));
                         let mut proxy = key.proxy.clone();
                         ui.add_enabled(
                             false,
@@ -4077,6 +6829,20 @@ impl PanelApp {
                             .map(|ts| format_age(snap.generated_at_ms, ts))
                             .unwrap_or_else(|| "—".to_owned());
                         ui.label(mono(&last, 10.5, p.dim));
+                        if ui
+                            .small_button(tr(lang, "Тест", "Test"))
+                            .on_hover_text(tr(
+                                lang,
+                                "test_key на живом ключе",
+                                "test_key against the live key",
+                            ))
+                            .clicked()
+                        {
+                            pending = Some(UiAction::TestKey {
+                                provider: provider.name.clone(),
+                                key_id: key.id.clone(),
+                            });
+                        }
                         ui.end_row();
                     }
                     if provider.keys.is_empty() {
@@ -4138,45 +6904,190 @@ impl PanelApp {
         });
         ui.add_space(10.0);
         card(ui, &p, |ui| {
+            let enabled_count = provider
+                .models_all
+                .iter()
+                .filter(|model| model.enabled)
+                .count();
             section(
                 ui,
                 &p,
                 tr(lang, "Модели", "Models"),
-                &format!(
-                    "{} {}",
-                    provider.models.len(),
-                    tr(lang, "доступно", "available")
-                ),
+                &if provider.models_all.is_empty() {
+                    format!(
+                        "{} {}",
+                        provider.models.len(),
+                        tr(lang, "доступно", "available")
+                    )
+                } else {
+                    format!(
+                        "{enabled_count}/{} {}",
+                        provider.models_all.len(),
+                        tr(lang, "включено", "enabled")
+                    )
+                },
             );
-            ui.horizontal_wrapped(|ui| {
-                for model in &provider.models {
-                    badge(ui, &p, model, p.accent);
+            if provider.models_all.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for model in &provider.models {
+                        badge(ui, &p, model, p.accent);
+                    }
+                    if provider.models.is_empty() {
+                        ui.label(RichText::new(tr(lang, "wildcard", "wildcard")).color(p.dim));
+                    }
+                });
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "models_all не пришёл от демона: доступен только список моделей; переключение — после sync_provider_models",
+                        "models_all was not returned: only the model list is available; toggles need sync_provider_models",
+                    ))
+                    .size(10.0)
+                    .color(p.warn),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("provider-models-scroll")
+                    .max_height(280.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("provider-models-grid")
+                            .num_columns(3)
+                            .spacing([14.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "Модель", "Model"),
+                                        tr(lang, "Включена", "Enabled"),
+                                        tr(lang, "Reasoning", "Reasoning"),
+                                    ],
+                                );
+                                for entry in &provider.models_all {
+                                    let mut enabled = entry.enabled;
+                                    ui.label(mono(&entry.id, 10.5, p.text));
+                                    if ui
+                                        .add(egui::Checkbox::without_text(&mut enabled))
+                                        .on_hover_text(tr(
+                                            lang,
+                                            "set_model_enabled",
+                                            "set_model_enabled",
+                                        ))
+                                        .changed()
+                                    {
+                                        pending = Some(UiAction::SetModelEnabled {
+                                            provider: provider.name.clone(),
+                                            model: entry.id.clone(),
+                                            enabled,
+                                        });
+                                    }
+                                    let current = provider
+                                        .model_reasoning
+                                        .get(&entry.id)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let mut selected = current.to_owned();
+                                    let reasoning = egui::ComboBox::from_id_salt((
+                                        "model-reasoning",
+                                        provider.name.as_str(),
+                                        entry.id.as_str(),
+                                    ))
+                                    .width(110.0)
+                                    .selected_text(if selected.is_empty() {
+                                        "default"
+                                    } else {
+                                        selected.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for effort in
+                                            ["", "off", "low", "medium", "high", "max", "xhigh"]
+                                        {
+                                            ui.selectable_value(
+                                                &mut selected,
+                                                effort.to_owned(),
+                                                if effort.is_empty() { "default" } else { effort },
+                                            );
+                                        }
+                                    });
+                                    name_widget(
+                                        &reasoning.response,
+                                        egui::accesskit::Role::ComboBox,
+                                        format!("reasoning {}", entry.id),
+                                    );
+                                    if selected != current {
+                                        pending = Some(UiAction::SetModelReasoning {
+                                            provider: provider.name.clone(),
+                                            model: entry.id.clone(),
+                                            effort: selected,
+                                        });
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let prune_id =
+                    ui.make_persistent_id(("provider-model-prune", provider.name.as_str()));
+                let mut prune = ui.data(|data| data.get_temp::<bool>(prune_id).unwrap_or(false));
+                if ui
+                    .checkbox(&mut prune, tr(lang, "удалить исчезнувшие", "prune missing"))
+                    .changed()
+                {
+                    ui.data_mut(|data| data.insert_temp(prune_id, prune));
                 }
-                if provider.models.is_empty() {
-                    ui.label(RichText::new(tr(lang, "wildcard", "wildcard")).color(p.dim));
+                if ui
+                    .button(tr(lang, "Синхронизировать модели", "Sync models"))
+                    .on_hover_text(tr(
+                        lang,
+                        "sync_provider_models: запросить /models и обновить список",
+                        "sync_provider_models: fetch /models and refresh the list",
+                    ))
+                    .clicked()
+                {
+                    pending = Some(UiAction::SyncProviderModels {
+                        provider: provider.name.clone(),
+                        prune,
+                    });
+                }
+                if let Some(result) = &self.model_sync_message {
+                    if result.0 == provider.name {
+                        ui.label(RichText::new(&result.1).size(10.0).color(if result.2 {
+                            p.ok
+                        } else {
+                            p.err
+                        }));
+                    }
                 }
             });
             ui.add_space(10.0);
             ui.label(RichText::new("EGRESS").size(9.5).color(p.faint));
             ui.label(mono(&provider.egress, 12.0, p.text));
             ui.add_space(10.0);
-            if ui
-                .button(tr(lang, "Проверить провайдера", "Test provider"))
-                .clicked()
-            {
-                pending = Some(UiAction::TestProvider {
-                    name: provider.name.clone(),
-                });
-            }
-            let reload = ui.add_enabled(
-                book_reason.is_none(),
-                Button::new(tr(lang, "Перечитать книгу", "Reload book")),
-            );
-            if reload.clicked() {
-                pending = Some(UiAction::ReloadBook);
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .button(tr(lang, "Проверить провайдера", "Test provider"))
+                    .clicked()
+                {
+                    pending = Some(UiAction::TestProvider {
+                        name: provider.name.clone(),
+                    });
+                }
+                let reload = ui.add_enabled(
+                    book_reason.is_none(),
+                    Button::new(tr(lang, "Перечитать книгу", "Reload book")),
+                );
+                if reload.clicked() {
+                    pending = Some(UiAction::ReloadBook);
+                }
+                if let Some(reason) = book_reason {
+                    reload.on_hover_text(reason);
+                }
+            });
             if let Some(reason) = book_reason {
-                reload.on_hover_text(reason);
                 ui.label(
                     RichText::new(truncate_text(reason, 120))
                         .size(10.0)
@@ -4296,6 +7207,9 @@ fn screen_key(screen: Screen) -> &'static str {
         Screen::Logs => "screen-logs",
         Screen::Settings => "screen-settings",
         Screen::Network => "screen-network",
+        Screen::Usage => "screen-usage",
+        Screen::Combos => "screen-combos",
+        Screen::Config => "screen-config",
         Screen::ProviderDetail => "screen-provider",
     }
 }
@@ -4716,6 +7630,11 @@ fn log_row(ui: &mut Ui, p: &Palette, entry: &LogEntry, row_h: f32) {
     });
 }
 
+fn name_widget(response: &egui::Response, role: egui::accesskit::Role, label: impl Into<String>) {
+    let label = label.into();
+    response.widget_info(|| egui::WidgetInfo::labeled(role, response.enabled(), &label));
+}
+
 fn log_line(ui: &mut Ui, p: &Palette, entry: &LogEntry, lang: Lang) {
     let color = log_color(p, entry.level);
     let _ = lang;
@@ -4878,6 +7797,30 @@ mod tests {
     }
 
     #[test]
+    fn provider_add_validates_and_builds_upsert_with_keys_and_models() {
+        let mut form = ProviderAdd::empty();
+        assert!(form.validate().is_err(), "empty form is invalid");
+        form.name = "my provider".into();
+        assert!(form.validate().is_err(), "spaces in name are rejected");
+        form.name = "my-provider".into();
+        form.base_url = "api.example/v1".into();
+        assert!(form.validate().is_err(), "base_url needs a scheme");
+        form.base_url = "https://api.example/v1".into();
+        form.models = "muse, deepseek, ".into();
+        form.api_keys = "sk-a\nsk-b, sk-a".into();
+        let action = form.action().unwrap();
+        let value = serde_json::to_value(&action).unwrap();
+        assert_eq!(value["action"], "upsert_provider");
+        assert_eq!(value["name"], "my-provider");
+        assert_eq!(value["base_url"], "https://api.example/v1");
+        assert_eq!(value["models"], serde_json::json!(["muse", "deepseek"]));
+        assert_eq!(value["api_keys"], serde_json::json!(["sk-a", "sk-b"]));
+        assert_eq!(value["transport"], "direct");
+        let restored: UiAction = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, action);
+    }
+
+    #[test]
     fn provider_editor_renders_with_a_snapshot_provider() {
         let mut app = PanelApp::demo();
         app.screen = Screen::ProviderDetail;
@@ -4888,6 +7831,14 @@ mod tests {
             models: "deepseek-v4.1-flash-free".to_owned(),
             transport: "cli".to_owned(),
             proxy: String::new(),
+            timeout_s: 300,
+            auth_mode: "public".to_owned(),
+            user_agent: String::new(),
+            responses_api: false,
+            responses_models: String::new(),
+            key_swap: String::new(),
+            error_policy: String::new(),
+            sync_prune: false,
             confirm_delete: false,
         });
         let report = render_headless(&mut app, 4);

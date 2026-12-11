@@ -11,14 +11,17 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::api::{ApiMode, ApiResult, EventStream, RemoteEvent, UiApi};
 use crate::model::{
-    ActionResult, GatewayStats, KeyView, LaneView, LogEntry, LogLevel, Notice, PanelSnapshot,
-    PoolAccount, PoolAccounts, PoolBackend, PoolEndpoint, PoolJob, PoolServers, PoolStatusView,
-    PoolView, ProviderKeyView, ProviderState, ProviderView, RequestRow, SeriesPoint, SettingsView,
-    UiAction, UiEvent, WrouterStatus,
+    ActionResult, BypassActive, BypassCatalogItem, BypassLane, BypassRow, BypassState, ComboStep,
+    ComboView, EgressEvent, GatewayStats, HealthRow, KeyView, LaneView, LogEntry, LogLevel,
+    ModelEntry, Notice, PanelSnapshot, PoolAccount, PoolAccounts, PoolBackend, PoolEndpoint,
+    PoolJob, PoolServers, PoolStatusView, PoolView, ProviderKeyView, ProviderState, ProviderView,
+    RequestRow, SeriesPoint, SettingsView, UiAction, UiEvent, UsageDay, UsageModel, UsageProvider,
+    UsageSnapshot, UsageTotals, WrouterStatus,
 };
 use crate::pool_api::{
-    ActiveResult, ConnectResult, DeletedResult, DisconnectResult, JobAccepted, PoolApi, PoolError,
-    PoolRotateResult, RotateResult, ScanResult,
+    ActiveResult, ActivityEntry, ConnView, ConnectResult, ConnectionsBody, DeletedResult,
+    DisconnectResult, JobAccepted, ModeResult, PoolApi, PoolError, PoolRotateResult, RotateResult,
+    ScanResult, SwapIpResult,
 };
 
 const DEMO_EPOCH_MS: i64 = 1_796_947_200_000; // 2026-12-11T00:00:00Z
@@ -243,6 +246,7 @@ impl UiApi for DemoApi {
                     key_id,
                     supported: Vec::new(),
                     unavailable: Vec::new(),
+                    data: None,
                 }
             }
             UiAction::UpsertProvider {
@@ -251,7 +255,7 @@ impl UiApi for DemoApi {
                 models,
                 api_keys: _,
                 transport,
-                proxy: _,
+                ..
             } => {
                 if let Some(provider) = st.snapshot.providers.iter_mut().find(|p| &p.name == name) {
                     provider.base_url = base_url.clone();
@@ -311,6 +315,12 @@ impl UiApi for DemoApi {
                                 requests: 0,
                                 errors: 0,
                                 last_used_ms: None,
+                                healthy: true,
+                                health_available: true,
+                                failures: 0,
+                                backoff_secs: 0,
+                                backoff_until_ms: 0,
+                                quota: None,
                             });
                             added += 1;
                         }
@@ -400,10 +410,439 @@ impl UiApi for DemoApi {
                     ActionResult::err(format!("provider {provider} not found"))
                 }
             }
-            UiAction::ClearLogs => {
-                st.snapshot.logs.clear();
-                st.snapshot.generated_at_ms = DEMO_EPOCH_MS + 9 * 3_600_000;
-                ActionResult::ok("logs cleared")
+            UiAction::RedrawLane { proxy } => {
+                let rotate_total = st.snapshot.pool.rotate_total;
+                if let Some(lane) = st
+                    .snapshot
+                    .pool
+                    .lanes
+                    .iter_mut()
+                    .find(|l| &l.proxy == proxy)
+                {
+                    lane.group64 = format!("2a01:4f8:ff{:04x}::/64", rotate_total + 1);
+                    lane.public_ip = format!("203.0.113.{}", (rotate_total + 7) % 250);
+                    ActionResult::ok(format!("lane {proxy} redrawn"))
+                } else {
+                    ActionResult::err(format!("lane {proxy} not found"))
+                }
+            }
+            UiAction::SyncProviderModels { provider, prune } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    for model in ["muse-spark-2", "deepseek-v4.1-flash-free"] {
+                        if !row.models_all.iter().any(|entry| entry.id == model) {
+                            row.models_all.push(ModelEntry {
+                                id: model.to_owned(),
+                                enabled: true,
+                            });
+                        }
+                    }
+                    if *prune {
+                        row.models_all.retain(|entry| entry.enabled);
+                    }
+                    row.models = row.model_ids();
+                    let count = row.models_all.len();
+                    ActionResult::ok(format!("{provider}: synced {count} models (prune={prune})"))
+                        .with_data(serde_json::json!({"models": row.models_all, "pruned": prune}))
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
+            UiAction::SetModelEnabled {
+                provider,
+                model,
+                enabled,
+            } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    if let Some(entry) = row.models_all.iter_mut().find(|e| &e.id == model) {
+                        entry.enabled = *enabled;
+                        if *enabled {
+                            row.disabled_models.retain(|m| m != model);
+                        } else if !row.disabled_models.contains(model) {
+                            row.disabled_models.push(model.clone());
+                        }
+                        row.models = row.model_ids();
+                        ActionResult::ok(format!(
+                            "{provider}: {model} {}",
+                            if *enabled { "enabled" } else { "disabled" }
+                        ))
+                    } else {
+                        ActionResult::err(format!("{provider}: unknown model {model}"))
+                    }
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
+            UiAction::SetModelReasoning {
+                provider,
+                model,
+                effort,
+            } => {
+                if let Some(row) = st
+                    .snapshot
+                    .providers
+                    .iter_mut()
+                    .find(|p| &p.name == provider)
+                {
+                    if effort.is_empty() {
+                        row.model_reasoning.remove(model);
+                    } else {
+                        row.model_reasoning.insert(model.clone(), effort.clone());
+                    }
+                    ActionResult::ok(format!(
+                        "{provider}: {model} reasoning {}",
+                        if effort.is_empty() {
+                            "cleared".to_owned()
+                        } else {
+                            effort.clone()
+                        }
+                    ))
+                } else {
+                    ActionResult::err(format!("provider {provider} not found"))
+                }
+            }
+            UiAction::TestKey { provider, key_id } => {
+                let found = st
+                    .snapshot
+                    .providers
+                    .iter()
+                    .find(|p| &p.name == provider)
+                    .and_then(|p| p.keys.iter().find(|k| &k.id == key_id))
+                    .is_some();
+                if found {
+                    ActionResult::ok(format!("{provider}/{key_id}: probe ok"))
+                } else {
+                    ActionResult::err(format!("unknown key {provider}/{key_id}"))
+                }
+            }
+            UiAction::SetKeyEnabled { name, enabled } => {
+                if let Some(key) = st.snapshot.keys.iter_mut().find(|k| &k.name == name) {
+                    key.revoked = !*enabled;
+                    ActionResult::ok(format!(
+                        "key {name} {}",
+                        if *enabled { "enabled" } else { "disabled" }
+                    ))
+                } else {
+                    ActionResult::err(format!("key {name} not found"))
+                }
+            }
+            UiAction::SaveConfig { config } => {
+                if config.trim().is_empty() {
+                    ActionResult::err("invalid config: empty")
+                } else {
+                    st.snapshot.config_yaml = config.clone();
+                    DemoApi::push_log(
+                        &mut st,
+                        LogLevel::Info,
+                        "config",
+                        "config saved (demo)".to_owned(),
+                    );
+                    ActionResult::ok("config saved")
+                }
+            }
+            UiAction::ReloadConfig => {
+                DemoApi::push_log(
+                    &mut st,
+                    LogLevel::Info,
+                    "config",
+                    "config reloaded (demo)".to_owned(),
+                );
+                ActionResult::ok("config reloaded")
+            }
+            UiAction::QueryRequests {
+                limit,
+                offset,
+                model,
+                status,
+                since,
+                q,
+            } => {
+                let needle = q.trim().to_ascii_lowercase();
+                let mut rows: Vec<RequestRow> = st
+                    .snapshot
+                    .requests
+                    .iter()
+                    .filter(|row| {
+                        (model.is_empty() || row.model == *model)
+                            && (status.is_empty() || row.status == *status)
+                            && (since.is_empty() || row.ts >= *since)
+                            && (needle.is_empty()
+                                || row.model.to_ascii_lowercase().contains(&needle)
+                                || row.provider.to_ascii_lowercase().contains(&needle)
+                                || row.error.to_ascii_lowercase().contains(&needle))
+                    })
+                    .cloned()
+                    .collect();
+                rows.sort_by(|a, b| b.id.cmp(&a.id).then_with(|| b.ts_ms.cmp(&a.ts_ms)));
+                let total = rows.len() as u64;
+                let page: Vec<RequestRow> = rows
+                    .into_iter()
+                    .skip(*offset as usize)
+                    .take((*limit).max(1) as usize)
+                    .collect();
+                let count = page.len();
+                ActionResult::ok(format!("{count} requests"))
+                    .with_data(serde_json::json!({"requests": page, "total": total}))
+            }
+            UiAction::RequestDetail { id } => {
+                match st.snapshot.requests.iter().find(|r| r.id == *id) {
+                    Some(row) => {
+                        let attempts = vec![
+                            serde_json::json!({
+                                "attempt": 1, "provider": row.provider, "lane": row.lane_id,
+                                "proxy": format!("127.0.0.1:{}", 28_000 + (row.id % 8)),
+                                "status": row.http_status, "error": row.error,
+                                "duration_ms": row.duration_ms, "waited_ms": row.waited_ms,
+                                "retry_ms": row.retry_ms, "at": row.ts
+                            }),
+                            serde_json::json!({
+                                "attempt": 2, "provider": row.provider, "lane": row.lane_id,
+                                "status": 200, "error": "", "duration_ms": 120,
+                                "waited_ms": 0, "retry_ms": 0, "at": row.ts
+                            }),
+                        ];
+                        let events = vec![
+                            serde_json::json!({"ts": row.ts, "kind": "gate", "message": "lane picked", "status": 200}),
+                            serde_json::json!({"ts": row.ts, "kind": "upstream", "message": "SSE response", "status": row.http_status}),
+                        ];
+                        ActionResult::ok(format!("request {id}"))
+                        .with_data(serde_json::json!({"request": row, "attempts": attempts, "events": events}))
+                    }
+                    None => ActionResult::err(format!("request {id} not found")),
+                }
+            }
+            UiAction::ExportLogs {
+                kind,
+                format,
+                limit,
+                model,
+                status,
+                since,
+                q,
+            } => {
+                let needle = q.trim().to_ascii_lowercase();
+                let mut rows: Vec<&RequestRow> = st
+                    .snapshot
+                    .requests
+                    .iter()
+                    .filter(|row| {
+                        (model.is_empty() || row.model == *model)
+                            && (status.is_empty() || row.status == *status)
+                            && (since.is_empty() || row.ts >= *since)
+                            && (needle.is_empty()
+                                || row.model.to_ascii_lowercase().contains(&needle)
+                                || row.error.to_ascii_lowercase().contains(&needle))
+                    })
+                    .collect();
+                rows.truncate((*limit).max(1) as usize);
+                let content = if format.eq_ignore_ascii_case("json") {
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                } else {
+                    let mut out =
+                        String::from("id,ts,model,provider,status,http_status,duration_ms,error\n");
+                    for row in &rows {
+                        out.push_str(&format!(
+                            "{},{},{},{},{},{},{},{}\n",
+                            row.id,
+                            row.ts,
+                            row.model,
+                            row.provider,
+                            row.status,
+                            row.http_status,
+                            row.duration_ms,
+                            row.error.replace(',', ";")
+                        ));
+                    }
+                    out
+                };
+                ActionResult::ok(format!("exported {} {} rows", rows.len(), kind)).with_data(
+                    serde_json::json!({
+                        "format": format,
+                        "content": content,
+                        "path": format!("demo://exports/{kind}.{format}")
+                    }),
+                )
+            }
+            UiAction::QueryEgress { limit, since } => {
+                let rows: Vec<EgressEvent> = st
+                    .snapshot
+                    .egress
+                    .iter()
+                    .filter(|row| since.is_empty() || row.ts >= *since)
+                    .take((*limit).max(1) as usize)
+                    .cloned()
+                    .collect();
+                let count = rows.len();
+                ActionResult::ok(format!("{count} egress events"))
+                    .with_data(serde_json::json!({"egress": rows}))
+            }
+            UiAction::UsageAnalytics { days } => {
+                let take = (*days as usize).min(st.snapshot.usage_days.len());
+                let series: Vec<UsageDay> = st
+                    .snapshot
+                    .usage_days
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .cloned()
+                    .collect();
+                ActionResult::ok(format!("usage {days}d")).with_data(serde_json::json!({
+                    "days": days,
+                    "totals": st.snapshot.usage.totals_90d,
+                    "by_model": st.snapshot.usage_models,
+                    "by_provider": st.snapshot.usage_providers,
+                    "series": series,
+                }))
+            }
+            UiAction::DailyUsage { days } => {
+                let take = (*days as usize).min(st.snapshot.usage_days.len());
+                let days_rows: Vec<UsageDay> = st
+                    .snapshot
+                    .usage_days
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .cloned()
+                    .collect();
+                ActionResult::ok(format!("daily usage {take}")).with_data(serde_json::json!({
+                    "available": true,
+                    "days": take,
+                    "series": days_rows,
+                }))
+            }
+            UiAction::Healthcheck { provider } => {
+                let rows: Vec<HealthRow> = st
+                    .snapshot
+                    .health
+                    .iter()
+                    .filter(|row| provider.is_empty() || row.name == *provider)
+                    .cloned()
+                    .collect();
+                let count = rows.len();
+                ActionResult::ok(format!("healthcheck: {count} rows")).with_data(
+                    serde_json::json!({
+                        "rows": rows,
+                        "count": count,
+                        "cached": false,
+                        "checked_at_ms": st.snapshot.generated_at_ms,
+                    }),
+                )
+            }
+            UiAction::ComboList => ActionResult::ok("combo list")
+                .with_data(serde_json::json!({"combos": st.snapshot.combos})),
+            UiAction::ComboSave { combo } => {
+                let mut saved = combo.clone();
+                if saved.id.is_empty() {
+                    saved.id = format!("combo-{}", st.snapshot.combos.len() + 1);
+                }
+                saved.updated_at = "2026-12-11T09:00:00Z".to_owned();
+                if saved.created_at.is_empty() {
+                    saved.created_at = saved.updated_at.clone();
+                }
+                if let Some(existing) = st.snapshot.combos.iter_mut().find(|c| c.id == saved.id) {
+                    *existing = saved.clone();
+                } else {
+                    st.snapshot.combos.push(saved.clone());
+                }
+                DemoApi::push_log(
+                    &mut st,
+                    LogLevel::Info,
+                    "combos",
+                    format!("combo {} saved", saved.id),
+                );
+                ActionResult::ok(format!("combo {} saved", saved.id))
+                    .with_data(serde_json::json!({"combo": saved}))
+            }
+            UiAction::ComboDelete { id } => {
+                let before = st.snapshot.combos.len();
+                st.snapshot.combos.retain(|combo| &combo.id != id);
+                if st.snapshot.combos.len() == before {
+                    ActionResult::err(format!("combo {id} not found"))
+                } else {
+                    ActionResult::ok(format!("combo {id} deleted"))
+                }
+            }
+            UiAction::ComboTest { model, steps } => {
+                if steps.is_empty() {
+                    ActionResult::err("combo test: no steps")
+                } else {
+                    ActionResult::ok(format!("combo test ok: {} steps, {model}", steps.len()))
+                        .with_data(serde_json::json!({
+                            "ok": true,
+                            "model": model,
+                            "steps": steps.len(),
+                            "path": ["start", "finish"],
+                            "latency_ms": 184
+                        }))
+                }
+            }
+            UiAction::BypassCatalog => ActionResult::ok("bypass catalog")
+                .with_data(serde_json::json!({"catalog": st.snapshot.bypass.catalog})),
+            UiAction::BypassState => ActionResult::ok("bypass state")
+                .with_data(serde_json::json!({"bypass": st.snapshot.bypass})),
+            UiAction::BypassRun {
+                fresh,
+                model,
+                all_params,
+            } => {
+                if model.trim().is_empty() {
+                    ActionResult::err("bypass: model required")
+                } else if st.snapshot.bypass.catalog.is_empty() {
+                    ActionResult::err("bypass: catalog is empty")
+                } else {
+                    st.snapshot.bypass.running = true;
+                    st.snapshot.bypass.phase = "probing".to_owned();
+                    st.snapshot.bypass.fresh = *fresh;
+                    st.snapshot.bypass.all_params = *all_params;
+                    st.snapshot.bypass.active.model = model.clone();
+                    ActionResult::ok(format!(
+                        "bypass started: {fresh} lanes, all_params={all_params}"
+                    ))
+                    .with_data(serde_json::json!({"bypass": st.snapshot.bypass}))
+                }
+            }
+            UiAction::BypassApply { id } => {
+                if let Some(row) = st
+                    .snapshot
+                    .bypass
+                    .rows
+                    .iter()
+                    .find(|row| &row.id == id)
+                    .cloned()
+                {
+                    st.snapshot.bypass.active.tool_kit = row.kit;
+                    ActionResult::ok(format!("bypass winner applied: {id}"))
+                        .with_data(serde_json::json!({"bypass": st.snapshot.bypass}))
+                } else {
+                    ActionResult::err(format!("bypass row {id} not found"))
+                }
+            }
+            UiAction::BypassReset => {
+                st.snapshot.bypass.running = false;
+                st.snapshot.bypass.phase = "idle".to_owned();
+                st.snapshot.bypass.rows.clear();
+                st.snapshot.bypass.lanes.clear();
+                ActionResult::ok("bypass reset")
+            }
+            UiAction::ClearLogs { kind } => {
+                if kind == "request" {
+                    st.snapshot.requests.clear();
+                    st.snapshot.requests_total = 0;
+                    ActionResult::ok("request journal cleared")
+                } else {
+                    st.snapshot.logs.clear();
+                    st.snapshot.generated_at_ms = DEMO_EPOCH_MS + 9 * 3_600_000;
+                    ActionResult::ok("logs cleared")
+                }
             }
         };
         let notice = UiEvent::Notice(Notice {
@@ -516,6 +955,7 @@ impl DemoPoolApi {
                 endpoint: "162.159.192.1:2408".to_owned(),
                 err: String::new(),
                 anycast: false,
+                latency_ms: 42,
             },
             PoolBackend {
                 id: "b1".to_owned(),
@@ -528,6 +968,7 @@ impl DemoPoolApi {
                 endpoint: "162.159.192.2:2408".to_owned(),
                 err: String::new(),
                 anycast: false,
+                latency_ms: 42,
             },
             PoolBackend {
                 id: "b2".to_owned(),
@@ -540,6 +981,7 @@ impl DemoPoolApi {
                 endpoint: "162.159.192.3:2408".to_owned(),
                 err: String::new(),
                 anycast: false,
+                latency_ms: 42,
             },
             PoolBackend {
                 id: "b3".to_owned(),
@@ -552,6 +994,7 @@ impl DemoPoolApi {
                 endpoint: "162.159.192.4:2408".to_owned(),
                 err: "handshake timeout".to_owned(),
                 anycast: false,
+                latency_ms: 42,
             },
         ];
         let job = PoolJob {
@@ -795,6 +1238,124 @@ impl PoolApi for DemoPoolApi {
         })
     }
 
+    fn swap_ip(&self) -> Result<SwapIpResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let index = st
+            .accounts
+            .iter()
+            .position(|account| account.id == st.active)
+            .unwrap_or(0);
+        let next = st.accounts.get(index + 1).or_else(|| st.accounts.first());
+        let Some(next) = next.cloned() else {
+            return Err(PoolError::new("no account to swap to"));
+        };
+        for account in &mut st.accounts {
+            account.active = account.id == next.id;
+        }
+        st.active = next.id.clone();
+        st.status.active_account_id = next.id.clone();
+        st.status.public_ip = format!("104.28.{}.{}", index + 2, 9);
+        Ok(SwapIpResult {
+            swapped: true,
+            active: next.id,
+        })
+    }
+
+    fn set_mode(&self, mode: &str) -> Result<ModeResult, PoolError> {
+        match mode {
+            "proxy" => {
+                self.state.lock().unwrap().status.mode = "proxy".to_owned();
+                Ok(ModeResult {
+                    mode: "proxy".to_owned(),
+                })
+            }
+            "vpn" => Err(PoolError {
+                message:
+                    "vpn/tun mode is not implemented by this daemon build; proxy is the only mode"
+                        .to_owned(),
+                status: Some(501),
+            }),
+            other => Err(PoolError {
+                message: format!("invalid mode {other:?} (want proxy|vpn)"),
+                status: Some(400),
+            }),
+        }
+    }
+
+    fn set_pool(&self, enabled: bool, size: usize) -> Result<PoolStatusView, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        st.pool.enabled = enabled;
+        st.status.pool_enabled = enabled;
+        if size > 0 {
+            st.pool.size = size;
+            st.status.pool_size = size;
+        }
+        st.pool.state = if enabled { "ready" } else { "disabled" }.to_owned();
+        Ok(st.pool.clone())
+    }
+
+    fn scan_servers_deep(&self, _timeout_ms: u32, _ipv4: bool) -> Result<ScanResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let scan_id = "job-demo-deep-scan".to_owned();
+        st.job = Some(PoolJob {
+            id: scan_id.clone(),
+            kind: "scan_deep".to_owned(),
+            state: "running".to_owned(),
+            message: "deep probing 3 endpoints".to_owned(),
+            progress: 12,
+            created: "2026-12-11T10:05:00Z".to_owned(),
+        });
+        Ok(ScanResult { scan_id })
+    }
+
+    fn logs(&self, n: u32) -> Result<Vec<String>, PoolError> {
+        Ok((0..(n as usize).min(12))
+            .map(|i| {
+                format!(
+                    "2026-12-11T09:{:02}:00Z INFO pool: demo log line {i}",
+                    59 - i
+                )
+            })
+            .collect())
+    }
+
+    fn activity(&self, n: u32) -> Result<Vec<ActivityEntry>, PoolError> {
+        Ok((0..(n as usize).min(8))
+            .map(|i| ActivityEntry {
+                time: format!("2026-12-11T09:{:02}:00Z", 59 - i),
+                action: [
+                    "pool.set",
+                    "accounts.swap_ip",
+                    "pool.rotate",
+                    "servers.scan",
+                ][i % 4]
+                    .to_owned(),
+                detail: format!("demo activity {i}"),
+                ok: i % 5 != 3,
+                err: if i % 5 == 3 {
+                    "demo failure".to_owned()
+                } else {
+                    String::new()
+                },
+            })
+            .collect())
+    }
+
+    fn connections(&self) -> Result<ConnectionsBody, PoolError> {
+        Ok(ConnectionsBody {
+            count: 3,
+            connections: (0..3)
+                .map(|i| ConnView {
+                    proto: if i == 0 { "http" } else { "socks5" }.to_owned(),
+                    local: format!("127.0.0.1:{}", 8118 + i),
+                    remote: format!("203.0.113.{}:443", 10 + i),
+                    state: if i == 2 { "closing" } else { "open" }.to_owned(),
+                    pid: format!("{}", 4000 + i),
+                })
+                .collect(),
+        })
+    }
+
     fn last_job_id(&self) -> Option<String> {
         self.state
             .lock()
@@ -843,6 +1404,9 @@ fn build_snapshot(seed: u64) -> PanelSnapshot {
     let keys = build_keys();
     let series = build_series(seed, pool.up as u32);
     let logs = build_logs();
+    let requests = build_requests();
+    let usage = build_usage(seed);
+    let egress = build_egress();
 
     PanelSnapshot {
         generated_at_ms: DEMO_EPOCH_MS + 8 * 3_600_000,
@@ -852,8 +1416,19 @@ fn build_snapshot(seed: u64) -> PanelSnapshot {
         providers,
         keys,
         logs,
-        requests: build_requests(),
+        requests_total: 412_884,
+        requests,
         series,
+        usage: usage.0,
+        usage_days: usage.1,
+        usage_models: usage.2,
+        usage_providers: usage.3,
+        egress,
+        combos: build_combos(),
+        bypass: build_bypass(),
+        config_yaml: build_config_yaml(),
+        health: build_health(),
+        health_checked_at_ms: DEMO_EPOCH_MS + 7_200_000,
         unavailable: Vec::new(),
         settings: SettingsView {
             data_root: ".run/panel-demo".to_owned(),
@@ -904,9 +1479,14 @@ fn build_lanes(seed: u64) -> Vec<LaneView> {
                     _ => String::new(),
                 },
                 requests: 26_000 + (i as u64) * 1_313,
+                ..LaneView::default()
             }
         })
         .collect()
+}
+
+fn updated_backoff(index: usize, enabled: bool) -> bool {
+    enabled && index % 6 == 2
 }
 
 fn provider_keys(
@@ -927,6 +1507,16 @@ fn provider_keys(
                 requests: base_req / (i as u64 + 1),
                 errors: if enabled { (i as u64) % 4 } else { 0 },
                 last_used_ms: Some(DEMO_EPOCH_MS + 8 * 3_600_000 - (i as i64) * 21_000),
+                healthy: enabled && i % 7 != 3,
+                health_available: true,
+                failures: if enabled { (i as u32) % 5 } else { 0 },
+                backoff_secs: if updated_backoff(i, enabled) { 90 } else { 0 },
+                backoff_until_ms: if updated_backoff(i, enabled) {
+                    DEMO_EPOCH_MS + 8 * 3_600_000 + 90_000
+                } else {
+                    0
+                },
+                quota: None,
             }
         })
         .collect()
@@ -958,7 +1548,7 @@ fn demo_recount_keys(provider: &mut ProviderView) {
 }
 
 fn build_providers() -> Vec<ProviderView> {
-    vec![
+    let mut providers = vec![
         ProviderView {
             name: "opencode".to_owned(),
             kind: "cli".to_owned(),
@@ -982,6 +1572,7 @@ fn build_providers() -> Vec<ProviderView> {
             last_err: String::new(),
             disabled_models: Vec::new(),
             keys: provider_keys("oc", 10, 8, 120_000),
+            ..ProviderView::default()
         },
         ProviderView {
             name: "inferway".to_owned(),
@@ -1001,6 +1592,7 @@ fn build_providers() -> Vec<ProviderView> {
             last_err: "upstream 429: daily free-tier budget exhausted".to_owned(),
             disabled_models: vec!["qwen3.8-8b".to_owned()],
             keys: provider_keys("iw", 5, 2, 44_000),
+            ..ProviderView::default()
         },
         ProviderView {
             name: "deepai".to_owned(),
@@ -1020,6 +1612,7 @@ fn build_providers() -> Vec<ProviderView> {
             last_err: String::new(),
             disabled_models: Vec::new(),
             keys: provider_keys("da", 3, 3, 21_000),
+            ..ProviderView::default()
         },
         ProviderView {
             name: "ovh".to_owned(),
@@ -1039,6 +1632,7 @@ fn build_providers() -> Vec<ProviderView> {
             last_err: "upstream 503: service unavailable".to_owned(),
             disabled_models: Vec::new(),
             keys: provider_keys("ovh", 3, 0, 8_000),
+            ..ProviderView::default()
         },
         ProviderView {
             name: "local-mock".to_owned(),
@@ -1058,8 +1652,62 @@ fn build_providers() -> Vec<ProviderView> {
             last_err: String::new(),
             disabled_models: Vec::new(),
             keys: provider_keys("mock", 1, 1, 5_331),
+            ..ProviderView::default()
         },
-    ]
+    ];
+    for provider in &mut providers {
+        provider.models_all = provider
+            .models
+            .iter()
+            .map(|model| ModelEntry {
+                id: model.clone(),
+                enabled: !provider.disabled_models.contains(model),
+            })
+            .collect();
+        provider.timeout_s = match provider.name.as_str() {
+            "opencode" => 300,
+            "inferway" => 120,
+            "deepai" => 90,
+            "ovh" => 60,
+            _ => 30,
+        };
+        provider.auth_mode = match provider.name.as_str() {
+            "opencode" => "public",
+            _ => "bearer",
+        }
+        .to_owned();
+        provider.user_agent = if provider.name == "opencode" {
+            "opencode/1.0.134".to_owned()
+        } else {
+            String::new()
+        };
+        provider.responses_api = provider.name == "inferway";
+        provider.responses_models = if provider.responses_api {
+            provider.models.clone()
+        } else {
+            Vec::new()
+        };
+        provider.key_swap = if provider.name == "inferway" {
+            "on_429".to_owned()
+        } else {
+            "round_robin".to_owned()
+        };
+        provider.error_policy = if provider.name == "inferway" {
+            "quota_stop".to_owned()
+        } else {
+            "classify_retry".to_owned()
+        };
+        provider.cooldown_s = 30;
+        if provider.name == "opencode" {
+            provider
+                .model_reasoning
+                .insert("muse-spark".to_owned(), "max".to_owned());
+            provider
+                .model_reasoning
+                .insert("deepseek-v4.1-flash-free".to_owned(), "high".to_owned());
+        }
+    }
+    providers
 }
 
 fn build_keys() -> Vec<KeyView> {
@@ -1187,8 +1835,382 @@ fn build_requests() -> Vec<RequestRow> {
             },
             method: "POST".to_owned(),
             path: "/v1/chat/completions".to_owned(),
+            account: format!("acct-{}", (i % 4) + 1),
+            group64: format!("2a01:4f8:{:x}::/64", (i % 8) + 1),
+            attempts: if i % 5 == 0 { 2 } else { 1 },
+            waited_ms: if i % 5 == 0 { 120 } else { 0 },
+            retry_ms: if i % 5 == 0 { 400 } else { 0 },
+            combo_name: if i % 6 == 0 {
+                "fallback".to_owned()
+            } else {
+                String::new()
+            },
+            combo_path: if i % 6 == 0 {
+                vec!["start".to_owned(), "quota".to_owned(), "finish".to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..RequestRow::default()
         })
         .collect()
+}
+
+fn build_usage(
+    seed: u64,
+) -> (
+    UsageSnapshot,
+    Vec<UsageDay>,
+    Vec<UsageModel>,
+    Vec<UsageProvider>,
+) {
+    let days = 90usize;
+    let mut usage_days = Vec::with_capacity(days);
+    for i in 0..days {
+        let wave = (i as f64 * 0.18 + seed as f64 * 0.21).sin().abs();
+        let requests =
+            (620.0 + wave * 460.0 + ((i * 29 + seed as usize) % 37) as f64).round() as i64;
+        let prompt = requests * (820 + (i as i64 % 9) * 41);
+        let completion = requests * (240 + (i as i64 % 7) * 19);
+        usage_days.push(UsageDay {
+            day: format!(
+                "2026-{:02}-{:02}",
+                if i < 58 { 9 } else { 10 },
+                (i % 28) + 1
+            ),
+            requests,
+            errors: requests / 40 + (i as i64 % 11),
+            prompt,
+            completion,
+            cache_read: prompt / 4,
+            cache_write: prompt / 19,
+            reasoning: completion / 11,
+            cost_cents: requests / 3 + (i as i64 % 13),
+        });
+    }
+    let totals = usage_days
+        .iter()
+        .fold(UsageTotals::default(), |mut acc, day| {
+            acc.requests += day.requests;
+            acc.errors += day.errors;
+            acc.prompt += day.prompt;
+            acc.completion += day.completion;
+            acc.cache_read += day.cache_read;
+            acc.cache_write += day.cache_write;
+            acc.reasoning += day.reasoning;
+            acc.cost_cents += day.cost_cents;
+            acc
+        });
+    let today = usage_days.last().cloned().unwrap_or_default();
+    let snapshot = UsageSnapshot {
+        available: true,
+        totals_90d: totals.clone(),
+        today: UsageTotals {
+            requests: today.requests,
+            errors: today.errors,
+            prompt: today.prompt,
+            completion: today.completion,
+            cache_read: today.cache_read,
+            cache_write: today.cache_write,
+            reasoning: today.reasoning,
+            cost_cents: today.cost_cents,
+            ..UsageTotals::default()
+        },
+    };
+
+    let models = [
+        ("muse-spark", "opencode", 42i64),
+        ("deepseek-v4.1-flash-free", "opencode", 31),
+        ("glm-5.2", "opencode", 14),
+        ("qwen3.8-27b-uncensored", "inferway", 8),
+        ("deepai-code-1", "deepai", 5),
+    ]
+    .iter()
+    .map(|(model, provider, share)| UsageModel {
+        model: (*model).to_owned(),
+        provider: (*provider).to_owned(),
+        requests: totals.requests * share / 100,
+        prompt: totals.prompt * share / 100,
+        completion: totals.completion * share / 100,
+        total: totals.total_tokens() as i64 * share / 100,
+        errors: totals.errors * share / 100,
+        last_used: "2026-12-11T08:00:00Z".to_owned(),
+        cost_cents: totals.cost_cents * share / 100,
+        ..UsageModel::default()
+    })
+    .collect();
+
+    let providers = [
+        ("opencode", 64i64),
+        ("inferway", 14),
+        ("deepai", 13),
+        ("ovh", 6),
+        ("local-mock", 3),
+    ]
+    .iter()
+    .map(|(provider, share)| UsageProvider {
+        provider: (*provider).to_owned(),
+        requests: totals.requests * share / 100,
+        prompt: totals.prompt * share / 100,
+        completion: totals.completion * share / 100,
+        total: totals.total_tokens() as i64 * share / 100,
+        errors: totals.errors * share / 100,
+        last_used: "2026-12-11T08:00:00Z".to_owned(),
+        cost_cents: totals.cost_cents * share / 100,
+        ..UsageProvider::default()
+    })
+    .collect();
+
+    (snapshot, usage_days, models, providers)
+}
+
+fn build_egress() -> Vec<EgressEvent> {
+    const KINDS: &[&str] = &["acquire", "release", "rotate", "redraw", "gate", "probe"];
+    (0..24)
+        .map(|i| {
+            let status = if i % 9 == 4 { 429 } else { 200 };
+            EgressEvent {
+                id: i as i64 + 1,
+                ts: format!("2026-12-11T07:{:02}:{:02}Z", 59 - i, 59 - (i * 11) % 60),
+                ts_ms: DEMO_EPOCH_MS + 28_000_000 - i as i64 * 2_000,
+                kind: KINDS[i as usize % KINDS.len()].to_owned(),
+                proxy: format!("127.0.0.1:{}", 28_000 + (i % 8)),
+                ip: format!("203.0.113.{}", (i % 250) + 1),
+                provider: if i % 7 == 0 { "inferway" } else { "opencode" }.to_owned(),
+                status: status as i64,
+                ok: (200..300).contains(&status),
+                message: if status == 429 {
+                    "gate: short-window 429, lane parked".to_owned()
+                } else {
+                    "ok".to_owned()
+                },
+                latency_ms: Some(20 + (i as i64 * 13) % 400),
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graph_step(
+    id: &str,
+    kind: &str,
+    provider: &str,
+    model: &str,
+    on: &[&str],
+    to: &str,
+    stop: bool,
+    quota_only: bool,
+) -> ComboStep {
+    ComboStep {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        on: on.iter().map(|value| (*value).to_owned()).collect(),
+        to: to.to_owned(),
+        stop,
+        quota_only,
+    }
+}
+
+fn build_combos() -> Vec<ComboView> {
+    vec![
+        ComboView {
+            id: "combo-fallback".to_owned(),
+            name: "opencode fallback".to_owned(),
+            model: "muse-spark".to_owned(),
+            created_at: "2026-12-10T10:00:00Z".to_owned(),
+            updated_at: "2026-12-11T08:15:00Z".to_owned(),
+            steps: vec![
+                graph_step(
+                    "start",
+                    "start",
+                    "opencode",
+                    "muse-spark",
+                    &[],
+                    "quota",
+                    false,
+                    false,
+                ),
+                graph_step(
+                    "quota",
+                    "condition",
+                    "",
+                    "",
+                    &["quota", "gate_terminal"],
+                    "finish",
+                    false,
+                    true,
+                ),
+                graph_step("finish", "finish", "", "", &[], "", true, false),
+            ],
+        },
+        ComboView {
+            id: "combo-quick".to_owned(),
+            name: "deepseek only".to_owned(),
+            model: "deepseek-v4.1-flash-free".to_owned(),
+            created_at: "2026-12-09T12:00:00Z".to_owned(),
+            updated_at: "2026-12-09T12:00:00Z".to_owned(),
+            steps: vec![graph_step(
+                "start",
+                "start",
+                "opencode",
+                "deepseek-v4.1-flash-free",
+                &[],
+                "",
+                true,
+                false,
+            )],
+        },
+    ]
+}
+
+fn build_bypass() -> BypassState {
+    let catalog = vec![
+        BypassCatalogItem {
+            id: "kit-a".to_owned(),
+            label: "UA + tool kit A".to_owned(),
+            schema: [("old_string".to_owned(), "new_string".to_owned())]
+                .into_iter()
+                .collect(),
+            reverse: [("new_string".to_owned(), "old_string".to_owned())]
+                .into_iter()
+                .collect(),
+        },
+        BypassCatalogItem {
+            id: "kit-b".to_owned(),
+            label: "tool kit B".to_owned(),
+            schema: [("bash".to_owned(), "shell".to_owned())]
+                .into_iter()
+                .collect(),
+            reverse: [("shell".to_owned(), "bash".to_owned())]
+                .into_iter()
+                .collect(),
+        },
+    ];
+    let lanes = (0..4)
+        .map(|i| BypassLane {
+            id: format!("lane-{}", i + 1),
+            proxy: format!("127.0.0.1:{}", 28_000 + i),
+            status: if i == 2 { 429 } else { 200 },
+            model: "deepseek-v4.1-flash-free".to_owned(),
+            err: if i == 2 {
+                "quota window".to_owned()
+            } else {
+                String::new()
+            },
+        })
+        .collect();
+    let rows = (0..6)
+        .map(|i| BypassRow {
+            id: format!("row-{}", i + 1),
+            kit: if i % 2 == 0 { "kit-a" } else { "kit-b" }.to_owned(),
+            status: if i == 3 { 429 } else { 200 },
+            public_ip: format!("203.0.113.{}", 40 + i),
+            latency_ms: 120 + i as u64 * 37,
+            err: if i == 3 {
+                "429".to_owned()
+            } else {
+                String::new()
+            },
+        })
+        .collect();
+    BypassState {
+        running: false,
+        phase: "idle".to_owned(),
+        started_at: "2026-12-11T08:20:00Z".to_owned(),
+        finished_at: "2026-12-11T08:21:00Z".to_owned(),
+        fresh: 8,
+        all_params: false,
+        catalog,
+        active: BypassActive {
+            tool_kit: "kit-a".to_owned(),
+            ua: "opencode/1.0.134".to_owned(),
+            session: "ses_demo".to_owned(),
+            model: "deepseek-v4.1-flash-free".to_owned(),
+        },
+        lanes,
+        rows,
+        error: String::new(),
+    }
+}
+
+fn build_config_yaml() -> String {
+    "providers:\n  opencode:\n    base_url: https://opencode.ai\n    api_key: \"***redacted***\"\n    timeout_s: 300\n  inferway:\n    base_url: https://inferway.ai/v1\n    api_key: \"***redacted***\"\npool:\n  enabled: true\n  size: 12\n".to_owned()
+}
+
+fn build_health() -> Vec<HealthRow> {
+    [
+        (
+            "opencode",
+            "cli",
+            "https://opencode.ai",
+            "pool",
+            true,
+            842,
+            200,
+            true,
+            "",
+        ),
+        (
+            "inferway",
+            "openai",
+            "https://api.inferway.ai",
+            "direct",
+            true,
+            1_920,
+            429,
+            false,
+            "daily free-tier budget exhausted",
+        ),
+        (
+            "deepai",
+            "openai",
+            "https://api.deepai.org",
+            "direct",
+            true,
+            611,
+            200,
+            true,
+            "",
+        ),
+        (
+            "ovh",
+            "openai",
+            "https://oai.endpoints.kepler.ai.cloud.ovh.net",
+            "direct",
+            false,
+            0,
+            503,
+            false,
+            "transport not wired",
+        ),
+        (
+            "local-mock",
+            "mock",
+            "inproc://demo",
+            "direct",
+            true,
+            4,
+            200,
+            true,
+            "",
+        ),
+    ]
+    .iter()
+    .map(
+        |(name, channel_type, endpoint, route, ready, latency, http, ok, error)| HealthRow {
+            name: (*name).to_owned(),
+            channel_type: (*channel_type).to_owned(),
+            endpoint: (*endpoint).to_owned(),
+            route: (*route).to_owned(),
+            transport_ready: *ready,
+            latency_ms: *latency,
+            http: *http,
+            ok: *ok,
+            last_err: (*error).to_owned(),
+        },
+    )
+    .collect()
 }
 
 fn build_series(seed: u64, pool_up: u32) -> Vec<SeriesPoint> {

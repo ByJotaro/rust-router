@@ -5,6 +5,9 @@
 //! Other platforms return `None`: the panel still works, and the Settings row
 //! says that the tray is unavailable there.
 
+/// Menu labels are bilingual so the tray stays readable in either UI language.
+pub const TRAY_LABELS: [&str; 3] = ["Открыть / Open", "Тест / Test", "Выход / Quit"];
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -26,13 +29,15 @@ mod imp {
     };
 
     static SHOW: AtomicBool = AtomicBool::new(false);
+    static TEST: AtomicBool = AtomicBool::new(false);
     static QUIT: AtomicBool = AtomicBool::new(false);
     static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
 
     const TRAY_ID: u32 = 1;
     const CALLBACK: u32 = WM_APP + 1;
     const MENU_OPEN: usize = 1;
-    const MENU_EXIT: usize = 2;
+    const MENU_TEST: usize = 2;
+    const MENU_EXIT: usize = 3;
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -47,16 +52,19 @@ mod imp {
         match msg {
             CALLBACK => {
                 let event = (lparam as u32) & 0xffff;
-                if event == WM_LBUTTONDBLCLK {
+                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    // Left click opens the panel; the menu lives on right click.
                     SHOW.store(true, Ordering::SeqCst);
-                } else if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                } else if event == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu.is_null() {
                         return 0;
                     }
-                    let open = wide("Открыть rust-router");
-                    let exit = wide("Выход");
+                    let open = wide(super::TRAY_LABELS[0]);
+                    let test = wide(super::TRAY_LABELS[1]);
+                    let exit = wide(super::TRAY_LABELS[2]);
                     AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
+                    AppendMenuW(menu, MF_STRING, MENU_TEST, test.as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                     AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
@@ -75,6 +83,7 @@ mod imp {
                     let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
                     match cmd {
                         MENU_OPEN => SHOW.store(true, Ordering::SeqCst),
+                        MENU_TEST => TEST.store(true, Ordering::SeqCst),
                         MENU_EXIT => QUIT.store(true, Ordering::SeqCst),
                         _ => {}
                     }
@@ -118,6 +127,7 @@ mod imp {
     impl Tray {
         pub fn start() -> Option<Self> {
             SHOW.store(false, Ordering::SeqCst);
+            TEST.store(false, Ordering::SeqCst);
             QUIT.store(false, Ordering::SeqCst);
             HWND_VALUE.store(0, Ordering::SeqCst);
             let (tx, rx) = sync_channel(1);
@@ -190,6 +200,10 @@ mod imp {
             SHOW.swap(false, Ordering::SeqCst)
         }
 
+        pub fn take_test(&self) -> bool {
+            TEST.swap(false, Ordering::SeqCst)
+        }
+
         pub fn quit_requested(&self) -> bool {
             QUIT.load(Ordering::SeqCst)
         }
@@ -218,6 +232,10 @@ mod imp {
             false
         }
 
+        pub fn take_test(&self) -> bool {
+            false
+        }
+
         pub fn quit_requested(&self) -> bool {
             false
         }
@@ -229,3 +247,19 @@ mod imp {
 }
 
 pub use imp::Tray;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_labels_are_bilingual_open_test_quit() {
+        assert_eq!(TRAY_LABELS.len(), 3);
+        assert!(TRAY_LABELS[0].contains("Open"));
+        assert!(TRAY_LABELS[0].contains("Открыть"));
+        assert!(TRAY_LABELS[1].contains("Test"));
+        assert!(TRAY_LABELS[1].contains("Тест"));
+        assert!(TRAY_LABELS[2].contains("Quit"));
+        assert!(TRAY_LABELS[2].contains("Выход"));
+    }
+}

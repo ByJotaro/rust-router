@@ -9,7 +9,7 @@
 //! `finish_reason` is processed content-first, and `finish()` closes with the
 //! full accumulated text even if `[DONE]` never arrives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -30,6 +30,8 @@ struct CallState {
     /// Bytes of `args` already emitted as deltas.
     sent: usize,
     added: bool,
+    /// The call named an undeclared function; it contributes nothing.
+    dropped: bool,
     output_index: usize,
 }
 
@@ -59,6 +61,9 @@ pub struct ChatToResponsesStream {
     last_call: Option<usize>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
+    /// Client-declared tool names. Calls outside this set are dropped, the
+    /// same policy the chat SSE relay applies (Go `responses_in.go:875`).
+    allowed_tools: Option<HashSet<String>>,
 }
 
 impl ChatToResponsesStream {
@@ -82,7 +87,16 @@ impl ChatToResponsesStream {
             last_call: None,
             finish_reason: None,
             usage: None,
+            allowed_tools: None,
         }
+    }
+
+    /// Drop tool calls whose function name the client did not declare. A
+    /// forwarded but undeclared call is an API contract violation; the
+    /// gateway never passes it on.
+    pub fn with_allowed_tools(mut self, allowed: Option<HashSet<String>>) -> Self {
+        self.allowed_tools = allowed;
+        self
     }
 
     pub fn response_id(&self) -> &str {
@@ -413,6 +427,7 @@ impl ChatToResponsesStream {
                     args: String::new(),
                     sent: 0,
                     added: false,
+                    dropped: false,
                     output_index: 0,
                 });
                 self.by_tool_index.insert(index, position);
@@ -451,6 +466,15 @@ impl ChatToResponsesStream {
             }
         }
 
+        if let Some(allowed) = &self.allowed_tools {
+            let state = &mut self.calls[position];
+            if !state.name.is_empty() && !allowed.contains(&state.name) {
+                state.dropped = true;
+            }
+        }
+        if self.calls[position].dropped {
+            return;
+        }
         if !self.calls[position].name.is_empty() && !self.calls[position].added {
             self.add_call(position, out);
         } else if self.calls[position].added {
@@ -583,6 +607,9 @@ impl ChatToResponsesStream {
         }
 
         for position in 0..self.calls.len() {
+            if self.calls[position].dropped {
+                continue;
+            }
             if !self.calls[position].added {
                 self.add_call(position, &mut out);
             }
@@ -704,7 +731,7 @@ impl ChatToResponsesStream {
             ));
         }
         for position in 0..self.calls.len() {
-            if !self.calls[position].added {
+            if self.calls[position].dropped || !self.calls[position].added {
                 continue;
             }
             let (item_id, call_id, name, args, output_index) = {

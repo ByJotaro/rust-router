@@ -19,6 +19,7 @@ use tracing::{debug, info};
 use crate::account::Identity;
 use crate::error::{Result, WarpError};
 use crate::netstack::{self, DialFn, NetStackHandle};
+use crate::path::{PathChoice, PathPolicy, PathSelector, TransportPath};
 
 #[derive(Clone, Debug)]
 pub struct LaneConfig {
@@ -48,6 +49,20 @@ pub struct LaneConfig {
     pub require_ipv6: bool,
     pub bind_attempts: u32,
     pub bind_retry_delay: Duration,
+    /// Third-party transport paths for this lane. Empty means direct UDP.
+    /// A pool shares one [`PathSelector`] across lanes so assignment is
+    /// least-used; without a shared selector each lane gets its own.
+    pub paths: Vec<TransportPath>,
+    /// Direct-fallback counters and failure cooldown.
+    pub path_policy: PathPolicy,
+    /// Shared least-used path allocator (the pool driver owns one).
+    pub path_selector: Option<Arc<PathSelector>>,
+    /// Stable per-lane key for selector state (e.g. `slot-3`). Empty derives
+    /// from the account directory.
+    pub path_lane_id: String,
+    /// Consecutive path failures restored by a caller recreating the lane.
+    /// Ignored when a selector owns the lane's counter.
+    pub path_fails: u32,
 }
 
 impl LaneConfig {
@@ -71,7 +86,37 @@ impl LaneConfig {
             require_ipv6: true,
             bind_attempts: 10,
             bind_retry_delay: Duration::from_millis(200),
+            paths: Vec::new(),
+            path_policy: PathPolicy::default(),
+            path_selector: None,
+            path_lane_id: String::new(),
+            path_fails: 0,
         }
+    }
+
+    /// Stable selector key: the explicit slot id when the pool set one,
+    /// otherwise the account directory.
+    pub fn path_lane_key(&self) -> String {
+        if self.path_lane_id.trim().is_empty() {
+            self.account_dir.display().to_string()
+        } else {
+            self.path_lane_id.clone()
+        }
+    }
+
+    /// The shared selector when the pool supplied one; otherwise a private
+    /// selector over `paths` (single-lane callers/tests).
+    fn path_selector(&self) -> Option<Arc<PathSelector>> {
+        self.path_selector.clone().or_else(|| {
+            if self.paths.is_empty() {
+                None
+            } else {
+                Some(Arc::new(PathSelector::new(
+                    self.paths.clone(),
+                    self.path_policy.clone(),
+                )))
+            }
+        })
     }
 }
 
@@ -86,6 +131,11 @@ pub struct EgressInfo {
     pub country: Option<String>,
     pub warp: Option<bool>,
     pub endpoint: Option<String>,
+    /// Transport path label without credentials (`direct`, `socks5://…`,
+    /// `ss:aes-256-gcm@…`).
+    pub path: Option<String>,
+    /// `true` when the lane is on the direct WARP bind.
+    pub direct: Option<bool>,
     pub latency_ms: u64,
     pub handshake_ms: u64,
 }
@@ -96,6 +146,13 @@ pub struct LaneStatus {
     pub http_addr: String,
     pub endpoint: String,
     pub alive: bool,
+    /// Transport path label without credentials.
+    pub path: String,
+    /// `true` when the lane runs on direct UDP (including the fallback after
+    /// `direct_after_path_fails` consecutive path failures).
+    pub direct: bool,
+    /// Consecutive path failures for this lane.
+    pub path_fails: u32,
     pub last_egress: Option<EgressInfo>,
 }
 
@@ -121,6 +178,10 @@ pub struct WarpLane {
     identity: Arc<Identity>,
     runtime: Option<LaneRuntime>,
     last_egress: Mutex<Option<EgressInfo>>,
+    selector: Option<Arc<PathSelector>>,
+    lane_key: String,
+    path: PathChoice,
+    path_fails: u32,
 }
 
 impl WarpLane {
@@ -132,13 +193,70 @@ impl WarpLane {
     /// of its `start`).
     pub async fn start(cfg: LaneConfig) -> Result<Self> {
         let identity = Arc::new(Identity::load(&cfg.account_dir)?);
-        let runtime = start_runtime(&cfg, &identity).await?;
-        Ok(Self {
-            cfg,
-            identity,
-            runtime: Some(runtime),
-            last_egress: Mutex::new(None),
-        })
+        let lane_key = cfg.path_lane_key();
+        let selector = cfg.path_selector();
+        let (mut choice, mut path_fails) = match &selector {
+            Some(selector) => selector.begin(&lane_key),
+            None => (PathChoice::direct(), cfg.path_fails),
+        };
+        let max_attempts = selector
+            .as_ref()
+            .map(|selector| selector.max_attempts())
+            .unwrap_or(1);
+        let mut last_error = None;
+        for _ in 0..max_attempts {
+            match start_runtime(&cfg, &identity, &choice.path).await {
+                Ok(runtime) => {
+                    if let Some(selector) = &selector {
+                        path_fails = selector.success(&lane_key);
+                    }
+                    info!(
+                        path = %choice.label(),
+                        direct = choice.is_direct(),
+                        path_fails,
+                        "warp lane started"
+                    );
+                    return Ok(Self {
+                        cfg,
+                        identity,
+                        runtime: Some(runtime),
+                        last_egress: Mutex::new(None),
+                        selector,
+                        lane_key,
+                        path: choice,
+                        path_fails,
+                    });
+                }
+                Err(error) => {
+                    // A dead third-party path must not cost the lane: mark it
+                    // cooling and try the next one (or direct after N fails).
+                    debug!(
+                        path = %choice.label(),
+                        error = %error,
+                        "warp lane path failed"
+                    );
+                    last_error = Some(error);
+                    match &selector {
+                        Some(selector) => {
+                            let (next, fails) = selector.failure(&lane_key);
+                            let was_direct = choice.is_direct();
+                            choice = next;
+                            path_fails = fails;
+                            if was_direct {
+                                // connect_with_path already exhausted every
+                                // endpoint candidate on the direct bind.
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if let Some(selector) = &selector {
+            selector.release(&lane_key);
+        }
+        Err(last_error.unwrap_or(WarpError::Stopped))
     }
 
     pub fn socks_addr(&self) -> Option<SocketAddr> {
@@ -224,6 +342,8 @@ impl WarpLane {
             )));
         }
         info.endpoint = Some(runtime.stack.endpoint().to_string());
+        info.path = Some(self.path.label());
+        info.direct = Some(self.path.is_direct());
         info.handshake_ms = runtime.stack.handshake_ms();
         info.latency_ms = started.elapsed().as_millis() as u64;
         if let Ok(mut slot) = self.last_egress.lock() {
@@ -242,28 +362,108 @@ impl WarpLane {
                 .map(|r| r.stack.endpoint().to_string())
                 .unwrap_or_default(),
             alive: self.is_alive(),
+            path: self.path.label(),
+            direct: self.path.is_direct(),
+            path_fails: self.path_fails,
             last_egress: self.last_egress.lock().ok().and_then(|e| e.clone()),
         }
     }
 
+    /// Transport path label without credentials.
+    pub fn path_label(&self) -> String {
+        self.path.label()
+    }
+
+    /// Whether the lane runs on direct UDP (including the fallback).
+    pub fn is_direct_path(&self) -> bool {
+        self.path.is_direct()
+    }
+
+    /// Consecutive path failures for this lane.
+    pub fn path_fails(&self) -> u32 {
+        self.path_fails
+    }
+
     /// Re-handshake on the same account and rebind the fronts. This is the
     /// redraw/retunnel lever from the Go stand; the account identity is
-    /// preserved but the WARP `/64` is usually fresh.
+    /// preserved but the WARP `/64` is usually fresh. The transport path is
+    /// kept (a heal must reuse the path that fixed the lane's colo) until
+    /// the failure policy forces direct UDP.
     pub async fn rotate(&mut self) -> Result<EgressInfo> {
         if let Some(runtime) = self.runtime.take() {
             runtime.abort();
         }
         // Give TIME_WAIT listeners a moment before rebinding the same ports.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let runtime = start_runtime(&self.cfg, &self.identity).await?;
-        self.runtime = Some(runtime);
-        self.probe().await
+        let mut choice = self.path.clone();
+        let mut fails = self.path_fails;
+        if let Some(selector) = &self.selector {
+            // Keep the path on a heal, but re-run assignment when the policy
+            // forced direct or when direct was only a "all paths cooling"
+            // fallback that may have expired by now.
+            let forced_direct = fails >= selector.policy().direct_after_path_fails.max(1);
+            if forced_direct || (choice.is_direct() && !selector.paths().is_empty()) {
+                let (next, next_fails) = selector.begin(&self.lane_key);
+                choice = next;
+                fails = next_fails;
+            }
+        }
+        let max_attempts = self
+            .selector
+            .as_ref()
+            .map(|selector| selector.max_attempts())
+            .unwrap_or(1);
+        let mut last_error = None;
+        for _ in 0..max_attempts {
+            match start_runtime(&self.cfg, &self.identity, &choice.path).await {
+                Ok(runtime) => {
+                    self.runtime = Some(runtime);
+                    self.path = choice;
+                    self.path_fails = match &self.selector {
+                        Some(selector) => selector.success(&self.lane_key),
+                        None => fails,
+                    };
+                    return self.probe().await;
+                }
+                Err(error) => {
+                    debug!(
+                        path = %choice.label(),
+                        error = %error,
+                        "warp lane rotation path failed"
+                    );
+                    last_error = Some(error);
+                    match &self.selector {
+                        Some(selector) => {
+                            let (next, next_fails) = selector.failure(&self.lane_key);
+                            let was_direct = choice.is_direct();
+                            choice = next;
+                            fails = next_fails;
+                            if was_direct {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        // A failed rotation leaves the lane down, but the next rotation must
+        // still see the selector's failure streak and last choice.
+        self.path = choice;
+        self.path_fails = fails;
+        if let Some(selector) = &self.selector {
+            selector.release(&self.lane_key);
+        }
+        Err(last_error.unwrap_or(WarpError::Stopped))
     }
 
     /// Stop the stack and fronts. Safe to call twice / after a failed rotate.
     pub async fn stop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.abort();
+        }
+        if let Some(selector) = &self.selector {
+            selector.release(&self.lane_key);
         }
     }
 
@@ -283,15 +483,23 @@ impl Drop for WarpLane {
         if let Some(runtime) = self.runtime.take() {
             runtime.abort();
         }
+        if let Some(selector) = &self.selector {
+            selector.release(&self.lane_key);
+        }
     }
 }
 
-async fn start_runtime(cfg: &LaneConfig, identity: &Identity) -> Result<LaneRuntime> {
-    let connected = crate::transport::connect_with(
+async fn start_runtime(
+    cfg: &LaneConfig,
+    identity: &Identity,
+    path: &TransportPath,
+) -> Result<LaneRuntime> {
+    let connected = crate::transport::connect_with_path(
         identity,
         cfg.endpoint.as_deref(),
         &cfg.endpoints,
         cfg.handshake_timeout,
+        path,
     )
     .await?;
     debug!(
@@ -302,7 +510,7 @@ async fn start_runtime(cfg: &LaneConfig, identity: &Identity) -> Result<LaneRunt
     let (stack, stack_task) = netstack::spawn(
         identity,
         connected.tunn,
-        connected.udp,
+        connected.transport,
         cfg.mtu,
         cfg.tcp_buffer,
         cfg.dial_timeout,

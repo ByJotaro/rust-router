@@ -25,11 +25,10 @@ ports are still planned.
 
 | Area | Current Rust state | Evidence |
 |---|---|---|
-| MASQUE / mihomo dataplane | `wrouter` carries WARP lanes in-process; MASQUE and mihomo-backed paths are not ported | `crates/warp/`, `bins/wrouter/src/warp_driver.rs`, `README.md` |
+| MASQUE / mihomo dataplane | `wrouter` carries WARP lanes in-process over direct UDP, SOCKS5 UDP ASSOCIATE or Shadowsocks UDP; MASQUE and mihomo-backed paths are not ported | `crates/warp/src/socks5udp.rs`, `crates/warp/src/ssudp.rs`, `bins/wrouter/src/warp_driver.rs`, `README.md` |
 | arouter book reload | No file-backed live book; `/admin/reload-book` answers `{"reloaded":false,"lanes":null}` and points at wrouter redraw; panel action returns `book unavailable` | `crates/gateway/src/server.rs` (`admin_reload_book`), `crates/gateway/src/ui_api.rs:1553-1555` |
 | Go admin/UI breadth | `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` and `/admin/bypass*` (honest 501) exist; the frozen Go UI route table is not implemented — only snapshot/events/actions | `crates/gateway/src/server.rs`, `crates/gateway/src/ui_api.rs:813-817`, `docs/CONTRACTS.md` |
-| Panel provider-key and config editing | Provider detail edits base URL/models/transport/proxy; key create/quota/revoke, bulk add/enable/default/provider-key editing and tray/autostart exist. Add-provider, model sync, combos/usage, and the core YAML config editor are pending | `crates/ui/src/app.rs`, `crates/gateway/src/ui_api.rs` |
-| Request-log telemetry detail | Rust records attempts, proxy and status; `waited_ms` is 0, `retry_ms` is total turn time, and account/lane/group64 fields are empty | `crates/gateway/src/store_ledger.rs` |
+| Bypass live sweep | Go `POST /admin/bypass/run`, `/apply` and `/reset` execute the UA/kit-schema enumeration and adopt a winner. Rust validates the form and returns `unsupported` with `data.plan`/`data.missing_hook`; the catalog stays readable. The panel renders that honest error | `crates/gateway/src/bypass.rs:1-8,373`, `docs/UI_API_PARITY.md` (`bypass_run`, `bypass_apply`, `bypass_reset`) |
 | Live migration | Windows cutover/rollback scripts exist (`-StopLegacy -TakeOver`), but there is no rehearsal artifact; the Linux launcher does not neutralize systemd/guards and is not a supported cutover path | `scripts/start-rust-stack.ps1`, `scripts/start-rust-stack.sh`, `scripts/rollback-go-stack.ps1` |
 
 ## Rules for updating this file

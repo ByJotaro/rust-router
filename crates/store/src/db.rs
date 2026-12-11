@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::clock::{
     day_from_ts, day_from_unix_s, normalize_z, now_ms, now_rfc3339, now_s, rfc3339_from_unix_s,
-    DAY_SECS,
+    unix_ms_from_ts, DAY_SECS,
 };
 use crate::schema::{SCHEMA, SCHEMA_VERSION};
 
@@ -152,7 +152,12 @@ pub struct UsageModelRow {
     pub errors: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
     pub total_tokens: i64,
+    /// Newest day this model saw traffic in the window (`YYYY-MM-DD`).
+    pub last_used: String,
     pub cost_cents: i64,
 }
 
@@ -163,8 +168,46 @@ pub struct UsageProviderRow {
     pub errors: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
     pub total_tokens: i64,
+    /// Newest day this provider saw traffic in the window (`YYYY-MM-DD`).
+    pub last_used: String,
     pub cost_cents: i64,
+}
+
+/// One day of usage for one (provider, model) pair: the per-model/day series
+/// behind the analytics screen. `usage` stores only the aggregate slice, so
+/// this is a grouped read, not a request-log scan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageDayModelRow {
+    pub day: String,
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+/// Filter/pagination contract for the request journal screen.
+#[derive(Debug, Clone, Default)]
+pub struct RequestQuery {
+    pub limit: u32,
+    pub offset: u32,
+    /// Exact downstream model id when non-empty.
+    pub model: String,
+    /// Exact status word (`ok`/`error`) when non-empty.
+    pub status: String,
+    /// Lower time bound: RFC3339, `YYYY-MM-DD`, or unix ms/seconds.
+    pub since: Option<String>,
+    /// Free-text LIKE over model/requested_model/provider/rid/status/error.
+    pub q: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -555,6 +598,113 @@ impl Store {
         )?)
     }
 
+    /// Filtered, paginated journal read for the operator screen. Empty
+    /// filters mean "all rows"; `q` is a case-insensitive LIKE over the
+    /// identity columns, matching the Go `LogsByQuery` contract.
+    pub fn query_requests(&self, query: &RequestQuery) -> Result<Vec<RequestRow>> {
+        use rusqlite::types::Value;
+        let limit = query.limit.clamp(1, 5000) as i64;
+        let offset = i64::from(query.offset.min(10_000_000));
+        let mut sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE 1=1");
+        let mut args: Vec<Value> = Vec::new();
+        let model = query.model.trim();
+        if !model.is_empty() {
+            // A client may filter by the exact id it sent (`provider/model`)
+            // while the row stores the resolved upstream id in `model`.
+            sql.push_str(" AND (model = ? OR requested_model = ?)");
+            args.push(Value::Text(model.to_string()));
+            args.push(Value::Text(model.to_string()));
+        }
+        let status = query.status.trim();
+        if !status.is_empty() {
+            sql.push_str(" AND status = ?");
+            args.push(Value::Text(status.to_string()));
+        }
+        if let Some(since) = query
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND ts >= ?");
+            args.push(Value::Text(normalize_since(since)?));
+        }
+        let q = query.q.trim();
+        if !q.is_empty() {
+            let pat = format!("%{}%", escape_like(q));
+            sql.push_str(
+                " AND (model LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR requested_model LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR provider LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR rid LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR status LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR error LIKE ? ESCAPE '\\' COLLATE NOCASE)",
+            );
+            for _ in 0..6 {
+                args.push(Value::Text(pat.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ? OFFSET ?");
+        args.push(Value::Integer(limit));
+        args.push(Value::Integer(offset));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), map_request)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Newest `limit` journal rows, oldest first: the export order Go uses so
+    /// a spreadsheet/diff sees chronological rows.
+    pub fn export_requests(&self, limit: u32) -> Result<Vec<RequestRow>> {
+        let limit = clamp_limit(limit);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REQUEST_COLS} FROM (
+                 SELECT {REQUEST_COLS} FROM requests ORDER BY id DESC LIMIT ?
+             ) ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(params![limit], map_request)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Egress/proxy event rows (newest first). The Rust store keeps pool and
+    /// gateway events in one `events` table; `source='proxy'`/`egress` and
+    /// `proxy*`/`egress*` kinds are the normalized egress stream.
+    pub fn egress_events(&self, limit: u32, since: Option<&str>) -> Result<Vec<EventRow>> {
+        let limit = clamp_limit(limit);
+        let mut sql = String::from(
+            "SELECT id, ts, source, kind, seq, epoch, lane_id, account_id, data_json
+             FROM events WHERE (source IN ('proxy', 'egress')
+                OR kind LIKE 'proxy%' OR kind LIKE 'egress%')",
+        );
+        let since = since
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_since)
+            .transpose()?;
+        if since.is_some() {
+            sql.push_str(" AND ts >= ?");
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows: Vec<Result<EventRow, rusqlite::Error>> = match since {
+            Some(since) => stmt.query_map(params![since, limit], map_event)?.collect(),
+            None => stmt.query_map(params![limit], map_event)?.collect(),
+        };
+        let mut rows: Vec<EventRow> = rows.into_iter().collect::<Result<_, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Clear the egress event stream; never touches gateway log events.
+    pub fn clear_egress_events(&self) -> Result<i64> {
+        Ok(self.conn.execute(
+            "DELETE FROM events WHERE source IN ('proxy', 'egress')
+                OR kind LIKE 'proxy%' OR kind LIKE 'egress%'",
+            [],
+        )? as i64)
+    }
+
     pub fn clear_requests(&self) -> Result<i64> {
         Ok(self.conn.execute("DELETE FROM requests", [])? as i64)
     }
@@ -617,8 +767,9 @@ impl Store {
         let start = usage_start_day(days);
         let mut stmt = self.conn.prepare(
             "SELECT model, provider, SUM(requests), SUM(errors), SUM(prompt_tokens),
-                    SUM(completion_tokens), SUM(prompt_tokens) + SUM(completion_tokens),
-                    SUM(cost_cents)
+                    SUM(completion_tokens), SUM(cache_read), SUM(cache_write),
+                    SUM(reasoning), SUM(prompt_tokens) + SUM(completion_tokens),
+                    MAX(day), SUM(cost_cents)
              FROM usage WHERE day >= ?
              GROUP BY model, provider ORDER BY SUM(requests) DESC, model",
         )?;
@@ -630,8 +781,12 @@ impl Store {
                 errors: r.get(3)?,
                 prompt_tokens: r.get(4)?,
                 completion_tokens: r.get(5)?,
-                total_tokens: r.get(6)?,
-                cost_cents: r.get(7)?,
+                cache_read: r.get(6)?,
+                cache_write: r.get(7)?,
+                reasoning: r.get(8)?,
+                total_tokens: r.get(9)?,
+                last_used: r.get(10)?,
+                cost_cents: r.get(11)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -642,8 +797,9 @@ impl Store {
         let start = usage_start_day(days);
         let mut stmt = self.conn.prepare(
             "SELECT provider, SUM(requests), SUM(errors), SUM(prompt_tokens),
-                    SUM(completion_tokens), SUM(prompt_tokens) + SUM(completion_tokens),
-                    SUM(cost_cents)
+                    SUM(completion_tokens), SUM(cache_read), SUM(cache_write),
+                    SUM(reasoning), SUM(prompt_tokens) + SUM(completion_tokens),
+                    MAX(day), SUM(cost_cents)
              FROM usage WHERE day >= ?
              GROUP BY provider ORDER BY SUM(requests) DESC, provider",
         )?;
@@ -654,8 +810,43 @@ impl Store {
                 errors: r.get(2)?,
                 prompt_tokens: r.get(3)?,
                 completion_tokens: r.get(4)?,
-                total_tokens: r.get(5)?,
-                cost_cents: r.get(6)?,
+                cache_read: r.get(5)?,
+                cache_write: r.get(6)?,
+                reasoning: r.get(7)?,
+                total_tokens: r.get(8)?,
+                last_used: r.get(9)?,
+                cost_cents: r.get(10)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Per-day rows grouped by (provider, model) for the analytics chart.
+    /// Newest window bounded by `days`; capped so one wide universe cannot
+    /// turn a panel action into an unbounded read.
+    pub fn usage_day_models(&self, days: u32) -> Result<Vec<UsageDayModelRow>> {
+        let start = usage_start_day(days);
+        let mut stmt = self.conn.prepare(
+            "SELECT day, provider, model, SUM(requests), SUM(errors), SUM(prompt_tokens),
+                    SUM(completion_tokens), SUM(cache_read), SUM(cache_write),
+                    SUM(reasoning), SUM(cost_cents)
+             FROM usage WHERE day >= ?
+             GROUP BY day, provider, model ORDER BY day, provider, model LIMIT 5000",
+        )?;
+        let rows = stmt.query_map(params![start], |r| {
+            Ok(UsageDayModelRow {
+                day: r.get(0)?,
+                provider: r.get(1)?,
+                model: r.get(2)?,
+                requests: r.get(3)?,
+                errors: r.get(4)?,
+                prompt_tokens: r.get(5)?,
+                completion_tokens: r.get(6)?,
+                cache_read: r.get(7)?,
+                cache_write: r.get(8)?,
+                reasoning: r.get(9)?,
+                cost_cents: r.get(10)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1015,7 +1206,7 @@ const REQUEST_COLS: &str =
     compressed, cost_cents, combo_name, combo_step_id, combo_path, external_id";
 
 fn map_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
-    let combo: String = row.get(29)?;
+    let combo: String = row.get(30)?;
     Ok(RequestRow {
         id: row.get(0)?,
         ts: row.get(1)?,
@@ -1046,7 +1237,7 @@ fn map_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         compressed: row.get(26)?,
         cost_cents: row.get(27)?,
         combo_name: row.get(28)?,
-        combo_step_id: row.get(30)?,
+        combo_step_id: row.get(29)?,
         combo_path: serde_json::from_str(&combo).unwrap_or_default(),
         external_id: row.get(31)?,
     })
@@ -1140,6 +1331,28 @@ fn escape_like(q: &str) -> String {
         }
     }
     out
+}
+
+/// Accept the three filter spellings the panel may send: a canonical
+/// RFC3339 timestamp, a bare `YYYY-MM-DD` day, or unix milliseconds/seconds.
+/// The returned string is directly comparable with the `ts` column.
+fn normalize_since(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.len() == 10 && day_from_ts(raw).as_deref() == Some(raw) {
+        return Ok(raw.to_string());
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        if n <= 0 {
+            return Err(StoreError::Timestamp(raw.to_string()));
+        }
+        let secs = if n >= 100_000_000_000 { n / 1000 } else { n };
+        return Ok(rfc3339_from_unix_s(secs));
+    }
+    let normalized = normalize_z(raw);
+    if unix_ms_from_ts(&normalized).is_none() {
+        return Err(StoreError::Timestamp(raw.to_string()));
+    }
+    Ok(normalized)
 }
 
 pub fn lane_state_str(state: LaneState) -> &'static str {

@@ -325,6 +325,7 @@ fn parse_action_body(status: u16, text: &str, action_name: &str) -> ApiResult<Ac
                 key_id: String::new(),
                 supported: error.supported,
                 unavailable: Vec::new(),
+                data: None,
             });
         }
     }
@@ -598,9 +599,21 @@ mod tests {
                 api_keys: vec![],
                 transport: "gate".into(),
                 proxy: None,
+                auth_mode: None,
+                user_agent: None,
+                headers: None,
+                disabled_models: None,
+                model_reasoning: None,
+                timeout_s: None,
+                responses_api: None,
+                responses_models: None,
+                key_swap: None,
+                error_policy: None,
             },
             UiAction::DeleteProvider { name: "p".into() },
-            UiAction::ClearLogs,
+            UiAction::ClearLogs {
+                kind: String::new(),
+            },
         ];
         let values = actions
             .iter()

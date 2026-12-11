@@ -131,7 +131,10 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let mut cfg = match args.config.as_deref() {
+    // Keep the source path in scope for the config-editor backend: a UI save
+    // must write back to the same file the process was started with.
+    let source_config = args.config.clone();
+    let mut cfg = match source_config.as_deref() {
         Some(path) => {
             let converted = goconfig::load(path).map_err(anyhow::Error::msg)?;
             for warning in converted.warnings {
@@ -305,6 +308,10 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| cfg.admin_token.clone())
         .filter(|t| !t.is_empty());
     let gateway = Gateway::new_with_control_store(cfg, ledger, store, control_store);
+    if let Some(path) = source_config.as_deref() {
+        gateway.set_config_path(path);
+        tracing::info!(config = %path.display(), "config source retained for editor");
+    }
 
     if gateway.pool.is_some() {
         let pool_gateway = gateway.clone();

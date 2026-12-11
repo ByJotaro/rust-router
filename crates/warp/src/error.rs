@@ -13,6 +13,8 @@ pub enum WarpError {
     Identity(String),
     #[error("endpoint: {0}")]
     Endpoint(String),
+    #[error("transport: {0}")]
+    Transport(String),
     #[error("handshake timed out after {0:?}")]
     HandshakeTimeout(std::time::Duration),
     #[error("tunnel error: {0}")]

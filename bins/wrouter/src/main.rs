@@ -28,9 +28,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::accounts::WarpAccountRegistry;
 use crate::config::{
-    build_pool_options, build_proxy, ensure_loopback, ensure_test_port, listen_overlaps_lane,
-    live_ports_opt_in, parse_listen, resolve_accounts_dir, resolve_driver, resolve_proxy_token,
-    resolve_token, DriverKind, FileConfig, ProxySettings,
+    build_path_policy, build_pool_options, build_proxy, build_transport_paths, ensure_loopback,
+    ensure_test_port, listen_overlaps_lane, live_ports_opt_in, parse_listen, resolve_accounts_dir,
+    resolve_driver, resolve_proxy_token, resolve_token, DriverKind, FileConfig, ProxySettings,
 };
 use crate::scanner::{EndpointScanner, WarpEndpointProbe};
 use crate::warp_driver::WarpPoolDriver;
@@ -81,6 +81,14 @@ async fn main() -> ExitCode {
     for warning in warnings {
         tracing::warn!("{warning}");
     }
+    let transport_paths = match build_transport_paths(&file_config, config_dir.as_deref()) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("wrouter: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let path_policy = build_path_policy(&file_config);
 
     if let Err(err) = std::fs::create_dir_all(&cli.data_root) {
         eprintln!(
@@ -243,7 +251,13 @@ async fn main() -> ExitCode {
                     endpoints.insert(0, endpoint.clone());
                 }
             }
-            match WarpPoolDriver::with_endpoints(accounts, endpoints, preferred) {
+            match WarpPoolDriver::with_transport(
+                accounts,
+                endpoints,
+                preferred,
+                transport_paths.clone(),
+                path_policy.clone(),
+            ) {
                 Ok(driver) => Arc::new(driver),
                 Err(err) => {
                     eprintln!("wrouter: warp driver: {err}");
@@ -253,17 +267,61 @@ async fn main() -> ExitCode {
         }
     };
 
-    let token = match resolve_token(&file_config.api.auth_token, &cli.data_root) {
-        Ok(token) => token,
-        Err(err) => {
-            eprintln!("wrouter: {err}");
+    // Go daemon: bearer token (generated under the data root when absent).
+    // Go in-proc stand: loopback-only listener with no bearer at all.
+    // Explicit `api.auth_mode` wins; a Go config with no token falls back to
+    // the stand behaviour, native configs keep the token.
+    let api_auth_mode = if file_config.api.auth_mode.is_empty() {
+        if file_config.go_config && file_config.api.auth_token.is_empty() {
+            "loopback".to_string()
+        } else {
+            "token".to_string()
+        }
+    } else {
+        file_config.api.auth_mode.clone()
+    };
+    if api_auth_mode == "loopback" {
+        let addr = match parse_listen(&listen) {
+            Ok(addr) => addr,
+            Err(err) => {
+                eprintln!("wrouter: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let loopback = addr
+            .parse::<std::net::SocketAddr>()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false);
+        if !loopback {
+            eprintln!(
+                "wrouter: api.auth_mode=loopback requires a loopback api.host (got {listen})"
+            );
             return ExitCode::from(2);
+        }
+    } else if api_auth_mode != "token" {
+        eprintln!(
+            "wrouter: invalid api.auth_mode {:?} (want token|loopback)",
+            api_auth_mode
+        );
+        return ExitCode::from(2);
+    }
+    let token = if api_auth_mode == "loopback" {
+        String::new()
+    } else {
+        match resolve_token(&file_config.api.auth_token, &cli.data_root) {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("wrouter: {err}");
+                return ExitCode::from(2);
+            }
         }
     };
     let env_token = std::env::var("WROUTER_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
-    let token_source = if !file_config.api.auth_token.is_empty() {
+    let token_source = if api_auth_mode == "loopback" {
+        "loopback".to_string()
+    } else if !file_config.api.auth_token.is_empty() {
         "config".to_string()
     } else if env_token.is_some() {
         "env".to_string()
@@ -389,6 +447,7 @@ async fn main() -> ExitCode {
             accounts: Some(registry),
             scanner: Some(scanner),
             proxy_auth_mode: auth_mode,
+            api_auth_loopback: api_auth_mode == "loopback",
         },
     );
     let listener = match tokio::net::TcpListener::bind(&listen).await {

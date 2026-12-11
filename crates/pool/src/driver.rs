@@ -25,8 +25,15 @@ pub struct LaneRuntime {
     pub account: Option<String>,
     pub country: Option<String>,
     pub public_ip: Option<String>,
+    /// Cached egress metadata, so a failed replacement can restore the
+    /// last known answer without re-probing the old stack.
+    pub colo: Option<String>,
+    pub endpoint: Option<String>,
     pub generation: u64,
     pub managed: bool,
+    /// The previous identity failed repeatedly; the driver must bind a
+    /// different account instead of pinning `account` again.
+    pub avoid_account: bool,
 }
 
 /// What a successful start/probe learned about the lane's egress.
@@ -53,6 +60,37 @@ pub trait LaneDriver: Send + Sync {
     fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String>;
 
     fn stop(&self, _lane: &LaneRuntime) {}
+
+    /// The identity directory the driver actually bound to `slot`, when the
+    /// driver owns account selection. The manager publishes this as the
+    /// lane's account instead of inventing placeholder ids.
+    fn bound_account(&self, _slot: usize) -> Option<String> {
+        None
+    }
+
+    /// Number of identities the driver can still hand out (Go `/stats`
+    /// `spares`). `None` means the driver has no account reserve of its own.
+    fn spare_accounts(&self) -> Option<usize> {
+        None
+    }
+
+    /// Total registered identities, used to cap `pool.size` to what can
+    /// actually be bound. `None` = accounts are not driver-owned.
+    fn registered_accounts(&self) -> Option<usize> {
+        None
+    }
+
+    /// True when account selection belongs to the driver (WARP identities on
+    /// disk); the manager then never fabricates `acct-NN` placeholders.
+    fn owns_accounts(&self) -> bool {
+        false
+    }
+
+    /// Whether the driver still has a live runtime for this slot. The health
+    /// pass starts a lane that has no runtime and probes one that has.
+    fn lane_running(&self, _slot: usize) -> bool {
+        true
+    }
 }
 
 /// Synthetic driver. Every `start` mints a fresh, unique /64 (so rotate and
@@ -369,8 +407,11 @@ mod tests {
             account: None,
             country: None,
             public_ip: public_ip.map(str::to_string),
+            colo: None,
+            endpoint: None,
             generation: 1,
             managed: true,
+            avoid_account: false,
         }
     }
 

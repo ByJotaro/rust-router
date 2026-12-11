@@ -1,46 +1,43 @@
-# Isolated arouter test stand. Test ports only (docs/PORTS.md).
-# Tokens below are obvious test placeholders, not secrets. Override them for
-# anything reachable beyond loopback, and never reuse them on the live stack.
 listen: 127.0.0.1:19001
 ui_listen: 127.0.0.1:19002
 admin_token: test-only-admin-token
 ui_token: test-only-ui-token
-
-# Optional data-plane keys. The secret is hashed at startup and is never
-# returned by the control plane. An empty list keeps the legacy admin-token
-# and `api_keys` behaviour.
 virtual_keys:
-  - name: demo
-    secret: sk-test-demo
-    models: [mock-text]
-    requests_per_day: 1000
+- name: demo
+  secret: sk-test-demo
+  models:
+  - mock-text
+  requests_per_day: 1000
 control:
-  # Replay identical non-stream requests with the same X-Request-ID (or body
-  # hash) for 60 seconds. Zero disables idempotency.
   idempotency_ttl_seconds: 60
 mock: true
 mock_listen: 127.0.0.1:19100
 data_root: .run/docs-arouter
-
-# The embedded mock provider is a local fake upstream. The model names select
-# the relay cases (tool calls, split deltas, empty/reasoning turns, redirects).
 providers:
-  - name: mock
-    base_url: http://127.0.0.1:19100/v1
-    api_keys: []
-    models:
-      - mock
-      - mock-tools
-      - mock-split
-      - mock-invent
-      - mock-text
-      - mock-reasoning
-      - mock-empty
-      - mock-redirect
-
-# USD per one million tokens, keyed by provider name. The ledger stores whole
-# cents; a provider without a row keeps cost_cents at zero.
+- name: mock
+  base_url: http://127.0.0.1:19100/v1
+  api_keys: []
+  models:
+  - mock
+  - mock-tools
+  - mock-split
+  - mock-invent
+  - mock-text
+  - mock-reasoning
+  - mock-empty
+  - mock-redirect
+- name: smoke
+  base_url: http://127.0.0.1:19100/v1
+  models:
+  - mock-text
+  api_keys: []
+  transport: direct
+  auth_mode: public
+  responses_api: false
+  responses_models: []
+  disabled_models: []
+  model_reasoning: {}
 prices:
   mock:
     cost_per_1m_in: 0.15
-    cost_per_1m_out: 0.60
+    cost_per_1m_out: 0.6

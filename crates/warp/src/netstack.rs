@@ -25,13 +25,13 @@ use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer, State as TcpState}
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::PollSender;
 use tracing::{debug, trace, warn};
 
 use crate::account::Identity;
+use crate::transport::PacketTransport;
 
 const MAX_DNS_CACHE_ENTRIES: usize = 256;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
@@ -456,7 +456,7 @@ impl Device for QueueDevice {
 pub(crate) fn spawn(
     identity: &Identity,
     tunn: Tunn,
-    udp: UdpSocket,
+    transport: PacketTransport,
     mtu: usize,
     tcp_buffer: usize,
     dial_timeout: Duration,
@@ -484,7 +484,7 @@ pub(crate) fn spawn(
             v4,
             v6,
             tunn,
-            udp,
+            transport,
             mtu,
             tcp_buffer,
             dial_timeout,
@@ -502,12 +502,19 @@ pub(crate) fn spawn(
     Ok((handle, task))
 }
 
+async fn send_datagram(transport: &mut PacketTransport, packet: &[u8]) -> io::Result<()> {
+    transport
+        .send(packet)
+        .await
+        .map_err(|e| io::Error::other(format!("warp transport send: {e}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stack(
     v4: Ipv4Addr,
     v6: Option<Ipv6Addr>,
     mut tunn: Tunn,
-    udp: UdpSocket,
+    mut transport: PacketTransport,
     mtu: usize,
     tcp_buffer: usize,
     dial_timeout: Duration,
@@ -643,10 +650,10 @@ async fn run_stack(
                 }
             }
             _ = wake_rx.recv() => {}
-            recv = udp.recv(&mut udp_buf) => {
+            recv = transport.recv(&mut udp_buf) => {
                 match recv {
                     Ok(n) => {
-                        let src_ip = udp.peer_addr().ok().map(|a| a.ip());
+                        let src_ip = transport.last_source();
                         match tunn.decapsulate(src_ip, &udp_buf[..n], &mut dst) {
                             TunnResult::WriteToTunnelV4(packet, src) => {
                                 trace!(%src, len = packet.len(), "tunnel v4 ingress");
@@ -658,7 +665,7 @@ async fn run_stack(
                             }
                             TunnResult::WriteToNetwork(packet) => {
                                 let n = packet.len();
-                                udp.send(packet).await?;
+                                send_datagram(&mut transport, packet).await?;
                                 trace!(n, "wireguard control egress");
                             }
                             TunnResult::Done => {}
@@ -669,7 +676,7 @@ async fn run_stack(
                             match tunn.decapsulate(None, &[], &mut dst) {
                                 TunnResult::WriteToNetwork(packet) => {
                                     let n = packet.len();
-                                    udp.send(packet).await?;
+                                    send_datagram(&mut transport, packet).await?;
                                     trace!(n, "wireguard queued egress");
                                 }
                                 TunnResult::WriteToTunnelV4(packet, _) => {
@@ -686,7 +693,9 @@ async fn run_stack(
                             }
                         }
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        return Err(io::Error::other(format!("warp transport receive: {e}")));
+                    }
                 }
             }
             _ = tokio::time::sleep(delay) => {}
@@ -699,7 +708,7 @@ async fn run_stack(
             match tunn.encapsulate(&packet, &mut dst) {
                 TunnResult::WriteToNetwork(encrypted) => {
                     let n = encrypted.len();
-                    udp.send(encrypted).await?;
+                    send_datagram(&mut transport, encrypted).await?;
                     trace!(n, ip = packet.len(), "wireguard egress");
                 }
                 TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
@@ -713,7 +722,7 @@ async fn run_stack(
             match tunn.update_timers(&mut dst) {
                 TunnResult::WriteToNetwork(packet) => {
                     let n = packet.len();
-                    udp.send(packet).await?;
+                    send_datagram(&mut transport, packet).await?;
                     trace!(n, "wireguard timer egress");
                 }
                 TunnResult::Done => break,

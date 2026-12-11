@@ -682,6 +682,41 @@ fn stream_parallel_tool_calls_keep_indices() {
 }
 
 #[test]
+fn declared_tool_filter_drops_foreign_calls_in_stream() {
+    use std::collections::HashSet;
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request)
+        .unwrap()
+        .with_allowed_tools(Some(HashSet::from(["alpha".to_string()])));
+    let mut events = event_list(&stream.push(&fixture("stream_parallel_tools.sse")));
+    events.extend(event_list(&stream.finish()));
+    let completed = find(&events, "response.completed");
+    let output = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["name"], "alpha");
+    // The dropped call must not leak as a delta item either.
+    assert!(!events
+        .iter()
+        .any(|(_, event)| { event["item"].get("name").and_then(|v| v.as_str()) == Some("beta") }));
+}
+
+#[test]
+fn declared_tool_filter_with_empty_set_drops_every_call() {
+    use std::collections::HashSet;
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request)
+        .unwrap()
+        .with_allowed_tools(Some(HashSet::new()));
+    let mut events = event_list(&stream.push(&fixture("stream_parallel_tools.sse")));
+    events.extend(event_list(&stream.finish()));
+    let completed = find(&events, "response.completed");
+    assert!(completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn stream_crlf_frames_are_parsed() {
     let sse = String::from_utf8(fixture("stream_text.sse")).unwrap();
     // Git may check the fixture out with CRLF on Windows; normalize first so

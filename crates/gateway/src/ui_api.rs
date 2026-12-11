@@ -24,6 +24,7 @@ use axum::routing::{get, post};
 use axum::Router as AxumRouter;
 use bytes::Bytes;
 use futures_util::stream;
+use futures_util::StreamExt;
 use http_body_util::Full;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
 
+use crate::provider_input::ProviderInput;
 use crate::router::ProviderConfig;
 use crate::server::Gateway;
 
@@ -61,6 +63,14 @@ pub struct PanelSnapshot {
     pub requests: Vec<RequestRow>,
     pub logs: Vec<LogEntry>,
     pub series: Vec<SeriesPoint>,
+    /// Recent normalized egress events (oldest first, like the request tail).
+    pub egress: Vec<EgressEventView>,
+    /// Durable usage totals: 90 days + today.
+    pub usage: UsageSnapshot,
+    /// Cached on-demand healthcheck rows; empty until a `healthcheck` action
+    /// ran. `health_checked_at_ms=0` marks "never checked".
+    pub health: Vec<ChannelHealth>,
+    pub health_checked_at_ms: i64,
     pub settings: SettingsView,
     /// Additive to the panel model: named subsystems this build cannot
     /// report. The panel ignores unknown fields, so this never breaks it.
@@ -152,6 +162,16 @@ pub struct ProviderView {
     pub breaker_failures: u32,
     pub last_err: String,
     pub disabled_models: Vec<String>,
+    /// Live provider settings the detail screen edits. Snapshot values are the
+    /// applied ones, not the last saved YAML: a rejected live apply stays
+    /// visible as a difference.
+    pub auth_mode: String,
+    pub transport: String,
+    pub proxy: String,
+    pub user_agent: String,
+    pub responses_api: bool,
+    pub responses_models: Vec<String>,
+    pub timeout_s: u64,
     pub keys: Vec<ProviderKeyView>,
 }
 
@@ -170,6 +190,18 @@ pub struct ProviderKeyView {
     pub requests: u64,
     pub errors: u64,
     pub last_used_ms: Option<i64>,
+    /// Seconds until the key's cooldown ends; 0 when healthy.
+    pub backoff_secs: i64,
+    /// Consecutive upstream failures recorded by the key-health tracker.
+    pub failures: u32,
+    /// `enabled && no active backoff`. With `health_available=false` this is
+    /// just the config flag, not an observed verdict.
+    pub healthy: bool,
+    /// True after [`record_key_result`] has seen this key in this process.
+    pub health_available: bool,
+    /// Per-key quota in tokens when the runtime knows one. This build has no
+    /// per-key quota source, so it stays `None` (JSON null), never guessed.
+    pub quota: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -221,7 +253,8 @@ pub struct SeriesPoint {
 }
 
 /// One gateway request as the panel's request log sees it (contract 3.2
-/// `request`, mirror of `rr_ui::model::RequestRow`).
+/// `request`, mirror of `rr_ui::model::RequestRow`). The journal fields match
+/// the Go `RequestLogView`; the request-inspector screen renders all of them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RequestRow {
@@ -233,16 +266,162 @@ pub struct RequestRow {
     pub model: String,
     pub requested_model: String,
     pub provider: String,
+    pub account: String,
+    pub connection_id: String,
     pub lane_id: String,
+    pub group64: String,
     pub public_ip: String,
     pub duration_ms: u64,
+    pub waited_ms: i64,
+    pub attempts: i64,
+    pub retry_ms: i64,
     pub prompt: u64,
     pub completion: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub compressed: u64,
+    pub cost_cents: i64,
     pub status: String,
     pub http_status: u16,
     pub error: String,
+    pub proxy: String,
     pub method: String,
     pub path: String,
+    pub combo_name: String,
+    pub combo_step_id: String,
+    pub combo_path: Vec<String>,
+}
+
+/// One normalized egress/proxy event (Go `ProxiesLogView` plus the fields the
+/// Rust event journal carries).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EgressEventView {
+    pub id: i64,
+    pub ts: String,
+    pub ts_ms: i64,
+    pub kind: String,
+    pub proxy: String,
+    pub ip: String,
+    pub provider: String,
+    pub status: i64,
+    pub ok: bool,
+    pub message: String,
+    /// `None` when the producer did not measure a latency; never invented.
+    pub latency_ms: Option<i64>,
+}
+
+/// Usage counters shared by the snapshot and the analytics actions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageTotals {
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub compressed: i64,
+    pub cost_cents: i64,
+}
+
+impl UsageTotals {
+    fn from_day(row: &rr_store::UsageDayRow) -> Self {
+        Self {
+            requests: row.requests,
+            errors: row.errors,
+            prompt: row.prompt_tokens,
+            completion: row.completion_tokens,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            reasoning: row.reasoning,
+            compressed: row.compressed,
+            cost_cents: row.cost_cents,
+        }
+    }
+}
+
+/// The "usage light" block every snapshot carries: a 90-day total plus
+/// today's row, both read from the durable rollup. `available=false` means no
+/// SQLite ledger is attached (the zeros are not a measured quiet day).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSnapshot {
+    pub available: bool,
+    pub totals_90d: UsageTotals,
+    pub today: UsageTotals,
+}
+
+/// One day in the daily-usage series (Go `DailyPointView`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyUsagePoint {
+    pub day: String,
+    pub requests: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+/// Go `DailyUsageView` wire shape for the `daily_usage` action.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyUsageView {
+    /// True when a SQLite rollup answered the query.
+    pub available: bool,
+    /// Number of active days in the returned series.
+    pub days: u32,
+    pub requests: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+    pub series: Vec<DailyUsagePoint>,
+}
+
+/// One channel's on-demand health result (Go `ChannelHealth`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelHealth {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub channel_type: String,
+    pub endpoint: String,
+    /// `direct` | `static` | `pool`.
+    pub route: String,
+    /// True when the route's transport exists in this process.
+    pub transport_ready: bool,
+    pub latency_ms: i64,
+    pub http: u16,
+    pub ok: bool,
+    pub last_err: String,
+}
+
+/// Key health as tracked from request outcomes. Wiring request results into
+/// `record_key_result` is the router's caller's job (see report); the state
+/// itself is honest: `available=false` means nothing was recorded yet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyHealthView {
+    pub provider: String,
+    pub key_id: String,
+    pub available: bool,
+    pub healthy: bool,
+    pub backoff_secs: i64,
+    pub backoff_level: u32,
+    pub failures: u32,
+    pub requests: u64,
+    pub errors: u64,
+    pub last_status: u16,
+    pub last_error: String,
+    pub last_result_ms: i64,
 }
 
 /// Daemon status frame (contract 3.3, mirror of `rr_ui::model::UiStatus`).
@@ -531,21 +710,131 @@ pub enum UiAction {
         requests_per_day: i64,
         no_log: bool,
     },
-    UpsertProvider {
-        name: String,
-        base_url: String,
-        #[serde(default)]
-        models: Vec<String>,
-        #[serde(default)]
-        api_keys: Vec<String>,
-        #[serde(default)]
-        transport: String,
-        #[serde(default)]
-        proxy: Option<String>,
-    },
+    UpsertProvider(crate::provider_input::ProviderInput),
     DeleteProvider {
         name: String,
     },
+    /// Pull the provider's model catalog from upstream and union it with the
+    /// local list (Go `SyncModels`). `prune` keeps only upstream ids plus
+    /// disabled entries.
+    #[serde(alias = "model_sync")]
+    SyncProviderModels {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        prune: bool,
+    },
+    /// One bounded chat completion through the live router.
+    ModelTest {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        max_tokens: u32,
+    },
+    /// Add/remove one model from `disabled_models` and persist it.
+    #[serde(alias = "set_model_disabled")]
+    SetModelEnabled {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        /// Our provisional spelling: `disabled=true` disables the model.
+        #[serde(default)]
+        disabled: Option<bool>,
+    },
+    /// Replace one model's reasoning effort; `effort: ""` removes it.
+    SetModelReasoning {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        effort: String,
+    },
+    /// Redacted YAML of the original config file.
+    ConfigGet,
+    /// Merge a redacted YAML edit into the original config file.
+    #[serde(rename = "save_config", alias = "config_save")]
+    ConfigSave {
+        #[serde(default)]
+        config: String,
+    },
+    /// The Go GUI is truthful here: the daemon does not hot-reload globals.
+    ReloadConfig,
+    /// Probe one pool key with a minimal chat through a provider-pinned router.
+    TestKey {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+        #[serde(default)]
+        model: String,
+    },
+    /// Enable/disable one virtual key without deleting it.
+    SetKeyEnabled {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// Redraw one pool lane (`proxy` is the lane id); empty redraws all.
+    RedrawLane {
+        #[serde(default)]
+        proxy: String,
+    },
+    ComboList,
+    ComboSave {
+        #[serde(default)]
+        combo: crate::combos::ComboView,
+        /// Flattened editor form: accepted when `combo` is absent.
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        steps: Vec<rr_store::ComboStep>,
+    },
+    ComboDelete {
+        #[serde(default)]
+        id: String,
+    },
+    ComboTest {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        steps: Vec<rr_store::ComboStep>,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        max_tokens: u32,
+        #[serde(default = "default_stop_on_error")]
+        stop_on_error: bool,
+    },
+    BypassCatalog,
+    BypassState,
+    BypassRun {
+        #[serde(default)]
+        fresh: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        all_params: bool,
+    },
+    BypassApply {
+        #[serde(default)]
+        id: String,
+    },
+    BypassReset,
     /// Append API keys to a provider pool. `keys` accepts the panel's raw
     /// text too: entries may hold newlines or commas and are split, trimmed
     /// and deduplicated before they reach the config.
@@ -573,7 +862,75 @@ pub enum UiAction {
         #[serde(default)]
         key_id: String,
     },
-    ClearLogs,
+    /// Paginated/filtered journal read. `since` accepts RFC3339, a bare
+    /// `YYYY-MM-DD`, or unix seconds/ms.
+    QueryRequests {
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        since: String,
+        #[serde(default)]
+        q: String,
+    },
+    /// One full journal row for the inspector.
+    RequestDetail {
+        #[serde(default)]
+        id: i64,
+    },
+    /// Serialize the request or egress journal as CSV/JSON.
+    ExportLogs {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        format: String,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        since: String,
+        #[serde(default)]
+        q: String,
+    },
+    /// Recent normalized egress events.
+    QueryEgress {
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        since: String,
+    },
+    /// Per-model/provider/day analytics over 90 or 365 days.
+    UsageAnalytics {
+        #[serde(default)]
+        days: u32,
+    },
+    DailyUsage {
+        #[serde(default)]
+        days: u32,
+    },
+    /// Probe one provider (or sweep all) with a bounded GET /models.
+    Healthcheck {
+        #[serde(default)]
+        provider: String,
+    },
+    /// Clear a journal. Empty `kind` is the legacy log-ring clear; `request`
+    /// and `proxies` clear the durable journals.
+    ClearLogs {
+        #[serde(default)]
+        kind: String,
+    },
+}
+
+fn default_stop_on_error() -> bool {
+    true
 }
 
 impl UiAction {
@@ -586,12 +943,50 @@ impl UiAction {
             Self::RevokeKey { .. } => "revoke_key",
             Self::SetKeyQuota { .. } => "set_key_quota",
             Self::CreateKey { .. } => "create_key",
-            Self::UpsertProvider { .. } => "upsert_provider",
+            Self::UpsertProvider(_) => "upsert_provider",
             Self::DeleteProvider { .. } => "delete_provider",
+            Self::SyncProviderModels { .. } => "sync_provider_models",
+            Self::ModelTest { .. } => "model_test",
+            Self::SetModelEnabled { .. } => "set_model_enabled",
+            Self::SetModelReasoning { .. } => "set_model_reasoning",
+            Self::ConfigGet => "config_get",
+            Self::ConfigSave { .. } => "save_config",
+            Self::ReloadConfig => "reload_config",
+            Self::TestKey { .. } => "test_key",
+            Self::SetKeyEnabled { .. } => "set_key_enabled",
+            Self::RedrawLane { .. } => "redraw_lane",
+            Self::ComboList => "combo_list",
+            Self::ComboSave { .. } => "combo_save",
+            Self::ComboDelete { .. } => "combo_delete",
+            Self::ComboTest { .. } => "combo_test",
+            Self::BypassCatalog => "bypass_catalog",
+            Self::BypassState => "bypass_state",
+            Self::BypassRun { .. } => "bypass_run",
+            Self::BypassApply { .. } => "bypass_apply",
+            Self::BypassReset => "bypass_reset",
             Self::AddProviderKeys { .. } => "add_provider_keys",
             Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
             Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
-            Self::ClearLogs => "clear_logs",
+            Self::QueryRequests { .. } => "query_requests",
+            Self::RequestDetail { .. } => "request_detail",
+            Self::ExportLogs { .. } => "export_logs",
+            Self::QueryEgress { .. } => "query_egress",
+            Self::UsageAnalytics { .. } => "usage_analytics",
+            Self::DailyUsage { .. } => "daily_usage",
+            Self::Healthcheck { .. } => "healthcheck",
+            Self::ClearLogs { .. } => "clear_logs",
+        }
+    }
+
+    /// Full struct update for tests that only exercise the nested `combo`.
+    #[cfg(test)]
+    pub(crate) fn combo_save(combo: crate::combos::ComboView) -> Self {
+        Self::ComboSave {
+            combo,
+            id: String::new(),
+            name: String::new(),
+            model: String::new(),
+            steps: Vec::new(),
         }
     }
 }
@@ -605,6 +1000,11 @@ pub struct ActionResult {
     pub secret: String,
     #[serde(default)]
     pub key_id: String,
+    /// Action-specific payload: query rows, export content, analytics, health
+    /// rows. `null` for actions that only report success. Additive: old
+    /// clients that ignore unknown JSON fields keep working unchanged.
+    #[serde(default)]
+    pub data: serde_json::Value,
 }
 
 impl ActionResult {
@@ -614,6 +1014,7 @@ impl ActionResult {
             message: message.into(),
             secret: String::new(),
             key_id: String::new(),
+            data: serde_json::Value::Null,
         }
     }
 
@@ -623,7 +1024,14 @@ impl ActionResult {
             message: message.into(),
             secret: String::new(),
             key_id: String::new(),
+            data: serde_json::Value::Null,
         }
+    }
+
+    /// Attach the action's structured payload to a result.
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = data;
+        self
     }
 }
 
@@ -632,6 +1040,466 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Provider-key health tracker
+// ---------------------------------------------------------------------------
+
+/// First cooldown after a 401/429 without `Retry-After`, then doubled per
+/// consecutive failure up to the cap (Go pool defaults).
+const KEY_BACKOFF_BASE_SECS: i64 = 60;
+const KEY_BACKOFF_MAX_SECS: i64 = 3600;
+/// 5xx answers disable a key only after this many consecutive failures.
+const KEY_DISABLE_AFTER: u32 = 3;
+const KEY_5XX_COOLDOWN_SECS: i64 = 60;
+
+#[derive(Clone, Debug, Default)]
+struct KeyHealthEntry {
+    failures: u32,
+    backoff_level: u32,
+    backoff_until_ms: i64,
+    requests: u64,
+    errors: u64,
+    last_status: u16,
+    last_error: String,
+    last_result_ms: i64,
+}
+
+/// Process-global key-health book. Router selection is intentionally NOT
+/// changed here: the data plane calls [`record_key_result`] after an upstream
+/// answer, and the panel reads the state through the snapshot/actions.
+static KEY_HEALTH: Mutex<Option<HashMap<String, KeyHealthEntry>>> = Mutex::new(None);
+
+fn key_health_key(provider: &str, key_id: &str) -> String {
+    format!("{provider}\u{1f}{key_id}")
+}
+
+fn retry_after_secs(raw: &str) -> Option<i64> {
+    let secs = raw.trim().parse::<i64>().ok()?;
+    Some(secs.clamp(0, KEY_BACKOFF_MAX_SECS))
+}
+
+fn key_error_text(status: u16) -> String {
+    match status {
+        401 => "unauthorized".into(),
+        429 => "rate limited".into(),
+        s if s >= 500 => format!("upstream {s}"),
+        s => format!("HTTP {s}"),
+    }
+}
+
+/// Record one upstream outcome for a provider key. `key` is the raw secret
+/// (only its hash is retained). 401/429 apply exponential backoff (or the
+/// upstream `Retry-After` seconds when present); 5xx disables the key after
+/// three consecutive failures; any 2xx clears failures and backoff; other 4xx
+/// answers are request problems and do not penalise the key (Go parity).
+pub fn record_key_result(provider: &str, key: &str, status: u16, retry_after: Option<&str>) {
+    record_key_result_at(provider, key, status, retry_after, now_ms());
+}
+
+/// Deterministic variant used by tests and offline replays.
+pub fn record_key_result_at(
+    provider: &str,
+    key: &str,
+    status: u16,
+    retry_after: Option<&str>,
+    now: i64,
+) {
+    let provider = provider.trim();
+    if provider.is_empty() || key.is_empty() {
+        return;
+    }
+    let key_id = provider_key_id(key);
+    let mut guard = lock(&KEY_HEALTH);
+    let map = guard.get_or_insert_with(HashMap::new);
+    let entry = map.entry(key_health_key(provider, &key_id)).or_default();
+    entry.requests = entry.requests.saturating_add(1);
+    entry.last_status = status;
+    entry.last_result_ms = now;
+    if (200..300).contains(&status) {
+        entry.failures = 0;
+        entry.backoff_level = 0;
+        entry.backoff_until_ms = 0;
+        entry.last_error.clear();
+        return;
+    }
+    entry.errors = entry.errors.saturating_add(1);
+    entry.last_error = key_error_text(status);
+    if status == 401 || status == 429 {
+        entry.failures = entry.failures.saturating_add(1);
+        entry.backoff_level = entry.backoff_level.saturating_add(1);
+        let secs = retry_after.and_then(retry_after_secs).unwrap_or_else(|| {
+            let shift = entry.backoff_level.saturating_sub(1).min(6);
+            (KEY_BACKOFF_BASE_SECS.saturating_mul(1i64 << shift)).min(KEY_BACKOFF_MAX_SECS)
+        });
+        entry.backoff_until_ms = now.saturating_add(secs.saturating_mul(1000));
+    } else if status >= 500 && entry.failures.saturating_add(1) >= KEY_DISABLE_AFTER {
+        entry.failures = entry.failures.saturating_add(1);
+        entry.backoff_until_ms = now.saturating_add(KEY_5XX_COOLDOWN_SECS * 1000);
+    } else if status >= 500 {
+        entry.failures = entry.failures.saturating_add(1);
+    }
+}
+
+/// Current state for one key id (`ProviderKeyView::id`, the secret hash).
+pub fn key_health_state(provider: &str, key_id: &str) -> Option<KeyHealthView> {
+    key_health_state_at(provider, key_id, now_ms())
+}
+
+pub fn key_health_state_at(provider: &str, key_id: &str, now: i64) -> Option<KeyHealthView> {
+    let guard = lock(&KEY_HEALTH);
+    let entry = guard
+        .as_ref()
+        .and_then(|map| map.get(&key_health_key(provider.trim(), key_id.trim())))?;
+    let active = now < entry.backoff_until_ms;
+    let backoff_secs = if active {
+        ((entry.backoff_until_ms - now) + 999) / 1000
+    } else {
+        0
+    };
+    Some(KeyHealthView {
+        provider: provider.trim().to_string(),
+        key_id: key_id.trim().to_string(),
+        available: true,
+        healthy: !active,
+        backoff_secs,
+        backoff_level: if active { entry.backoff_level } else { 0 },
+        failures: if active { entry.failures } else { 0 },
+        requests: entry.requests,
+        errors: entry.errors,
+        last_status: entry.last_status,
+        last_error: entry.last_error.clone(),
+        last_result_ms: entry.last_result_ms,
+    })
+}
+
+/// All tracked keys for one provider (sorted by key id for stable output).
+pub fn key_health_rows(provider: &str) -> Vec<KeyHealthView> {
+    let provider = provider.trim();
+    let ids: Vec<String> = {
+        let guard = lock(&KEY_HEALTH);
+        guard
+            .as_ref()
+            .map(|map| {
+                map.keys()
+                    .filter_map(|key| {
+                        key.split_once('\u{1f}')
+                            .filter(|(p, _)| *p == provider)
+                            .map(|(_, id)| id.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut rows: Vec<KeyHealthView> = ids
+        .into_iter()
+        .filter_map(|id| key_health_state(provider, &id))
+        .collect();
+    rows.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+    rows
+}
+
+/// Drop all tracked key state (tests and an explicit operator reset).
+pub fn reset_key_health() {
+    *lock(&KEY_HEALTH) = None;
+}
+
+// ---------------------------------------------------------------------------
+// Egress event journal + on-demand health cache
+// ---------------------------------------------------------------------------
+
+/// One egress/proxy outcome to append to the durable event journal. The router
+/// and pool call [`Gateway::record_egress_event`] when a lane is used, rotated
+/// or refused; the panel reads the normalized rows back through the snapshot
+/// and `query_egress`.
+#[derive(Clone, Debug, Default)]
+pub struct NewEgressEvent {
+    pub kind: String,
+    pub proxy: String,
+    pub ip: String,
+    pub provider: String,
+    /// HTTP/transport status when one exists; 0 when the event is not an
+    /// HTTP answer.
+    pub status: i64,
+    pub ok: Option<bool>,
+    pub message: String,
+    pub latency_ms: Option<i64>,
+}
+
+impl Gateway {
+    pub fn record_egress_event(&self, event: NewEgressEvent) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut data = serde_json::Map::new();
+        data.insert("proxy".into(), json!(event.proxy));
+        data.insert("ip".into(), json!(event.ip));
+        data.insert("provider".into(), json!(event.provider));
+        data.insert("status".into(), json!(event.status));
+        if let Some(ok) = event.ok {
+            data.insert("ok".into(), json!(ok));
+        }
+        data.insert("message".into(), json!(event.message));
+        if let Some(latency) = event.latency_ms {
+            data.insert("latency_ms".into(), json!(latency));
+        }
+        store.event(rr_store::NewEvent {
+            source: "proxy".into(),
+            kind: if event.kind.trim().is_empty() {
+                "proxy_event".into()
+            } else {
+                event.kind
+            },
+            lane_id: event.ip,
+            data: serde_json::Value::Object(data),
+            ..Default::default()
+        });
+    }
+}
+
+const HEALTH_TTL: Duration = Duration::from_secs(30);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+const HEALTH_CONCURRENCY: usize = 4;
+
+#[derive(Clone, Debug)]
+struct CachedHealth {
+    at: Instant,
+    checked_at_ms: i64,
+    row: ChannelHealth,
+}
+
+/// Health rows keyed by `provider name + base_url`, so a config edit starts a
+/// fresh row. The cache is process-global like the Go GUI's `healthCache`.
+static HEALTH_CACHE: Mutex<Option<HashMap<String, CachedHealth>>> = Mutex::new(None);
+/// One sweep at a time: a second tab/action never multiplies upstream probes.
+static HEALTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn health_cache_key(name: &str, base_url: &str) -> String {
+    format!("{name}\u{1f}{base_url}")
+}
+
+impl Gateway {
+    fn health_route(&self, provider: &ProviderConfig) -> (&'static str, bool) {
+        if provider.uses_gate() {
+            if self.pool.is_some() {
+                ("pool", true)
+            } else if provider.proxy.is_some() {
+                ("static", true)
+            } else {
+                ("pool", false)
+            }
+        } else if provider.proxy.is_some() {
+            ("static", true)
+        } else {
+            ("direct", true)
+        }
+    }
+
+    /// Cached health rows for the currently configured providers. Never
+    /// probes: a snapshot costs no network. `checked_at_ms` is the newest
+    /// cache timestamp, 0 when no check has run.
+    fn cached_health_rows(&self) -> (Vec<ChannelHealth>, i64) {
+        let mut out = Vec::new();
+        let mut newest = 0i64;
+        {
+            let guard = lock(&HEALTH_CACHE);
+            let Some(cache) = guard.as_ref() else {
+                return (out, newest);
+            };
+            for provider in self.router.provider_snapshots() {
+                let key = health_cache_key(&provider.name, &provider.base_url);
+                if let Some(hit) = cache.get(&key) {
+                    newest = newest.max(hit.checked_at_ms);
+                    out.push(hit.row.clone());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        (out, newest)
+    }
+
+    /// Probe `provider` or sweep every configured provider. Results are
+    /// cached for 30 s; a provider-scoped call only refreshes that row.
+    /// Returns `(rows, all_from_cache)`.
+    pub async fn healthcheck(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<(Vec<ChannelHealth>, bool), String> {
+        let selected: Vec<(String, ProviderConfig)> =
+            match provider.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(name) => {
+                    let cfg = self
+                        .router
+                        .provider(name)
+                        .ok_or_else(|| format!("unknown provider {name:?}"))?;
+                    vec![(cfg.name.clone(), cfg)]
+                }
+                None => self
+                    .router
+                    .provider_snapshots()
+                    .into_iter()
+                    .filter_map(|snapshot| {
+                        let cfg = self.router.provider(&snapshot.name)?;
+                        Some((cfg.name.clone(), cfg))
+                    })
+                    .collect(),
+            };
+        if selected.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        let _guard = HEALTH_LOCK.lock().await;
+        let now = Instant::now();
+        let mut rows: Vec<ChannelHealth> = Vec::with_capacity(selected.len());
+        let mut stale: Vec<(String, ProviderConfig, String)> = Vec::new();
+        {
+            let cache = lock(&HEALTH_CACHE);
+            for (name, cfg) in &selected {
+                let key = health_cache_key(name, &cfg.base_url);
+                match cache.as_ref().and_then(|map| map.get(&key)) {
+                    Some(hit) if now.duration_since(hit.at) < HEALTH_TTL => {
+                        rows.push(hit.row.clone())
+                    }
+                    _ => stale.push((name.clone(), cfg.clone(), key)),
+                }
+            }
+        }
+        let all_cached = stale.is_empty();
+        if !stale.is_empty() {
+            let probes = stream::iter(stale.into_iter().map(|(name, cfg, key)| async move {
+                let row = self.probe_provider_health(&name, &cfg).await;
+                (key, row)
+            }));
+            let results: Vec<(String, ChannelHealth)> =
+                probes.buffer_unordered(HEALTH_CONCURRENCY).collect().await;
+            let mut cache = lock(&HEALTH_CACHE);
+            let map = cache.get_or_insert_with(HashMap::new);
+            let checked_at = now_ms();
+            for (key, row) in results {
+                rows.push(row.clone());
+                map.insert(
+                    key,
+                    CachedHealth {
+                        at: Instant::now(),
+                        checked_at_ms: checked_at,
+                        row,
+                    },
+                );
+            }
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((rows, all_cached))
+    }
+
+    async fn probe_provider_health(&self, name: &str, provider: &ProviderConfig) -> ChannelHealth {
+        let (route, ready) = self.health_route(provider);
+        let mut row = ChannelHealth {
+            name: name.to_string(),
+            channel_type: "provider".into(),
+            endpoint: provider.base_url.clone(),
+            route: route.into(),
+            transport_ready: ready,
+            ..Default::default()
+        };
+        let base = provider.base_url.trim_end_matches('/');
+        let started = Instant::now();
+        let status = match self.probe_get(&format!("{base}/models"), provider).await {
+            Ok(status) => Some(status),
+            Err(_) => {
+                // Network-level failure: the bare base is the Go fallback. An
+                // HTTP answer from /models is never retried on `/`.
+                self.probe_get(base, provider).await.ok()
+            }
+        };
+        row.latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        match status {
+            Some(status) => {
+                row.http = status;
+                row.ok = status < 400;
+                if !row.ok {
+                    row.last_err = format!("HTTP {status}");
+                }
+            }
+            None => row.last_err = format!("{name}: transport error/timeout"),
+        }
+        row
+    }
+
+    async fn probe_get(&self, url: &str, provider: &ProviderConfig) -> Result<u16, String> {
+        let uri = url
+            .parse::<http::Uri>()
+            .map_err(|e| format!("invalid probe url {url}: {e}"))?;
+        let mut builder = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(uri)
+            .header(ACCEPT, "application/json")
+            .header("user-agent", "ai-router-gui/health");
+        if provider.auth_mode.eq_ignore_ascii_case("public") {
+            builder = builder.header(AUTHORIZATION, "Bearer public");
+        } else if !provider.auth_mode.eq_ignore_ascii_case("none") {
+            if let Some(key) = provider.api_keys.first() {
+                builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
+            }
+        }
+        let req = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| format!("build probe: {e}"))?;
+        match tokio::time::timeout(HEALTH_TIMEOUT, self.client.request(req)).await {
+            Ok(Ok(resp)) => Ok(resp.status().as_u16()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("probe timed out".into()),
+        }
+    }
+}
+
+/// Normalize one stored event row into the panel's egress shape. Missing
+/// fields stay empty/null; nothing is inferred beyond `ok=false` when neither
+/// `ok` nor a status was recorded.
+pub fn egress_event_view(row: rr_store::EventRow) -> EgressEventView {
+    fn text(data: &serde_json::Value, keys: &[&str]) -> String {
+        keys.iter()
+            .find_map(|key| data.get(*key).and_then(serde_json::Value::as_str))
+            .unwrap_or_default()
+            .to_string()
+    }
+    let status = row
+        .data
+        .get("status")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            row.data
+                .get("http_status")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .unwrap_or(0);
+    let ok = row
+        .data
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    EgressEventView {
+        id: row.id,
+        ts_ms: rr_store::clock::unix_ms_from_ts(&row.ts).unwrap_or(0),
+        ts: row.ts,
+        kind: row.kind,
+        proxy: text(&row.data, &["proxy", "proxy_url", "channel"]),
+        ip: {
+            let ip = text(&row.data, &["ip", "public_ip", "virtual_ip"]);
+            if ip.is_empty() {
+                row.lane_id
+            } else {
+                ip
+            }
+        },
+        provider: text(&row.data, &["provider"]),
+        status,
+        ok,
+        message: text(&row.data, &["message", "error", "action"]),
+        latency_ms: row
+            .data
+            .get("latency_ms")
+            .and_then(serde_json::Value::as_i64),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,26 +1884,31 @@ async fn actions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
                         "rotate_pool", "redraw_pool", "reload_book", "test_provider",
                         "revoke_key", "set_key_quota", "create_key", "upsert_provider",
                         "delete_provider", "add_provider_keys", "set_provider_key_enabled",
-                        "set_provider_key_default", "clear_logs"
+                        "set_provider_key_default", "query_requests", "request_detail",
+                        "export_logs", "query_egress", "usage_analytics", "daily_usage",
+                        "healthcheck", "clear_logs"
                     ],
                 }),
             )
         }
     };
+    // Probes report the upstream verdict as data: a 500 from the provider is
+    // still a completed probe and must stay HTTP 200 for the panel.
+    let probe = matches!(
+        &action,
+        UiAction::Healthcheck { .. }
+            | UiAction::ModelTest { .. }
+            | UiAction::TestKey { .. }
+            | UiAction::ComboTest { .. }
+            | UiAction::TestProvider { .. }
+    );
     let result = gw.run_action(action).await;
-    // A known action with no backend is not a silent success: answer 400
-    // with an ActionResult the panel renders as a failure. A provider probe
-    // that reached upstream and reported a bad status stays a 200 result.
-    let status = if result.ok {
+    // A failed mutation/read is a rejected action: 400 with the ActionResult
+    // the panel renders. Validation failures must not look like success.
+    let status = if result.ok || probe {
         StatusCode::OK
-    } else if result.message.starts_with("unknown ")
-        || result.message.contains(" unavailable:")
-        || result.message.contains("not applied:")
-        || result.message.contains("not deleted:")
-    {
-        StatusCode::BAD_REQUEST
     } else {
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     };
     json_response(status, &result)
 }
@@ -1544,16 +2417,31 @@ impl Gateway {
             },
             requested_model: requested_model.to_string(),
             provider: provider.to_string(),
+            account: String::new(),
+            connection_id: String::new(),
             lane_id: String::new(),
+            group64: String::new(),
             public_ip: String::new(),
             duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
+            waited_ms: 0,
+            attempts: 0,
+            retry_ms: 0,
             prompt: usage.prompt_tokens.max(0) as u64,
             completion: usage.completion_tokens.max(0) as u64,
+            cache_read: usage.cache_read.max(0) as u64,
+            cache_write: usage.cache_write.max(0) as u64,
+            reasoning: usage.reasoning.max(0) as u64,
+            compressed: usage.compressed.max(0) as u64,
+            cost_cents: 0,
             status: if ok { "ok".into() } else { "error".into() },
             http_status,
             error: error.to_string(),
+            proxy: String::new(),
             method: "POST".into(),
             path: path.to_string(),
+            combo_name: String::new(),
+            combo_step_id: String::new(),
+            combo_path: Vec::new(),
         }));
         if let Some(store) = &self.store {
             if let Some(day) = store.usage_days(1).pop() {
@@ -1657,6 +2545,25 @@ impl Gateway {
                     .or_insert_with(|| row.error.clone());
             }
         }
+        // Durable side blocks: egress events, usage light, cached health.
+        let (egress, egress_error): (Vec<EgressEventView>, Option<String>) = match &self.store {
+            Some(store) => match store.egress_events(REQUEST_HISTORY_LIMIT, None) {
+                Ok(rows) => (rows.into_iter().map(egress_event_view).collect(), None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            },
+            None => (Vec::new(), None),
+        };
+        let mut usage = UsageSnapshot::default();
+        if let Some(store) = &self.store {
+            usage.available = true;
+            if let Some(totals) = store.usage_totals(90) {
+                usage.totals_90d = UsageTotals::from_day(&totals);
+            }
+            if let Some(today) = store.usage_days(1).last() {
+                usage.today = UsageTotals::from_day(today);
+            }
+        }
+        let (health, health_checked_at_ms) = self.cached_health_rows();
         let providers = self
             .router
             .provider_snapshots()
@@ -1671,6 +2578,7 @@ impl Gateway {
                         let default = key_entry.is_some_and(|entry| {
                             !entry.default_key.is_empty() && entry.default_key == id
                         });
+                        let health = key_health_state(&p.name, &id);
                         ProviderKeyView {
                             id,
                             masked: k.masked,
@@ -1680,11 +2588,18 @@ impl Gateway {
                             requests: k.requests,
                             errors: k.errors,
                             last_used_ms: k.last_used_ms,
+                            backoff_secs: health.as_ref().map(|h| h.backoff_secs).unwrap_or(0),
+                            failures: health.as_ref().map(|h| h.failures).unwrap_or(0),
+                            healthy: k.enabled
+                                && health.as_ref().map(|h| h.healthy).unwrap_or(true),
+                            health_available: health.is_some(),
+                            quota: None,
                         }
                     })
                     .collect();
                 if let Some(entry) = key_entry {
                     for (id, secret) in &entry.disabled {
+                        let health = key_health_state(&p.name, id);
                         keys.push(ProviderKeyView {
                             id: id.clone(),
                             masked: mask(secret),
@@ -1694,11 +2609,16 @@ impl Gateway {
                             requests: 0,
                             errors: 0,
                             last_used_ms: None,
+                            backoff_secs: health.as_ref().map(|h| h.backoff_secs).unwrap_or(0),
+                            failures: health.as_ref().map(|h| h.failures).unwrap_or(0),
+                            healthy: false,
+                            health_available: health.is_some(),
+                            quota: None,
                         });
                     }
                 }
                 let keys_total = keys.len();
-                let keys_healthy = keys.iter().filter(|k| k.enabled).count();
+                let keys_healthy = keys.iter().filter(|k| k.healthy).count();
                 let persisted = usage_by_provider.get(&p.name);
                 let requests = persisted
                     .map(|r| r.requests.max(0) as u64)
@@ -1725,6 +2645,28 @@ impl Gateway {
                     .as_ref()
                     .map(|c| c.disabled_models.clone())
                     .unwrap_or_default();
+                let auth_mode = cfg
+                    .as_ref()
+                    .map(|c| c.auth_mode.clone())
+                    .unwrap_or_default();
+                let transport = cfg
+                    .as_ref()
+                    .map(|c| c.transport.clone())
+                    .unwrap_or_default();
+                let proxy = cfg
+                    .as_ref()
+                    .and_then(|c| c.proxy.clone())
+                    .unwrap_or_default();
+                let user_agent = cfg
+                    .as_ref()
+                    .map(|c| c.user_agent.clone())
+                    .unwrap_or_default();
+                let responses_api = cfg.as_ref().is_some_and(|c| c.responses_api);
+                let responses_models = cfg
+                    .as_ref()
+                    .map(|c| c.responses_models.clone())
+                    .unwrap_or_default();
+                let timeout_s = cfg.as_ref().map(|c| c.timeout_s).unwrap_or(0);
                 let (breaker, breaker_until_s, breaker_failures, breaker_last_err) =
                     self.breaker_view(&p.name);
                 let last_err = if breaker_last_err.is_empty() {
@@ -1752,6 +2694,13 @@ impl Gateway {
                     breaker_failures,
                     last_err,
                     disabled_models,
+                    auth_mode,
+                    transport,
+                    proxy,
+                    user_agent,
+                    responses_api,
+                    responses_models,
+                    timeout_s,
                     keys,
                 }
             })
@@ -1824,6 +2773,9 @@ impl Gateway {
         if let Some(error) = request_error {
             unavailable.push(format!("requests: {error}"));
         }
+        if let Some(error) = egress_error {
+            unavailable.push(format!("egress: {error}"));
+        }
         if !pool_state.configured {
             unavailable.push("pool: no pool API or static lanes configured".into());
         } else if let Some(warning) = &pool_state.warning {
@@ -1866,6 +2818,10 @@ impl Gateway {
             requests: request_history,
             logs: self.logs.snapshot(200),
             series,
+            egress,
+            usage,
+            health,
+            health_checked_at_ms,
             settings: SettingsView {
                 data_root: self.data_root.clone(),
                 gateway_addr: config.listen.clone().unwrap_or_default(),
@@ -1885,6 +2841,386 @@ impl Gateway {
                 ),
             },
             unavailable,
+        }
+    }
+
+    fn query_requests_action(
+        &self,
+        limit: u32,
+        offset: u32,
+        model: String,
+        status: String,
+        since: String,
+        q: String,
+    ) -> ActionResult {
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        let limit = limit.clamp(1, 500);
+        let query = rr_store::RequestQuery {
+            limit,
+            offset,
+            model,
+            status,
+            since: (!since.trim().is_empty()).then_some(since),
+            q,
+        };
+        match store.query_requests(&query) {
+            Ok(rows) => {
+                let count = rows.len();
+                let rows: Vec<RequestRow> = rows.into_iter().map(request_row).collect();
+                ActionResult::ok(format!("{count} request rows")).with_data(json!({
+                    "rows": rows,
+                    "count": count,
+                    "limit": limit,
+                    "offset": offset,
+                    "next_offset": if count == limit as usize { offset.saturating_add(limit) } else { 0 },
+                }))
+            }
+            Err(e) => ActionResult::err(format!("request query failed: {e}")),
+        }
+    }
+
+    fn request_detail_action(&self, id: i64) -> ActionResult {
+        if id <= 0 {
+            return ActionResult::err("request id must be positive");
+        }
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        match store.request_by_id(id) {
+            Ok(Some(row)) => {
+                let row = request_row(row);
+                ActionResult::ok(format!("request {id}")).with_data(json!({ "row": row }))
+            }
+            Ok(None) => ActionResult::err(format!("request {id} not found")),
+            Err(e) => ActionResult::err(format!("request detail failed: {e}")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_logs_action(
+        &self,
+        kind: &str,
+        format: &str,
+        limit: u32,
+        model: String,
+        status: String,
+        since: String,
+        q: String,
+    ) -> ActionResult {
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        let kind = kind.trim().to_ascii_lowercase();
+        let kind = if kind.is_empty() {
+            "request".to_string()
+        } else {
+            kind
+        };
+        let format = format.trim().to_ascii_lowercase();
+        let format = if format.is_empty() {
+            "json".to_string()
+        } else {
+            format
+        };
+        if format != "csv" && format != "json" {
+            return ActionResult::err("format must be csv or json");
+        }
+        let limit = if limit == 0 {
+            5000
+        } else {
+            limit.clamp(1, 5000)
+        };
+        match kind.as_str() {
+            "request" | "requests" => {
+                let filtered = !model.trim().is_empty()
+                    || !status.trim().is_empty()
+                    || !since.trim().is_empty()
+                    || !q.trim().is_empty();
+                let rows = if filtered {
+                    let query = rr_store::RequestQuery {
+                        limit,
+                        offset: 0,
+                        model,
+                        status,
+                        since: (!since.trim().is_empty()).then_some(since),
+                        q,
+                    };
+                    match store.query_requests(&query) {
+                        Ok(mut rows) => {
+                            rows.reverse();
+                            rows
+                        }
+                        Err(e) => return ActionResult::err(format!("export failed: {e}")),
+                    }
+                } else {
+                    match store.export_requests(limit) {
+                        Ok(rows) => rows,
+                        Err(e) => return ActionResult::err(format!("export failed: {e}")),
+                    }
+                };
+                let rows: Vec<RequestRow> = rows.into_iter().map(request_row).collect();
+                let (content, content_type) = if format == "csv" {
+                    (request_csv(&rows), "text/csv; charset=utf-8".to_string())
+                } else {
+                    match serde_json::to_string_pretty(&rows) {
+                        Ok(content) => (content, "application/json".to_string()),
+                        Err(e) => return ActionResult::err(format!("export encode failed: {e}")),
+                    }
+                };
+                let count = rows.len();
+                let filename = format!("requests.{format}");
+                ActionResult::ok(format!("exported {count} request rows as {format}")).with_data(
+                    json!({
+                        "kind": "request",
+                        "format": format,
+                        "content_type": content_type,
+                        "filename": filename,
+                        "count": count,
+                        "content": content,
+                    }),
+                )
+            }
+            "proxies" | "proxy" | "egress" => {
+                let rows = match store
+                    .egress_events(limit, (!since.trim().is_empty()).then_some(since.as_str()))
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return ActionResult::err(format!("export failed: {e}")),
+                };
+                let rows: Vec<EgressEventView> = rows.into_iter().map(egress_event_view).collect();
+                let (content, content_type) = if format == "csv" {
+                    (egress_csv(&rows), "text/csv; charset=utf-8".to_string())
+                } else {
+                    match serde_json::to_string_pretty(&rows) {
+                        Ok(content) => (content, "application/json".to_string()),
+                        Err(e) => return ActionResult::err(format!("export encode failed: {e}")),
+                    }
+                };
+                let count = rows.len();
+                let filename = format!("proxies.{format}");
+                ActionResult::ok(format!("exported {count} egress rows as {format}")).with_data(
+                    json!({
+                        "kind": "proxies",
+                        "format": format,
+                        "content_type": content_type,
+                        "filename": filename,
+                        "count": count,
+                        "content": content,
+                    }),
+                )
+            }
+            other => ActionResult::err(format!("unknown log kind {other:?}")),
+        }
+    }
+
+    fn query_egress_action(&self, limit: u32, since: String) -> ActionResult {
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        let limit = limit.clamp(1, 500);
+        match store.egress_events(limit, (!since.trim().is_empty()).then_some(since.as_str())) {
+            Ok(mut rows) => {
+                // Newest first for the screen; the snapshot keeps chronology.
+                rows.reverse();
+                let count = rows.len();
+                let rows: Vec<EgressEventView> = rows.into_iter().map(egress_event_view).collect();
+                ActionResult::ok(format!("{count} egress rows")).with_data(json!({
+                    "rows": rows,
+                    "count": count,
+                    "limit": limit,
+                }))
+            }
+            Err(e) => ActionResult::err(format!("egress query failed: {e}")),
+        }
+    }
+
+    fn usage_analytics_action(&self, days: u32) -> ActionResult {
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        let days = if days == 0 { 90 } else { days };
+        if days != 90 && days != 365 {
+            return ActionResult::err("days must be 90 or 365");
+        }
+        let totals = match store.usage_totals(days) {
+            Some(row) => UsageTotals::from_day(&row),
+            None => return ActionResult::err("usage query failed"),
+        };
+        let by_model = match store.usage_by_model(days) {
+            Ok(rows) => rows,
+            Err(e) => return ActionResult::err(format!("usage query failed: {e}")),
+        };
+        let by_provider = store.usage_by_provider(days);
+        let days_rows = store.usage_days(days);
+        let day_models = match store.usage_day_models(days) {
+            Ok(rows) => rows,
+            Err(e) => return ActionResult::err(format!("usage query failed: {e}")),
+        };
+        let series: Vec<DailyUsagePoint> = days_rows
+            .iter()
+            .map(|row| DailyUsagePoint {
+                day: row.day.clone(),
+                requests: row.requests,
+                prompt: row.prompt_tokens,
+                completion: row.completion_tokens,
+                cache_read: row.cache_read,
+                cache_write: row.cache_write,
+                reasoning: row.reasoning,
+                cost_cents: row.cost_cents,
+            })
+            .collect();
+        let models: Vec<serde_json::Value> = by_model
+            .iter()
+            .map(|row| {
+                json!({
+                    "model": row.model,
+                    "provider": row.provider,
+                    "requests": row.requests,
+                    "errors": row.errors,
+                    "prompt": row.prompt_tokens,
+                    "completion": row.completion_tokens,
+                    "cache_read": row.cache_read,
+                    "cache_write": row.cache_write,
+                    "reasoning": row.reasoning,
+                    "total": row.total_tokens,
+                    "last_used": row.last_used,
+                    "cost_cents": row.cost_cents,
+                })
+            })
+            .collect();
+        let providers: Vec<serde_json::Value> = by_provider
+            .iter()
+            .map(|row| {
+                json!({
+                    "provider": row.provider,
+                    "requests": row.requests,
+                    "errors": row.errors,
+                    "prompt": row.prompt_tokens,
+                    "completion": row.completion_tokens,
+                    "cache_read": row.cache_read,
+                    "cache_write": row.cache_write,
+                    "reasoning": row.reasoning,
+                    "total": row.total_tokens,
+                    "last_used": row.last_used,
+                    "cost_cents": row.cost_cents,
+                })
+            })
+            .collect();
+        let per_day: Vec<serde_json::Value> = day_models
+            .iter()
+            .map(|row| {
+                json!({
+                    "day": row.day,
+                    "model": row.model,
+                    "provider": row.provider,
+                    "requests": row.requests,
+                    "errors": row.errors,
+                    "prompt": row.prompt_tokens,
+                    "completion": row.completion_tokens,
+                    "cache_read": row.cache_read,
+                    "cache_write": row.cache_write,
+                    "reasoning": row.reasoning,
+                    "cost_cents": row.cost_cents,
+                })
+            })
+            .collect();
+        let count = models.len();
+        ActionResult::ok(format!("usage analytics: {days} days, {count} models")).with_data(json!({
+            "days": days,
+            "totals": totals,
+            "by_model": models,
+            "by_provider": providers,
+            "series": series,
+            "per_day_model": per_day,
+        }))
+    }
+
+    fn daily_usage_action(&self, days: u32) -> ActionResult {
+        let Some(store) = &self.store else {
+            return ActionResult::err("store unavailable: SQLite ledger is not configured");
+        };
+        let days = if days == 0 { 90 } else { days.clamp(1, 730) };
+        let rows = store.usage_days(days);
+        let mut view = DailyUsageView {
+            available: true,
+            days: rows.len() as u32,
+            series: Vec::with_capacity(rows.len()),
+            ..Default::default()
+        };
+        for row in &rows {
+            view.requests += row.requests;
+            view.prompt += row.prompt_tokens;
+            view.completion += row.completion_tokens;
+            view.cache_read += row.cache_read;
+            view.cache_write += row.cache_write;
+            view.reasoning += row.reasoning;
+            view.cost_cents += row.cost_cents;
+            view.series.push(DailyUsagePoint {
+                day: row.day.clone(),
+                requests: row.requests,
+                prompt: row.prompt_tokens,
+                completion: row.completion_tokens,
+                cache_read: row.cache_read,
+                cache_write: row.cache_write,
+                reasoning: row.reasoning,
+                cost_cents: row.cost_cents,
+            });
+        }
+        let active = view.days;
+        ActionResult::ok(format!("daily usage: {active} active days")).with_data(json!(view))
+    }
+
+    async fn healthcheck_action(&self, provider: String) -> ActionResult {
+        let provider = provider.trim();
+        let selected = (!provider.is_empty()).then_some(provider);
+        match self.healthcheck(selected).await {
+            Ok((rows, cached)) => {
+                let count = rows.len();
+                ActionResult::ok(format!(
+                    "{count} provider rows ({}), checked",
+                    if cached { "cached" } else { "live" }
+                ))
+                .with_data(json!({
+                    "rows": rows,
+                    "count": count,
+                    "cached": cached,
+                    "checked_at_ms": now_ms(),
+                }))
+            }
+            Err(e) => ActionResult::err(e),
+        }
+    }
+
+    fn clear_logs_action(&self, kind: &str) -> ActionResult {
+        let kind = kind.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "" | "log" | "logs" => {
+                self.logs.clear();
+                ActionResult::ok("log ring cleared")
+            }
+            "request" | "requests" => {
+                let Some(store) = &self.store else {
+                    return ActionResult::err("store unavailable: SQLite ledger is not configured");
+                };
+                match store.clear_requests() {
+                    Ok(n) => ActionResult::ok(format!("cleared {n} request rows"))
+                        .with_data(json!({ "kind": "request", "cleared": n })),
+                    Err(e) => ActionResult::err(format!("request journal clear failed: {e}")),
+                }
+            }
+            "proxies" | "proxy" | "egress" => {
+                let Some(store) = &self.store else {
+                    return ActionResult::err("store unavailable: SQLite ledger is not configured");
+                };
+                match store.clear_egress_events() {
+                    Ok(n) => ActionResult::ok(format!("cleared {n} egress rows"))
+                        .with_data(json!({ "kind": "proxies", "cleared": n })),
+                    Err(e) => ActionResult::err(format!("egress journal clear failed: {e}")),
+                }
+            }
+            other => ActionResult::err(format!("unknown log kind {other:?}")),
         }
     }
 
@@ -1910,6 +3246,7 @@ impl Gateway {
                 },
                 None => ActionResult::err("pool unavailable: no pool API configured"),
             },
+            UiAction::RedrawLane { proxy } => self.redraw_lane_action(&proxy).await,
             UiAction::ReloadBook => {
                 ActionResult::err("book unavailable: no reloadable book store in this build")
             }
@@ -1928,32 +3265,30 @@ impl Gateway {
                 requests_per_day,
                 no_log,
             } => self.create_key(&name, models, tokens_per_day, requests_per_day, no_log),
-            UiAction::ClearLogs => {
-                self.logs.clear();
-                ActionResult::ok("log ring cleared")
-            }
-            UiAction::UpsertProvider {
-                name,
-                base_url,
-                models,
-                api_keys,
-                transport,
-                proxy,
-            } => {
-                let provider = ProviderConfig {
-                    name,
-                    base_url,
-                    models,
-                    api_keys,
-                    transport,
-                    proxy,
-                    ..ProviderConfig::default()
-                };
-                match self.router.upsert_provider(provider) {
-                    Ok(()) => ActionResult::ok("provider saved and applied"),
-                    Err(e) => ActionResult::err(format!("provider not applied: {e}")),
-                }
-            }
+            UiAction::QueryRequests {
+                limit,
+                offset,
+                model,
+                status,
+                since,
+                q,
+            } => self.query_requests_action(limit, offset, model, status, since, q),
+            UiAction::RequestDetail { id } => self.request_detail_action(id),
+            UiAction::ExportLogs {
+                kind,
+                format,
+                limit,
+                model,
+                status,
+                since,
+                q,
+            } => self.export_logs_action(&kind, &format, limit, model, status, since, q),
+            UiAction::QueryEgress { limit, since } => self.query_egress_action(limit, since),
+            UiAction::UsageAnalytics { days } => self.usage_analytics_action(days),
+            UiAction::DailyUsage { days } => self.daily_usage_action(days),
+            UiAction::Healthcheck { provider } => self.healthcheck_action(provider).await,
+            UiAction::ClearLogs { kind } => self.clear_logs_action(&kind),
+            UiAction::UpsertProvider(input) => self.upsert_provider_action(input),
             UiAction::DeleteProvider { name } => match self.router.delete_provider(&name) {
                 Ok(()) => match self.remove_provider_key_state(&name) {
                     Ok(()) => ActionResult::ok("provider deleted and applied"),
@@ -1963,7 +3298,96 @@ impl Gateway {
                 },
                 Err(e) => ActionResult::err(format!("provider not deleted: {e}")),
             },
+            UiAction::SyncProviderModels { provider, prune } => {
+                self.model_sync_action(&provider, prune).await
+            }
+            UiAction::ModelTest {
+                provider,
+                model,
+                prompt,
+                max_tokens,
+            } => {
+                self.model_test_action(&provider, &model, &prompt, max_tokens)
+                    .await
+            }
+            UiAction::SetModelEnabled {
+                provider,
+                model,
+                enabled,
+                disabled,
+            } => {
+                let disabled = disabled
+                    .or_else(|| enabled.map(|enabled| !enabled))
+                    .unwrap_or(true);
+                self.set_model_disabled_action(&provider, &model, disabled)
+            }
+            UiAction::SetModelReasoning {
+                provider,
+                model,
+                effort,
+            } => self.set_model_reasoning_action(&provider, &model, &effort),
+            UiAction::ConfigGet => self.config_get_action(),
+            UiAction::ConfigSave { config } => self.config_save_action(&config),
+            UiAction::ReloadConfig => ActionResult::err(
+                "reload_config is not supported: restart arouter to apply global settings",
+            ),
+            UiAction::ComboList => self.combo_list_action(),
+            UiAction::ComboSave {
+                combo,
+                id,
+                name,
+                model,
+                steps,
+            } => {
+                let combo = if combo.name.trim().is_empty() && !name.trim().is_empty() {
+                    crate::combos::ComboView {
+                        id,
+                        name,
+                        model,
+                        steps,
+                        ..crate::combos::ComboView::default()
+                    }
+                } else {
+                    combo
+                };
+                self.combo_save_action(combo)
+            }
+            UiAction::ComboDelete { id } => self.combo_delete_action(&id),
+            UiAction::ComboTest {
+                id,
+                model,
+                steps,
+                prompt,
+                max_tokens,
+                stop_on_error,
+            } => {
+                self.combo_test_action(&id, &model, steps, &prompt, max_tokens, stop_on_error)
+                    .await
+            }
+            UiAction::BypassCatalog => self.bypass_catalog_action(),
+            UiAction::BypassState => ActionResult::err(
+                "bypass_state is unsupported: this build has no bypass lane state",
+            ),
+            UiAction::BypassRun {
+                fresh,
+                model,
+                all_params,
+            } => self.bypass_run_action(fresh, &model, all_params),
+            UiAction::BypassApply { .. } => ActionResult::err(
+                "bypass_apply is unsupported: this build cannot adopt a probe identity",
+            ),
+            UiAction::BypassReset => {
+                ActionResult::err("bypass_reset is unsupported: this build has no bypass overrides")
+            }
             UiAction::AddProviderKeys { provider, keys } => self.add_provider_keys(&provider, keys),
+            UiAction::TestKey {
+                provider,
+                key_id,
+                model,
+            } => self.test_key_action(&provider, &key_id, &model).await,
+            UiAction::SetKeyEnabled { name, enabled } => {
+                self.set_key_enabled_action(&name, enabled)
+            }
             UiAction::SetProviderKeyEnabled {
                 provider,
                 key_id,
@@ -2067,6 +3491,7 @@ impl Gateway {
                 ),
                 secret: issued.secret,
                 key_id: issued.record.id.as_str().to_owned(),
+                data: serde_json::Value::Null,
             },
             Err(e) => ActionResult::err(format!("key creation failed: {e}")),
         }
@@ -2103,6 +3528,725 @@ impl Gateway {
             Err(_) => ActionResult::err(format!("{name}: probe timed out after 10s")),
         }
     }
+
+    async fn redraw_lane_action(&self, proxy: &str) -> ActionResult {
+        let Some(pool) = &self.pool else {
+            return ActionResult::err("pool unavailable: no pool API configured");
+        };
+        let proxy = proxy.trim();
+        let target = (!proxy.is_empty()).then_some(proxy);
+        match tokio::time::timeout(Duration::from_secs(30), pool.redraw(target)).await {
+            Ok(Ok(())) => {
+                self.refresh_pool_view().await;
+                ActionResult::ok(if proxy.is_empty() {
+                    "pool redraw requested"
+                } else {
+                    "lane redraw requested"
+                })
+                .with_data(json!({ "proxy": proxy }))
+            }
+            Ok(Err(e)) => ActionResult::err(format!("lane redraw failed: {e}")),
+            Err(_) => ActionResult::err("lane redraw timed out after 30s"),
+        }
+    }
+
+    fn set_key_enabled_action(&self, name: &str, enabled: bool) -> ActionResult {
+        let Some(control) = &self.control else {
+            return ActionResult::err("key lifecycle unavailable: control plane is disabled");
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return ActionResult::err("key name is required");
+        }
+        let records = match control.store.key_list() {
+            Ok(records) => records,
+            Err(e) => return ActionResult::err(format!("key list failed: {e}")),
+        };
+        let Some(mut record) = records.into_iter().find(|record| record.name == name) else {
+            return ActionResult::err(format!("unknown virtual key {name:?}"));
+        };
+        record.disabled = !enabled;
+        match control.store.key_put(record) {
+            Ok(()) => ActionResult::ok(format!(
+                "{name} {}",
+                if enabled { "enabled" } else { "disabled" }
+            ))
+            .with_data(json!({ "name": name, "enabled": enabled })),
+            Err(e) => ActionResult::err(format!("{name}: key update failed: {e}")),
+        }
+    }
+
+    /// Probe one provider key: resolve its hash to the stored secret, build an
+    /// isolated router containing only that provider and key, and send the
+    /// same minimal chat completion the combo dry run uses. No live provider
+    /// is mutated and no quota plane is bypassed.
+    async fn test_key_action(
+        &self,
+        provider_name: &str,
+        key_id: &str,
+        model: &str,
+    ) -> ActionResult {
+        let provider_name = provider_name.trim();
+        let Some(provider) = self.router.provider(provider_name) else {
+            return ActionResult::err(format!("unknown provider {provider_name:?}"));
+        };
+        let key_id = key_id.trim();
+        let Some(key) = provider
+            .api_keys
+            .iter()
+            .find(|key| provider_key_id(key) == key_id)
+            .cloned()
+        else {
+            return ActionResult::err(format!(
+                "provider {provider_name:?} has no key with id {key_id:?}"
+            ));
+        };
+        let model =
+            if !model.trim().is_empty() {
+                model.trim().to_string()
+            } else {
+                match provider.models.iter().find(|model| {
+                    model.as_str() != "*" && !provider.disabled_models.contains(model)
+                }) {
+                    Some(model) => model.clone(),
+                    None => {
+                        return ActionResult::err(format!(
+                            "provider {provider_name:?} has no explicit model to probe"
+                        ))
+                    }
+                }
+            };
+        let mut pinned = provider.clone();
+        pinned.api_keys = vec![key.clone()];
+        pinned.models = vec![model.clone()];
+        pinned.disabled_models.clear();
+        let config = crate::router::Config {
+            providers: vec![pinned],
+            // An isolated router: no overlay, no live router replacement.
+            data_root: String::new(),
+            mock: true,
+            ..crate::router::Config::default()
+        };
+        let router = crate::router::Router::new(config, Arc::new(crate::ledger::NoopLedger));
+        let body = serde_json::to_vec(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "stream": false,
+        }))
+        .unwrap_or_default();
+        let started = Instant::now();
+        let call = tokio::time::timeout(
+            Duration::from_secs(60),
+            router.call("ui-key-test", &model, Bytes::from(body), false),
+        )
+        .await;
+        let (status, body, error, retry_after) = match call {
+            Err(_) => (
+                0u16,
+                Bytes::new(),
+                "key test timed out after 60s".into(),
+                None,
+            ),
+            Ok(Err(e)) => (0, Bytes::new(), e.to_string(), None),
+            Ok(Ok(response)) => {
+                let status = response.status;
+                let retry_after = response.retry_after.clone();
+                let body =
+                    match tokio::time::timeout(Duration::from_secs(30), response.body.collect())
+                        .await
+                    {
+                        Err(_) => Bytes::new(),
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(_)) => Bytes::new(),
+                    };
+                let error = if (200..300).contains(&status) {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&body)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect()
+                };
+                (status, body, error, retry_after)
+            }
+        };
+        record_key_result(provider_name, &key, status, retry_after.as_deref());
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let preview: String = parsed
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .map(|content| match content {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect();
+        let ok = (200..300).contains(&status);
+        let data = json!({
+            "provider": provider_name,
+            "key_id": key_id,
+            "model": model,
+            "status": status,
+            "ok": ok,
+            "ms": started.elapsed().as_millis() as u64,
+            "content_preview": preview,
+            "error": error,
+        });
+        if ok {
+            ActionResult::ok(format!(
+                "{provider_name}: key {key_id} answered HTTP {status}"
+            ))
+            .with_data(data)
+        } else if status == 0 {
+            ActionResult::err(format!("{provider_name}: key probe failed: {error}")).with_data(data)
+        } else {
+            ActionResult::err(format!("{provider_name}: key probe returned HTTP {status}"))
+                .with_data(data)
+        }
+    }
+
+    fn save_provider_yaml(
+        &self,
+        provider: &ProviderConfig,
+        update: &crate::config_edit::ProviderYamlUpdate,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let Some(path) = self.config_path() else {
+            return Ok(None);
+        };
+        if !crate::config_edit::provider_exists(&path, &provider.name)? {
+            let full = crate::config_edit::ProviderYamlUpdate {
+                name: provider.name.clone(),
+                base_url: Some(provider.base_url.clone()),
+                provider_type: Some("openai-compatible".into()),
+                models: Some(provider.models.clone()),
+                api_keys: Some(provider.api_keys.clone()),
+                transport_mode: Some(crate::provider_input::provider_transport_for_yaml(provider)),
+                proxy_url: provider.proxy.clone(),
+                auth_mode: (!provider.auth_mode.trim().is_empty())
+                    .then(|| provider.auth_mode.clone()),
+                user_agent: (!provider.user_agent.trim().is_empty())
+                    .then(|| provider.user_agent.clone()),
+                headers: (!provider.headers.is_empty()).then(|| provider.headers.clone()),
+                timeout_s: (provider.timeout_s > 0).then_some(provider.timeout_s),
+                responses_api: Some(provider.responses_api),
+                responses_models: Some(provider.responses_models.clone()),
+                disabled_models: Some(provider.disabled_models.clone()),
+                model_reasoning: Some(provider.model_reasoning.clone()),
+                ..crate::config_edit::ProviderYamlUpdate::default()
+            };
+            crate::config_edit::upsert_provider_yaml(&path, &full)?;
+        }
+        crate::config_edit::upsert_provider_yaml(&path, update)?;
+        Ok(Some(path))
+    }
+
+    fn config_get_action(&self) -> ActionResult {
+        let Some(path) = self.config_path() else {
+            return ActionResult::err(
+                "config unavailable: the gateway was not started from a config file",
+            );
+        };
+        match crate::config_edit::redacted_yaml(&path) {
+            Ok(config) => {
+                let text = config.clone();
+                ActionResult::ok("config loaded").with_data(json!({
+                    "config": text,
+                    "path": path.to_string_lossy(),
+                }))
+            }
+            Err(e) => ActionResult::err(format!("config read failed: {e}")),
+        }
+    }
+
+    fn config_save_action(&self, config: &str) -> ActionResult {
+        if config.trim().is_empty() {
+            return ActionResult::err("config is empty");
+        }
+        let Some(path) = self.config_path() else {
+            return ActionResult::err(
+                "config unavailable: the gateway was not started from a config file",
+            );
+        };
+        match crate::config_edit::save_redacted_yaml(&path, config) {
+            Ok(notice) => {
+                let message = notice;
+                ActionResult::ok(message).with_data(json!({
+                    "path": path.to_string_lossy(),
+                    "applied": false,
+                }))
+            }
+            Err(e) => ActionResult::err(format!("config save failed: {e}")),
+        }
+    }
+
+    fn upsert_provider_action(&self, input: ProviderInput) -> ActionResult {
+        let name = match ProviderInput::validate_name(&input.name) {
+            Ok(name) => name.to_string(),
+            Err(e) => return ActionResult::err(e),
+        };
+        let existing = self.router.provider(&name);
+        let is_new = existing.is_none();
+        let merged = match input.merge(existing.as_ref()) {
+            Ok(merged) => merged,
+            Err(e) => return ActionResult::err(format!("provider not applied: {e}")),
+        };
+        let yaml = input.yaml_update(&merged, is_new);
+        let persisted_path = match self.save_provider_yaml(&merged, &yaml) {
+            Ok(path) => path,
+            Err(e) => return ActionResult::err(format!("provider not saved: {e}")),
+        };
+        if let Err(e) = self.router.upsert_provider(merged.clone()) {
+            return ActionResult::err(format!("provider not applied live: {e}"));
+        }
+        let mut warnings = Vec::new();
+        if !is_new {
+            if input.disabled_models.as_ref().is_some_and(Vec::is_empty) {
+                warnings.push(
+                    "live router keeps the previous disabled-model list when it is empty; restart applies the cleared list".to_string(),
+                );
+            }
+            if input.key_swap.is_some() || input.error_policy.is_some() {
+                warnings.push(
+                    "key_swap/error_policy are persisted to YAML; the Rust runtime applies them on restart".to_string(),
+                );
+            }
+        }
+        ActionResult::ok(format!("provider {name} saved and applied")).with_data(json!({
+            "name": name,
+            "base_url": merged.base_url,
+            "models": merged.models,
+            "transport": merged.transport,
+            "proxy": merged.proxy,
+            "auth_mode": merged.auth_mode,
+            "timeout_s": merged.timeout_s,
+            "persisted": persisted_path.is_some(),
+            "config_path": persisted_path.map(|path| path.to_string_lossy().into_owned()),
+            "warnings": warnings,
+        }))
+    }
+
+    async fn model_sync_action(&self, provider_name: &str, prune: bool) -> ActionResult {
+        let name = provider_name.trim();
+        if name.is_empty() {
+            return ActionResult::err("provider is required");
+        }
+        let Some(provider) = self.router.provider(name) else {
+            return ActionResult::err(format!("unknown provider {name:?}"));
+        };
+        let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+        let Ok(uri) = url.parse::<http::Uri>() else {
+            return ActionResult::err(format!("provider {name} has an invalid base_url"));
+        };
+        let mut builder = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(uri)
+            .header(ACCEPT, "application/json")
+            .header(
+                "user-agent",
+                if provider.user_agent.trim().is_empty() {
+                    "ai-router-gui/model-sync"
+                } else {
+                    provider.user_agent.trim()
+                },
+            );
+        for (header, value) in &provider.headers {
+            builder = builder.header(header.as_str(), value.as_str());
+        }
+        let auth_mode = provider.auth_mode.trim().to_ascii_lowercase();
+        let key = provider.api_keys.first();
+        if auth_mode == "public" {
+            builder = builder.header(AUTHORIZATION, "Bearer public");
+        } else if auth_mode == "api-key" {
+            if let Some(key) = key {
+                builder = builder.header("api-key", key.as_str());
+            }
+        } else if auth_mode != "none" {
+            if let Some(key) = key {
+                builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
+            }
+        }
+        let Ok(req) = builder.body(Full::new(Bytes::new())) else {
+            return ActionResult::err(format!("could not build a /models probe for {name}"));
+        };
+        let response =
+            match tokio::time::timeout(Duration::from_secs(15), self.client.request(req)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(e)) => return ActionResult::err(format!("{name}: transport error: {e}")),
+                Err(_) => return ActionResult::err(format!("{name}: /models timed out after 15s")),
+            };
+        let status = response.status();
+        let bytes = match tokio::time::timeout(
+            Duration::from_secs(15),
+            to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return ActionResult::err(format!("{name}: body error: {e}")),
+            Err(_) => return ActionResult::err(format!("{name}: /models body timed out")),
+        };
+        if !status.is_success() {
+            return ActionResult::err(format!(
+                "{name}: upstream /models returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        #[derive(Deserialize)]
+        struct ModelList {
+            #[serde(default)]
+            data: Vec<ModelEntry>,
+        }
+        #[derive(Deserialize)]
+        struct ModelEntry {
+            #[serde(default)]
+            id: String,
+        }
+        let parsed: ModelList = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(e) => return ActionResult::err(format!("{name}: invalid /models response: {e}")),
+        };
+        let mut upstream: Vec<String> = Vec::new();
+        for entry in parsed.data {
+            let id = entry.id.trim();
+            if !id.is_empty() && !upstream.iter().any(|seen| seen == id) {
+                upstream.push(id.to_string());
+            }
+        }
+        if upstream.is_empty() {
+            return ActionResult::err(format!("{name}: /models returned no models"));
+        }
+        let current = provider.models.clone();
+        let mut final_models: Vec<String> = Vec::new();
+        let disabled = &provider.disabled_models;
+        if prune {
+            for model in &current {
+                if (upstream.iter().any(|id| id == model)
+                    || disabled.iter().any(|off| off == model))
+                    && !final_models.iter().any(|seen| seen == model)
+                {
+                    final_models.push(model.clone());
+                }
+            }
+        } else {
+            for model in &current {
+                if !final_models.iter().any(|seen| seen == model) {
+                    final_models.push(model.clone());
+                }
+            }
+        }
+        for model in &upstream {
+            if !final_models.iter().any(|seen| seen == model) {
+                final_models.push(model.clone());
+            }
+        }
+        let added = final_models
+            .iter()
+            .filter(|model| !current.iter().any(|old| old == *model))
+            .count();
+        let removed = current
+            .iter()
+            .filter(|model| !final_models.iter().any(|new| new == *model))
+            .count();
+        let mut next = provider.clone();
+        next.models = final_models.clone();
+        if let Err(e) = self.router.upsert_provider(next) {
+            return ActionResult::err(format!("{name}: models not applied: {e}"));
+        }
+        let persist = self.save_provider_yaml(
+            &provider,
+            &crate::config_edit::ProviderYamlUpdate {
+                name: name.to_string(),
+                models: Some(final_models.clone()),
+                ..crate::config_edit::ProviderYamlUpdate::default()
+            },
+        );
+        let (persisted, persisted_error) = match persist {
+            Ok(path) => (path.is_some(), None),
+            Err(e) => (false, Some(e)),
+        };
+        let count = final_models.len();
+        let mut result = ActionResult::ok(format!(
+            "{name}: {count} models (added {added}, removed {removed})"
+        ))
+        .with_data(json!({
+            "provider": name,
+            "models": final_models,
+            "upstream": upstream,
+            "added": added,
+            "removed": removed,
+            "persisted": persisted,
+        }));
+        if let Some(error) = persisted_error {
+            result.ok = false;
+            result.message = format!("{name}: models applied live; config not saved: {error}");
+            if let Some(data) = result.data.as_object_mut() {
+                data.insert("persist_error".into(), json!(error));
+            }
+        }
+        result
+    }
+
+    async fn model_test_action(
+        &self,
+        provider_name: &str,
+        model: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> ActionResult {
+        let model = model.trim();
+        if model.is_empty() {
+            return ActionResult::err("model is required");
+        }
+        let provider_name = provider_name.trim();
+        if !provider_name.is_empty() {
+            let Some(provider) = self.router.provider(provider_name) else {
+                return ActionResult::err(format!("unknown provider {provider_name:?}"));
+            };
+            if !provider.allows(model) {
+                return ActionResult::err(format!(
+                    "model {model:?} is not served by provider {provider_name:?}"
+                ));
+            }
+        }
+        let prompt = if prompt.trim().is_empty() {
+            "ping"
+        } else {
+            prompt.trim()
+        };
+        let max_tokens = max_tokens.clamp(1, 512);
+        let body = serde_json::to_vec(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "stream": false,
+        }))
+        .unwrap_or_default();
+        let started = Instant::now();
+        let call = tokio::time::timeout(
+            Duration::from_secs(90),
+            self.router
+                .call("ui-model-test", model, Bytes::from(body), false),
+        )
+        .await;
+        let response = match call {
+            Err(_) => return ActionResult::err("model test timed out after 90s"),
+            Ok(Err(e)) => return ActionResult::err(format!("model test failed: {e}")),
+            Ok(Ok(response)) => response,
+        };
+        let status = response.status;
+        let actual_provider = response.provider.clone();
+        let actual_model = response.model.clone();
+        let body =
+            match tokio::time::timeout(Duration::from_secs(30), response.body.collect()).await {
+                Err(_) => return ActionResult::err("model test body timed out"),
+                Ok(Err(e)) => return ActionResult::err(format!("model test body: {e}")),
+                Ok(Ok(bytes)) => bytes,
+            };
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let preview = parsed
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .map(|content| match content {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        let preview: String = preview.chars().take(200).collect();
+        let usage = parsed
+            .get("usage")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let ms = started.elapsed().as_millis() as u64;
+        let ok = (200..300).contains(&status);
+        let error = if ok {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&body)
+                .trim()
+                .chars()
+                .take(200)
+                .collect()
+        };
+        let data = json!({
+            "provider": actual_provider,
+            "requested_provider": provider_name,
+            "model": actual_model,
+            "requested_model": model,
+            "status": status,
+            "ok": ok,
+            "ms": ms,
+            "content_preview": preview,
+            "usage": usage,
+            "error": error,
+        });
+        if ok {
+            ActionResult::ok(format!(
+                "{actual_provider}/{actual_model}: HTTP {status} in {ms} ms"
+            ))
+            .with_data(data)
+        } else {
+            ActionResult::err(format!("model test returned HTTP {status}")).with_data(data)
+        }
+    }
+
+    fn set_model_disabled_action(
+        &self,
+        provider: &str,
+        model: &str,
+        disabled: bool,
+    ) -> ActionResult {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return ActionResult::err("provider and model are required");
+        }
+        let Some(current) = self.router.provider(provider) else {
+            return ActionResult::err(format!("unknown provider {provider:?}"));
+        };
+        let mut models = current.disabled_models.clone();
+        if disabled {
+            if !models.iter().any(|item| item == model) {
+                models.push(model.to_string());
+            }
+        } else {
+            models.retain(|item| item != model);
+        }
+        let persist = self.save_provider_yaml(
+            &current,
+            &crate::config_edit::ProviderYamlUpdate {
+                name: provider.to_string(),
+                disabled_models: Some(models.clone()),
+                ..crate::config_edit::ProviderYamlUpdate::default()
+            },
+        );
+        let (persisted, persist_error) = match persist {
+            Ok(path) => (path.is_some(), None),
+            Err(e) => (false, Some(e)),
+        };
+        let mut next = current.clone();
+        next.disabled_models = models.clone();
+        let live_result = self.router.upsert_provider(next);
+        let live_applied = live_result.is_ok()
+            && self
+                .router
+                .provider(provider)
+                .is_some_and(|live| live.disabled_models == models);
+        let data = json!({
+            "provider": provider,
+            "model": model,
+            "disabled": disabled,
+            "disabled_models": models,
+            "persisted": persisted,
+            "live_applied": live_applied,
+        });
+        if let Err(e) = live_result {
+            return ActionResult::err(format!("model list not applied live: {e}")).with_data(data);
+        }
+        if !live_applied && models.is_empty() {
+            let message = if persisted {
+                "the model list is saved to config, but the live router keeps the last disabled model until restart"
+            } else {
+                "cannot clear the last disabled model on the live router without a config path/restart"
+            };
+            return ActionResult::err(message).with_data(data);
+        }
+        if let Some(error) = persist_error {
+            return ActionResult::err(format!(
+                "live model list changed; config not saved: {error}"
+            ))
+            .with_data(data);
+        }
+        ActionResult::ok(if disabled {
+            format!("{provider}/{model} disabled")
+        } else {
+            format!("{provider}/{model} enabled")
+        })
+        .with_data(data)
+    }
+
+    fn set_model_reasoning_action(
+        &self,
+        provider: &str,
+        model: &str,
+        effort: &str,
+    ) -> ActionResult {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return ActionResult::err("provider and model are required");
+        }
+        let Some(current) = self.router.provider(provider) else {
+            return ActionResult::err(format!("unknown provider {provider:?}"));
+        };
+        let mut reasoning = current.model_reasoning.clone();
+        if effort.trim().is_empty() {
+            reasoning.remove(model);
+        } else {
+            reasoning.insert(model.to_string(), effort.trim().to_string());
+        }
+        let persist = self.save_provider_yaml(
+            &current,
+            &crate::config_edit::ProviderYamlUpdate {
+                name: provider.to_string(),
+                model_reasoning: Some(reasoning.clone()),
+                ..crate::config_edit::ProviderYamlUpdate::default()
+            },
+        );
+        let (persisted, persist_error) = match persist {
+            Ok(path) => (path.is_some(), None),
+            Err(e) => (false, Some(e)),
+        };
+        let mut next = current.clone();
+        next.model_reasoning = reasoning.clone();
+        let live_result = self.router.upsert_provider(next);
+        let live_applied = live_result.is_ok()
+            && self
+                .router
+                .provider(provider)
+                .is_some_and(|live| live.model_reasoning == reasoning);
+        let data = json!({
+            "provider": provider,
+            "model": model,
+            "effort": effort.trim(),
+            "model_reasoning": reasoning,
+            "persisted": persisted,
+            "live_applied": live_applied,
+        });
+        if let Err(e) = live_result {
+            return ActionResult::err(format!("reasoning not applied live: {e}")).with_data(data);
+        }
+        if !live_applied && reasoning.is_empty() {
+            let message = if persisted {
+                "reasoning is saved to config, but the live router keeps the previous map until restart"
+            } else {
+                "cannot clear the live reasoning map without a config path/restart"
+            };
+            return ActionResult::err(message).with_data(data);
+        }
+        if let Some(error) = persist_error {
+            return ActionResult::err(format!("live reasoning changed; config not saved: {error}"))
+                .with_data(data);
+        }
+        ActionResult::ok(format!(
+            "{provider}/{model}: reasoning {}",
+            if effort.trim().is_empty() {
+                "cleared"
+            } else {
+                effort.trim()
+            }
+        ))
+        .with_data(data)
+    }
 }
 
 fn request_row(row: rr_store::RequestRow) -> RequestRow {
@@ -2114,17 +4258,161 @@ fn request_row(row: rr_store::RequestRow) -> RequestRow {
         model: row.model,
         requested_model: row.requested_model,
         provider: row.provider,
+        account: row.account,
+        connection_id: row.connection_id,
         lane_id: row.lane_id,
+        group64: row.group64,
         public_ip: row.public_ip,
         duration_ms: row.duration_ms.max(0) as u64,
+        waited_ms: row.waited_ms,
+        attempts: row.attempts,
+        retry_ms: row.retry_ms,
         prompt: row.prompt_tokens.max(0) as u64,
         completion: row.completion_tokens.max(0) as u64,
+        cache_read: row.cache_read.max(0) as u64,
+        cache_write: row.cache_write.max(0) as u64,
+        reasoning: row.reasoning.max(0) as u64,
+        compressed: row.compressed.max(0) as u64,
+        cost_cents: row.cost_cents,
         status: row.status,
         http_status: u16::try_from(row.http_status).unwrap_or(0),
         error: row.error,
+        proxy: row.proxy,
         method: row.method,
         path: row.path,
+        combo_name: row.combo_name,
+        combo_step_id: row.combo_step_id,
+        combo_path: row.combo_path,
     }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn csv_write_row<'a>(out: &mut String, fields: impl Iterator<Item = &'a str>) {
+    let mut first = true;
+    for field in fields {
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&csv_escape(field));
+        first = false;
+    }
+    out.push('\n');
+}
+
+fn csv_document(header: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+    let mut out = String::new();
+    csv_write_row(&mut out, header.iter().copied());
+    for row in rows {
+        csv_write_row(&mut out, row.iter().map(String::as_str));
+    }
+    out
+}
+
+fn request_csv(rows: &[RequestRow]) -> String {
+    const HEADER: &[&str] = &[
+        "id",
+        "ts",
+        "rid",
+        "model",
+        "requested_model",
+        "provider",
+        "account",
+        "lane_id",
+        "group64",
+        "public_ip",
+        "status",
+        "http_status",
+        "duration_ms",
+        "waited_ms",
+        "attempts",
+        "retry_ms",
+        "prompt_tokens",
+        "completion_tokens",
+        "cache_read",
+        "cache_write",
+        "reasoning",
+        "cost_cents",
+        "error",
+        "proxy",
+        "method",
+        "path",
+        "combo_name",
+        "combo_step_id",
+    ];
+    csv_document(
+        HEADER,
+        rows.iter().map(|row| {
+            vec![
+                row.id.to_string(),
+                row.ts.clone(),
+                row.rid.clone(),
+                row.model.clone(),
+                row.requested_model.clone(),
+                row.provider.clone(),
+                row.account.clone(),
+                row.lane_id.clone(),
+                row.group64.clone(),
+                row.public_ip.clone(),
+                row.status.clone(),
+                row.http_status.to_string(),
+                row.duration_ms.to_string(),
+                row.waited_ms.to_string(),
+                row.attempts.to_string(),
+                row.retry_ms.to_string(),
+                row.prompt.to_string(),
+                row.completion.to_string(),
+                row.cache_read.to_string(),
+                row.cache_write.to_string(),
+                row.reasoning.to_string(),
+                row.cost_cents.to_string(),
+                row.error.clone(),
+                row.proxy.clone(),
+                row.method.clone(),
+                row.path.clone(),
+                row.combo_name.clone(),
+                row.combo_step_id.clone(),
+            ]
+        }),
+    )
+}
+
+fn egress_csv(rows: &[EgressEventView]) -> String {
+    const HEADER: &[&str] = &[
+        "id",
+        "ts",
+        "kind",
+        "proxy",
+        "ip",
+        "provider",
+        "status",
+        "ok",
+        "latency_ms",
+        "message",
+    ];
+    csv_document(
+        HEADER,
+        rows.iter().map(|row| {
+            vec![
+                row.id.to_string(),
+                row.ts.clone(),
+                row.kind.clone(),
+                row.proxy.clone(),
+                row.ip.clone(),
+                row.provider.clone(),
+                row.status.to_string(),
+                row.ok.to_string(),
+                row.latency_ms.map(|v| v.to_string()).unwrap_or_default(),
+                row.message.clone(),
+            ]
+        }),
+    )
 }
 
 pub fn mask(token: &str) -> String {
@@ -2157,6 +4445,7 @@ pub fn new_http_client() -> HyperClient<HttpConnector, Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreLedger;
 
     #[test]
     fn token_compare_is_exact() {
@@ -2444,5 +4733,837 @@ mod tests {
             .any(|key| key.id == provider_key_id("sk-a") && key.enabled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::ledger::{Ledger, RequestRecord, ResponseRecord, UpstreamRecord};
+    use serde_json::{json, Value};
+
+    static KEY_HEALTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn unique_root(label: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join("rust-router-tests")
+            .join(format!("{label}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_turn(
+        store: &StoreLedger,
+        id: &str,
+        model: &str,
+        status: u16,
+        lane: &str,
+        waited_ms: i64,
+    ) {
+        store.request(RequestRecord {
+            id: id.into(),
+            rid: None,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            model: model.into(),
+            stream: false,
+            body: Bytes::new(),
+        });
+        store.upstream(
+            id,
+            UpstreamRecord {
+                provider: "prov".into(),
+                url: "http://127.0.0.1:19100/v1/chat/completions".into(),
+                model: model.into(),
+                attempt: 0,
+                headers: Vec::new(),
+                body: Bytes::new(),
+                proxy: Some("http://127.0.0.1:8118".into()),
+                lane_id: Some(lane.into()),
+                public_ip: Some("198.51.100.4".into()),
+                group64: Some("2001:db8:1:2::/64".into()),
+                wait_ms: waited_ms,
+                retry_ms: 0,
+                account: Some("acct-7".into()),
+                combo_name: None,
+                combo_path: None,
+            },
+        );
+        store.response(
+            id,
+            ResponseRecord {
+                status,
+                headers: Vec::new(),
+                streamed: false,
+                body: Bytes::new(),
+            },
+        );
+        if (200..300).contains(&status) {
+            store.usage(
+                id,
+                &crate::stream::Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    cache_read: 2,
+                    cache_write: 1,
+                    reasoning: 3,
+                    compressed: 0,
+                    total_tokens: 15,
+                },
+            );
+        }
+    }
+
+    fn operator_gateway(label: &str) -> (Arc<Gateway>, Arc<StoreLedger>, std::path::PathBuf) {
+        let dir = unique_root(label);
+        let store = Arc::new(StoreLedger::open(dir.join("arouter.db")).unwrap());
+        let cfg = crate::router::Config {
+            ui_token: Some("ui-test".into()),
+            data_root: dir.display().to_string(),
+            providers: vec![crate::router::ProviderConfig {
+                name: "prov".into(),
+                base_url: "https://example.com/v1".into(),
+                models: vec!["m".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gw = Gateway::new_with_store(cfg, store.clone(), Some(store.clone()));
+        (gw, store, dir)
+    }
+
+    #[test]
+    fn action_payload_is_additive_and_old_wire_still_parses() {
+        let old: ActionResult = serde_json::from_str(r#"{"ok":true,"message":"legacy"}"#).unwrap();
+        assert_eq!(old.data, Value::Null);
+        let wire = serde_json::to_value(&old).unwrap();
+        assert_eq!(wire["data"], Value::Null);
+        assert_eq!(wire["message"], "legacy");
+
+        let legacy_action: UiAction = serde_json::from_str(r#"{"action":"clear_logs"}"#).unwrap();
+        assert_eq!(legacy_action.name(), "clear_logs");
+        assert_eq!(
+            legacy_action,
+            UiAction::ClearLogs {
+                kind: String::new()
+            }
+        );
+        let query: UiAction =
+            serde_json::from_str(r#"{"action":"query_requests","limit":10}"#).unwrap();
+        assert_eq!(
+            query,
+            UiAction::QueryRequests {
+                limit: 10,
+                offset: 0,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            }
+        );
+        let detail: UiAction =
+            serde_json::from_str(r#"{"action":"request_detail","id":7}"#).unwrap();
+        assert_eq!(detail, UiAction::RequestDetail { id: 7 });
+    }
+
+    #[tokio::test]
+    async fn journal_actions_query_detail_export_and_clear() {
+        let (gw, store, dir) = operator_gateway("ui-journal");
+        seed_turn(&store, "r1", "m1", 200, "lane-a", 12);
+        seed_turn(&store, "r2", "m1", 500, "lane-b", 0);
+        seed_turn(&store, "r3", "m2", 200, "lane-c", 30);
+
+        let page = gw
+            .run_action(UiAction::QueryRequests {
+                limit: 2,
+                offset: 1,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(page.ok, "{page:?}");
+        assert_eq!(page.data["count"], 2);
+        assert_eq!(page.data["limit"], 2);
+        assert_eq!(page.data["offset"], 1);
+        let rows = page.data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["lane_id"], "lane-b");
+        assert_eq!(rows[0]["account"], "acct-7");
+        assert_eq!(rows[0]["public_ip"], "198.51.100.4");
+        assert_eq!(rows[0]["group64"], "2001:db8:1:2::/64");
+        assert_eq!(rows[0]["attempts"], 1);
+        assert_eq!(rows[0]["waited_ms"], 0);
+        let id = rows[0]["id"].as_i64().unwrap();
+
+        let filtered = gw
+            .run_action(UiAction::QueryRequests {
+                limit: 50,
+                offset: 0,
+                model: "m1".into(),
+                status: "error".into(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(filtered.ok, "{filtered:?}");
+        assert_eq!(filtered.data["count"], 1);
+        assert_eq!(filtered.data["rows"][0]["http_status"], 500);
+
+        let detail = gw.run_action(UiAction::RequestDetail { id }).await;
+        assert!(detail.ok, "{detail:?}");
+        assert_eq!(detail.data["row"]["id"], id);
+        assert_eq!(detail.data["row"]["lane_id"], "lane-b");
+        let missing = gw.run_action(UiAction::RequestDetail { id: 999_999 }).await;
+        assert!(!missing.ok);
+
+        let csv = gw
+            .run_action(UiAction::ExportLogs {
+                kind: "request".into(),
+                format: "csv".into(),
+                limit: 10,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(csv.ok, "{csv:?}");
+        assert_eq!(csv.data["format"], "csv");
+        assert_eq!(csv.data["count"], 3);
+        let body = csv.data["content"].as_str().unwrap();
+        assert!(body.starts_with("id,ts,rid"), "{body}");
+        assert!(body.contains("lane-a") && body.contains("lane-c"));
+
+        let json_export = gw
+            .run_action(UiAction::ExportLogs {
+                kind: "request".into(),
+                format: "json".into(),
+                limit: 2,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(json_export.ok);
+        let exported: Vec<Value> =
+            serde_json::from_str(json_export.data["content"].as_str().unwrap()).unwrap();
+        assert_eq!(exported.len(), 2);
+
+        let bad_format = gw
+            .run_action(UiAction::ExportLogs {
+                kind: "request".into(),
+                format: "xml".into(),
+                limit: 10,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(!bad_format.ok, "format is validated");
+
+        let cleared = gw
+            .run_action(UiAction::ClearLogs {
+                kind: "request".into(),
+            })
+            .await;
+        assert!(cleared.ok, "{cleared:?}");
+        assert_eq!(cleared.data["cleared"], 3);
+        assert!(store.request_logs(10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn analytics_and_snapshot_report_usage_egress_and_telemetry() {
+        let (gw, store, dir) = operator_gateway("ui-analytics");
+        seed_turn(&store, "r1", "m1", 200, "lane-a", 8);
+        seed_turn(&store, "r2", "m1", 500, "lane-b", 0);
+        store.event(rr_store::NewEvent {
+            source: "proxy".into(),
+            kind: "proxy_test".into(),
+            lane_id: "198.51.100.4".into(),
+            data: json!({
+                "proxy": "http://127.0.0.1:8118",
+                "ip": "198.51.100.4",
+                "provider": "prov",
+                "status": 200,
+                "ok": true,
+                "message": "connect ok",
+                "latency_ms": 21
+            }),
+            ..Default::default()
+        });
+
+        let analytics = gw.run_action(UiAction::UsageAnalytics { days: 90 }).await;
+        assert!(analytics.ok, "{analytics:?}");
+        assert_eq!(analytics.data["days"], 90);
+        assert_eq!(analytics.data["totals"]["requests"], 2);
+        assert_eq!(analytics.data["totals"]["errors"], 1);
+        assert_eq!(analytics.data["totals"]["prompt"], 10);
+        assert_eq!(analytics.data["totals"]["completion"], 5);
+        assert_eq!(analytics.data["totals"]["cache_read"], 2);
+        assert_eq!(analytics.data["by_model"][0]["model"], "m1");
+        assert_eq!(analytics.data["by_model"][0]["requests"], 2);
+        assert_eq!(analytics.data["by_model"][0]["prompt"], 10);
+        assert_eq!(analytics.data["by_provider"][0]["provider"], "prov");
+        assert!(analytics.data["by_model"][0]["last_used"].is_string());
+        assert_eq!(analytics.data["series"].as_array().unwrap().len(), 1);
+        assert_eq!(analytics.data["per_day_model"].as_array().unwrap().len(), 1);
+
+        let bad_days = gw.run_action(UiAction::UsageAnalytics { days: 30 }).await;
+        assert!(!bad_days.ok, "only 90/365 are supported");
+
+        let daily = gw.run_action(UiAction::DailyUsage { days: 90 }).await;
+        assert!(daily.ok, "{daily:?}");
+        assert_eq!(daily.data["available"], true);
+        assert_eq!(daily.data["requests"], 2);
+        assert_eq!(daily.data["series"].as_array().unwrap().len(), 1);
+
+        let egress = gw
+            .run_action(UiAction::QueryEgress {
+                limit: 10,
+                since: String::new(),
+            })
+            .await;
+        assert!(egress.ok, "{egress:?}");
+        assert_eq!(egress.data["count"], 1);
+        assert_eq!(egress.data["rows"][0]["kind"], "proxy_test");
+        assert_eq!(egress.data["rows"][0]["ok"], true);
+        assert_eq!(egress.data["rows"][0]["latency_ms"], 21);
+
+        let snapshot = gw.snapshot();
+        assert!(snapshot.usage.available);
+        assert_eq!(snapshot.usage.totals_90d.requests, 2);
+        assert_eq!(snapshot.usage.today.requests, 2);
+        assert_eq!(snapshot.egress.len(), 1);
+        assert_eq!(snapshot.egress[0].proxy, "http://127.0.0.1:8118");
+        let request = &snapshot.requests[0];
+        assert_eq!(request.account, "acct-7");
+        assert_eq!(request.lane_id, "lane-b");
+        assert_eq!(request.waited_ms, 0);
+        assert!(!snapshot.health.is_empty() || snapshot.health_checked_at_ms == 0);
+
+        let proxies_csv = gw
+            .run_action(UiAction::ExportLogs {
+                kind: "proxies".into(),
+                format: "csv".into(),
+                limit: 10,
+                model: String::new(),
+                status: String::new(),
+                since: String::new(),
+                q: String::new(),
+            })
+            .await;
+        assert!(proxies_csv.ok, "{proxies_csv:?}");
+        assert!(proxies_csv.data["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("id,ts,kind,proxy"));
+
+        let cleared = gw
+            .run_action(UiAction::ClearLogs {
+                kind: "proxies".into(),
+            })
+            .await;
+        assert!(cleared.ok);
+        assert_eq!(cleared.data["cleared"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_health_backoff_respects_retry_after_and_recovers() {
+        let _guard = KEY_HEALTH_TEST_LOCK.lock().unwrap();
+        reset_key_health();
+        let provider = "p-key-health";
+        let key = "sk-key-health-1";
+        let key_id = provider_key_id(key);
+        let t0 = 1_000_000_000_000i64;
+
+        record_key_result_at(provider, key, 429, Some("5"), t0);
+        let cooling = key_health_state_at(provider, &key_id, t0 + 1_000).unwrap();
+        assert!(cooling.available);
+        assert!(!cooling.healthy);
+        assert_eq!(cooling.backoff_secs, 4);
+        assert_eq!(cooling.failures, 1);
+        assert_eq!(cooling.backoff_level, 1);
+        assert_eq!(cooling.requests, 1);
+        assert_eq!(cooling.errors, 1);
+        assert_eq!(cooling.last_status, 429);
+
+        // Expiry recovers without a success answer (the key is usable again).
+        let recovered = key_health_state_at(provider, &key_id, t0 + 5_001).unwrap();
+        assert!(recovered.healthy);
+        assert_eq!(recovered.backoff_secs, 0);
+        assert_eq!(recovered.failures, 0);
+
+        // A second 429 without Retry-After doubles the base cooldown.
+        record_key_result_at(provider, key, 429, None, t0 + 10_000);
+        let doubled = key_health_state_at(provider, &key_id, t0 + 10_001).unwrap();
+        assert_eq!(doubled.backoff_secs, 120);
+        assert_eq!(doubled.backoff_level, 2);
+        assert_eq!(doubled.requests, 2);
+
+        // Any 2xx clears failures/backoff.
+        record_key_result_at(provider, key, 200, None, t0 + 200_000);
+        let healthy = key_health_state_at(provider, &key_id, t0 + 200_001).unwrap();
+        assert!(healthy.healthy);
+        assert_eq!(healthy.backoff_secs, 0);
+        assert_eq!(healthy.failures, 0);
+        assert_eq!(healthy.backoff_level, 0);
+        assert_eq!(healthy.requests, 3);
+        assert_eq!(healthy.errors, 2);
+
+        // Three consecutive 5xx answers cooldown instead of penalising a 400.
+        record_key_result_at(provider, key, 500, None, t0 + 300_000);
+        record_key_result_at(provider, key, 500, None, t0 + 300_001);
+        record_key_result_at(provider, key, 500, None, t0 + 300_002);
+        let disabled = key_health_state_at(provider, &key_id, t0 + 300_003).unwrap();
+        assert!(!disabled.healthy);
+        assert_eq!(disabled.backoff_secs, 60);
+        assert_eq!(disabled.failures, 3);
+        reset_key_health();
+        assert!(key_health_state(provider, &key_id).is_none());
+    }
+
+    #[test]
+    fn snapshot_exposes_tracked_key_health() {
+        let _guard = KEY_HEALTH_TEST_LOCK.lock().unwrap();
+        reset_key_health();
+        let cfg = crate::router::Config {
+            providers: vec![crate::router::ProviderConfig {
+                name: "key-health-prov".into(),
+                base_url: "https://example.com/v1".into(),
+                api_keys: vec!["sk-snapshot-health".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        record_key_result("key-health-prov", "sk-snapshot-health", 429, Some("30"));
+        let snapshot = gateway.snapshot();
+        let key = &snapshot.providers[0].keys[0];
+        assert!(key.enabled);
+        assert!(key.health_available);
+        assert!(!key.healthy);
+        assert!(key.backoff_secs > 0 && key.backoff_secs <= 30);
+        assert_eq!(key.failures, 1);
+        assert_eq!(key.quota, None);
+        reset_key_health();
+    }
+
+    #[tokio::test]
+    async fn healthcheck_probes_a_local_mock_and_caches_the_row() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/models",
+                get(|| async { "{\"object\":\"list\",\"data\":[]}" }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+        let name = format!("mock-health-{}", addr.port());
+        let cfg = crate::router::Config {
+            providers: vec![crate::router::ProviderConfig {
+                name: name.clone(),
+                base_url: format!("http://{addr}/v1"),
+                models: vec!["m".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+
+        let live = gateway
+            .run_action(UiAction::Healthcheck {
+                provider: name.clone(),
+            })
+            .await;
+        assert!(live.ok, "{live:?}");
+        assert_eq!(live.data["cached"], false);
+        let row = &live.data["rows"][0];
+        assert_eq!(row["name"], name);
+        assert_eq!(row["type"], "provider");
+        assert_eq!(row["route"], "direct");
+        assert_eq!(row["transport_ready"], true);
+        assert_eq!(row["http"], 200);
+        assert_eq!(row["ok"], true);
+        assert!(row["latency_ms"].as_i64().unwrap() >= 0);
+
+        let cached = gateway
+            .run_action(UiAction::Healthcheck {
+                provider: name.clone(),
+            })
+            .await;
+        assert!(cached.ok, "{cached:?}");
+        assert_eq!(cached.data["cached"], true);
+        assert_eq!(cached.data["rows"][0]["http"], 200);
+
+        let unknown = gateway
+            .run_action(UiAction::Healthcheck {
+                provider: "no-such-provider".into(),
+            })
+            .await;
+        assert!(!unknown.ok);
+        assert!(unknown.message.contains("unknown provider"));
+
+        let snapshot = gateway.snapshot();
+        assert_eq!(snapshot.health.len(), 1);
+        assert!(snapshot.health_checked_at_ms > 0);
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rr-ui-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_config(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn operator_actions_parse_new_and_legacy_wire_names() {
+        let sync: UiAction = serde_json::from_str(
+            r#"{"action":"sync_provider_models","provider":"p","prune":true}"#,
+        )
+        .unwrap();
+        assert_eq!(sync.name(), "sync_provider_models");
+        let disabled: UiAction = serde_json::from_str(
+            r#"{"action":"set_model_enabled","provider":"p","model":"m","enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.name(), "set_model_enabled");
+        let save: UiAction =
+            serde_json::from_str(r#"{"action":"save_config","config":"providers: {}"}"#).unwrap();
+        assert_eq!(save.name(), "save_config");
+        let upsert: UiAction = serde_json::from_str(
+            r#"{"action":"upsert_provider","name":"p","base_url":"https://x/v1",
+                "auth_mode":"public","headers":{"x-api-key":"v"},"timeout_s":30}"#,
+        )
+        .unwrap();
+        match upsert {
+            UiAction::UpsertProvider(input) => {
+                assert_eq!(input.name, "p");
+                assert_eq!(input.auth_mode.as_deref(), Some("public"));
+                assert_eq!(input.timeout_s, Some(30));
+                assert_eq!(input.headers.unwrap()["x-api-key"], "v");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let combo: UiAction = serde_json::from_str(
+            r#"{"action":"combo_save","combo":{"id":"","name":"c","model":"m",
+                "steps":[{"id":"s","kind":"step","provider":"p","model":"m"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(combo.name(), "combo_save");
+    }
+
+    #[tokio::test]
+    async fn upsert_provider_partially_merges_and_persists_yaml() {
+        use crate::provider_input::ProviderInput;
+        use crate::router::{Config, ProviderConfig};
+
+        let dir = temp_dir("upsert");
+        let path = write_config(
+            &dir,
+            r#"
+providers:
+  p:
+    type: openai-compatible
+    base_url: https://old/v1
+    api_keys: [sk-live]
+    models: [old]
+    transport:
+      mode: gate
+    auth_mode: public
+    timeout_s: 120
+    model_reasoning:
+      old: max
+"#,
+        );
+        let cfg = Config {
+            providers: vec![ProviderConfig {
+                name: "p".into(),
+                base_url: "https://old/v1".into(),
+                api_keys: vec!["sk-live".into()],
+                models: vec!["old".into()],
+                transport: "gate".into(),
+                auth_mode: "public".into(),
+                timeout_s: 120,
+                model_reasoning: [("old".to_string(), "max".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..ProviderConfig::default()
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        gateway.set_config_path(&path);
+
+        let result = gateway
+            .run_action(UiAction::UpsertProvider(ProviderInput {
+                name: "p".into(),
+                models: Some(vec!["new".into()]),
+                ..ProviderInput::default()
+            }))
+            .await;
+        assert!(result.ok, "{result:?}");
+        let live = gateway.router.provider("p").unwrap();
+        assert_eq!(live.models, vec!["new".to_string()]);
+        assert_eq!(live.api_keys, vec!["sk-live".to_string()]);
+        assert_eq!(live.auth_mode, "public");
+        assert_eq!(live.transport, "gate");
+        assert_eq!(live.timeout_s, 120);
+        assert_eq!(live.model_reasoning["old"], "max");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(yaml.contains("sk-live"), "secrets survive a partial edit");
+        assert!(yaml.contains("new"));
+        assert!(yaml.contains("auth_mode: public"));
+        assert!(yaml.contains("max"));
+
+        let read = gateway.run_action(UiAction::ConfigGet).await;
+        assert!(read.ok, "{read:?}");
+        assert!(!read.data["config"].as_str().unwrap().contains("sk-live"));
+        let save = gateway
+            .run_action(UiAction::ConfigSave {
+                config: read.data["config"].as_str().unwrap().to_string(),
+            })
+            .await;
+        assert!(save.ok, "{save:?}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sk-live"));
+    }
+
+    #[tokio::test]
+    async fn model_sync_unions_upstream_and_model_test_uses_the_router() {
+        use crate::router::{Config, ProviderConfig};
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async {
+                        "{\"data\":[{\"id\":\"m1\"},{\"id\":\"m2\"},{\"id\":\"m1\"}]}"
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(|| async {
+                        axum::Json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": "pong"}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                        }))
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+        let name = format!("mock-sync-{}", addr.port());
+        let dir = temp_dir("model-sync");
+        let path = write_config(
+            &dir,
+            &format!(
+                "providers:\n  {name}:\n    base_url: http://{addr}/v1\n    models: [local]\n    transport:\n      mode: direct\n"
+            ),
+        );
+        let cfg = Config {
+            providers: vec![ProviderConfig {
+                name: name.clone(),
+                base_url: format!("http://{addr}/v1"),
+                models: vec!["local".into()],
+                ..ProviderConfig::default()
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        gateway.set_config_path(&path);
+
+        let sync = gateway
+            .run_action(UiAction::SyncProviderModels {
+                provider: name.clone(),
+                prune: false,
+            })
+            .await;
+        assert!(sync.ok, "{sync:?}");
+        assert_eq!(sync.data["added"], 2);
+        assert_eq!(
+            gateway.router.provider(&name).unwrap().models,
+            vec!["local".to_string(), "m1".into(), "m2".into()]
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains("m1"));
+
+        let test = gateway
+            .run_action(UiAction::ModelTest {
+                provider: name.clone(),
+                model: "m2".into(),
+                prompt: "ping".into(),
+                max_tokens: 8,
+            })
+            .await;
+        assert!(test.ok, "{test:?}");
+        assert_eq!(test.data["status"], 200);
+        assert_eq!(test.data["content_preview"], "pong");
+
+        let key = "sk-probe";
+        gateway
+            .router
+            .upsert_provider(ProviderConfig {
+                name: name.clone(),
+                base_url: format!("http://{addr}/v1"),
+                models: vec!["m1".into()],
+                api_keys: vec![key.into()],
+                ..ProviderConfig::default()
+            })
+            .unwrap();
+        let probe = gateway
+            .run_action(UiAction::TestKey {
+                provider: name.clone(),
+                key_id: provider_key_id(key),
+                model: String::new(),
+            })
+            .await;
+        assert!(probe.ok, "{probe:?}");
+        assert_eq!(probe.data["status"], 200);
+        assert_eq!(probe.data["key_id"], provider_key_id(key));
+        assert_eq!(probe.data["content_preview"], "pong");
+
+        let missing = gateway
+            .run_action(UiAction::TestKey {
+                provider: name,
+                key_id: "deadbeef".into(),
+                model: String::new(),
+            })
+            .await;
+        assert!(!missing.ok);
+    }
+
+    #[tokio::test]
+    async fn provider_edits_persist_live_only_providers_to_yaml() {
+        use crate::router::{Config, ProviderConfig};
+
+        let dir = temp_dir("live-yaml");
+        let path = write_config(&dir, "providers: {}\n");
+        let cfg = Config {
+            providers: vec![ProviderConfig {
+                name: "live".into(),
+                base_url: "https://live/v1".into(),
+                models: vec!["m".into()],
+                api_keys: vec!["sk-live".into()],
+                ..ProviderConfig::default()
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        gateway.set_config_path(&path);
+
+        let disabled = gateway
+            .run_action(UiAction::SetModelEnabled {
+                provider: "live".into(),
+                model: "m".into(),
+                enabled: Some(false),
+                disabled: None,
+            })
+            .await;
+        assert!(disabled.ok, "{disabled:?}");
+        assert_eq!(disabled.data["persisted"], true);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("live:"), "{raw}");
+        assert!(raw.contains("https://live/v1"), "{raw}");
+        assert!(raw.contains("sk-live"), "{raw}");
+        assert!(raw.contains("disabled_models"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn combo_actions_round_trip_and_validate_the_graph() {
+        use rr_store::ComboStep;
+
+        let dir = temp_dir("combos");
+        let db = dir.join("state.db");
+        let store = Arc::new(StoreLedger::open(&db).unwrap());
+        let cfg = crate::router::Config::default();
+        let gateway = Gateway::new_with_store(cfg, store.clone(), Some(store.clone()));
+
+        let combo = crate::combos::ComboView {
+            name: "fallback".into(),
+            model: "m".into(),
+            steps: vec![
+                ComboStep {
+                    id: "start".into(),
+                    kind: "start".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                    to: "finish".into(),
+                    ..ComboStep::default()
+                },
+                ComboStep {
+                    id: "finish".into(),
+                    kind: "finish".into(),
+                    stop: true,
+                    ..ComboStep::default()
+                },
+            ],
+            ..crate::combos::ComboView::default()
+        };
+        let saved = gateway
+            .run_action(UiAction::combo_save(combo.clone()))
+            .await;
+        assert!(saved.ok, "{saved:?}");
+        let id = saved.data["combo"]["id"].as_str().unwrap().to_string();
+        assert!(!id.is_empty());
+        let list = gateway.run_action(UiAction::ComboList).await;
+        assert!(list.ok, "{list:?}");
+        assert_eq!(list.data["combos"].as_array().unwrap().len(), 1);
+        assert_eq!(list.data["combos"][0]["steps"][0]["to"], "finish");
+
+        let mut cycle = combo.clone();
+        cycle.name = "cycle".into();
+        cycle.steps[1].to = "start".into();
+        let rejected = gateway.run_action(UiAction::combo_save(cycle)).await;
+        assert!(!rejected.ok);
+        assert!(rejected.message.contains("forward"), "{}", rejected.message);
+
+        let deleted = gateway.run_action(UiAction::ComboDelete { id }).await;
+        assert!(deleted.ok, "{deleted:?}");
+        let empty = gateway.run_action(UiAction::ComboList).await;
+        assert_eq!(empty.data["combos"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bypass_catalog_is_a_parseable_panel_payload() {
+        let gateway = Gateway::new(Default::default(), Arc::new(crate::ledger::NoopLedger));
+        // The panel action is async; the catalog method itself is the contract.
+        let result = gateway.bypass_catalog_action();
+        assert!(result.ok, "{result:?}");
+        let catalog = result.data["catalog"].as_array().unwrap();
+        assert!(catalog.len() >= 7);
+        assert_eq!(catalog[0]["id"], "current");
+        assert!(catalog.iter().any(|row| row["id"] == "kit:text"));
+        assert_eq!(result.data["default_model"], "deepseek-v4.1-flash-free");
+
+        let run = gateway.bypass_run_action(8, "m", false);
+        assert!(!run.ok, "execution must not be faked");
+        assert!(!run.message.is_empty());
+        assert_eq!(run.data["plan"]["fresh"], 5);
     }
 }

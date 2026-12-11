@@ -8,6 +8,7 @@
 //! filter and the think-only retry read a full upstream body.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,7 +42,9 @@ use crate::router::{
     VirtualKeyConfig,
 };
 use crate::store_ledger::StoreLedger;
-use crate::stream::{relay_non_sse, relay_sse, RelayOptions, RelayOutcome, SseSink};
+use crate::stream::{
+    chunk_has_data, relay_non_sse, relay_sse, RelayOptions, RelayOutcome, SseSink, StreamWatchdog,
+};
 use crate::tools::{
     declared_tool_names, fill_reasoning_as_answer, filter_declared_tool_calls,
     retry_body_after_empty, think_only_body,
@@ -107,6 +110,7 @@ impl ControlPlane {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum AuthKind {
     Admin,
     Key(KeyRecord),
@@ -139,6 +143,10 @@ pub struct Gateway {
     /// Admin/UI listener (separate from the OpenAI listener).
     pub ui_listen: Option<String>,
     pub data_root: String,
+    /// Config file the process was started with. The panel's config editor
+    /// persists provider edits back to this path; `None` means the daemon
+    /// runs on built-in defaults and has no file to write.
+    pub config_path: Mutex<Option<PathBuf>>,
     pub metrics: Arc<GatewayMetrics>,
     pub logs: Arc<LogRing>,
     pub events: Arc<EventHub>,
@@ -332,6 +340,7 @@ impl Gateway {
             control,
             ui_listen,
             data_root,
+            config_path: Mutex::new(None),
             metrics: Arc::new(GatewayMetrics::new()),
             logs: Arc::new(LogRing::default()),
             events,
@@ -341,6 +350,24 @@ impl Gateway {
             client: ui_api::new_http_client(),
             counter: AtomicU64::new(1),
         })
+    }
+
+    /// Remember the config file the daemon was started with. The config
+    /// editor uses it as the save target; callers that run from defaults
+    /// simply never call this.
+    pub fn set_config_path(&self, path: impl Into<PathBuf>) {
+        *self
+            .config_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.into());
+    }
+
+    /// Config file backing this gateway, when it was started from one.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Authenticated panel API router (mount on the UI listener).
@@ -505,6 +532,7 @@ impl Gateway {
                         .status(StatusCode::from_u16(record.status).unwrap_or(StatusCode::OK))
                         .header(CONTENT_TYPE, record.content_type)
                         .header("x-idempotent-replay", "true")
+                        .header("X-AiRouter-Idempotent", "replay")
                         .body(Body::from(record.body))
                         .map_err(|_| {
                             error_response(&GatewayError::Transport(
@@ -743,6 +771,10 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
         Ok(auth) => auth,
         Err(e) => return error_response(&e),
     };
+    let vk = match &auth {
+        AuthKind::Key(record) => record.id.to_string(),
+        AuthKind::Admin => String::new(),
+    };
     let control = match gw.begin_control(&auth, &headers, &body, parsed.stream) {
         Ok(control) => control,
         Err(response) => return response,
@@ -802,7 +834,8 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
             if let Some(control) = &control {
                 control.release();
             }
-            return error_response(&e);
+            let response = error_response(&e);
+            return apply_telemetry(response, &gw, &vk, &parsed.model, "", started);
         }
     };
 
@@ -811,6 +844,7 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
             gw,
             id,
             parsed.model,
+            vk,
             body,
             declared,
             first,
@@ -823,6 +857,7 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
             gw,
             id,
             parsed.model,
+            vk,
             body,
             declared,
             first,
@@ -839,6 +874,7 @@ fn stream_response(
     gw: Arc<Gateway>,
     id: String,
     model: String,
+    vk: String,
     body: Bytes,
     declared: Option<std::collections::HashSet<String>>,
     first: UpstreamResponse,
@@ -863,6 +899,8 @@ fn stream_response(
     let task_model = model.clone();
     let task_upstream_model = first.model.clone();
     let provider = first.provider.clone();
+    let telemetry_provider = provider.clone();
+    let telemetry_gw = gw.clone();
     tokio::spawn(async move {
         let mut sink = ChannelSink { tx };
         let mut resp = first;
@@ -944,7 +982,7 @@ fn stream_response(
     });
 
     let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    Response::builder()
+    let response = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")
@@ -952,7 +990,15 @@ fn stream_response(
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             error_response(&GatewayError::Transport("response build failed".into()))
-        })
+        });
+    apply_telemetry(
+        response,
+        &telemetry_gw,
+        &vk,
+        &model,
+        &telemetry_provider,
+        started,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -960,6 +1006,7 @@ async fn non_stream_response(
     gw: Arc<Gateway>,
     id: String,
     model: String,
+    vk: String,
     body: Bytes,
     declared: Option<std::collections::HashSet<String>>,
     first: UpstreamResponse,
@@ -1097,9 +1144,10 @@ async fn non_stream_response(
         if let Some(ra) = resp.retry_after.as_deref() {
             builder = builder.header(RETRY_AFTER, ra);
         }
-        return builder.body(Body::from(data)).unwrap_or_else(|_| {
+        let response = builder.body(Body::from(data)).unwrap_or_else(|_| {
             error_response(&GatewayError::Transport("response build failed".into()))
         });
+        return apply_telemetry(response, &gw, &vk, &model, &resp.provider, started);
     }
     let err = GatewayError::Transport("non-stream retry loop exhausted".into());
     gw.metrics.record(started.elapsed(), 0, 0, true);
@@ -1178,6 +1226,10 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         Err(e) => return error_response(&GatewayError::BadRequest(e.to_string())),
     };
     let ctx = rr_responses::ResponseContext::from_request(&parsed);
+    let vk = match &auth {
+        AuthKind::Key(record) => record.id.to_string(),
+        AuthKind::Admin => String::new(),
+    };
     let control = match gw.begin_control(&auth, &headers, &body, stream) {
         Ok(control) => control,
         Err(response) => return response,
@@ -1231,15 +1283,18 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
             if let Some(control) = &control {
                 control.release();
             }
-            return responses_error_response(&ctx, &e);
+            let response = responses_error_response(&ctx, &e);
+            return apply_telemetry(response, &gw, &vk, &model, "", started);
         }
     };
 
     if stream {
-        responses_stream(gw, id, path, ctx, first, started, active, control)
+        responses_stream(
+            gw, id, path, ctx, declared, vk, first, started, active, control,
+        )
     } else {
         responses_non_stream(
-            gw, id, model, path, chat_body, declared, ctx, first, started, active, control,
+            gw, id, model, vk, path, chat_body, declared, ctx, first, started, active, control,
         )
         .await
     }
@@ -1289,6 +1344,8 @@ fn responses_stream(
     id: String,
     path: String,
     ctx: rr_responses::ResponseContext,
+    declared: Option<HashSet<String>>,
+    vk: String,
     first: UpstreamResponse,
     started: Instant,
     active: ActiveGuard,
@@ -1308,11 +1365,16 @@ fn responses_stream(
     let task_id = id.clone();
     let task_path = path;
     let task_model = ctx.model.clone();
+    let telemetry_model = ctx.model.clone();
     let task_upstream_model = first.model.clone();
     let provider = first.provider.clone();
+    let telemetry_provider = provider.clone();
+    let telemetry_gw = gw.clone();
     tokio::spawn(async move {
         let mut sink = ChannelSink { tx };
-        let mut translator = rr_responses::ChatToResponsesStream::new(ctx.clone());
+        let mut translator =
+            rr_responses::ChatToResponsesStream::new(ctx.clone()).with_allowed_tools(declared);
+        let mut watchdog = StreamWatchdog::from_env();
         let mut errored = false;
         let resp = first;
         for frame in translator.start() {
@@ -1324,9 +1386,27 @@ fn responses_stream(
             match resp.body {
                 UpstreamBody::Stream(mut stream) => {
                     use futures_util::StreamExt;
-                    while let Some(item) = stream.next().await {
+                    loop {
+                        let item = match watchdog.wait_timeout() {
+                            Some(limit) => match tokio::time::timeout(limit, stream.next()).await {
+                                Err(_) => {
+                                    let reason = if watchdog.absolute_expired() {
+                                        "upstream absolute stream cap reached"
+                                    } else {
+                                        "upstream idle timeout"
+                                    };
+                                    Some(Err(reason.to_string()))
+                                }
+                                Ok(item) => item,
+                            },
+                            None => stream.next().await,
+                        };
+                        let Some(item) = item else { break };
                         match item {
                             Ok(chunk) => {
+                                if chunk_has_data(&chunk) {
+                                    watchdog.progress();
+                                }
                                 for frame in translator.push(&chunk) {
                                     if sink.raw(&frame).is_err() {
                                         return;
@@ -1437,7 +1517,7 @@ fn responses_stream(
         drop(active);
     });
     let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    Response::builder()
+    let response = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")
@@ -1445,7 +1525,15 @@ fn responses_stream(
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             error_response(&GatewayError::Transport("response build failed".into()))
-        })
+        });
+    apply_telemetry(
+        response,
+        &telemetry_gw,
+        &vk,
+        &telemetry_model,
+        &telemetry_provider,
+        started,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,6 +1541,7 @@ async fn responses_non_stream(
     gw: Arc<Gateway>,
     id: String,
     model: String,
+    vk: String,
     path: String,
     body: Bytes,
     declared: Option<HashSet<String>>,
@@ -1605,13 +1694,14 @@ async fn responses_non_stream(
             ),
         );
         drop(active);
-        return Response::builder()
+        let response = Response::builder()
             .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK))
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(out))
             .unwrap_or_else(|_| {
                 error_response(&GatewayError::Transport("response build failed".into()))
             });
+        return apply_telemetry(response, &gw, &vk, &model, &resp.provider, started);
     }
     let err = GatewayError::Transport("Responses non-stream retry loop exhausted".into());
     gw.metrics.record(started.elapsed(), 0, 0, true);
@@ -1899,6 +1989,35 @@ fn error_response(err: &GatewayError) -> Response {
     builder
         .body(Body::from(body.to_string()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Copy the Go telemetry headers onto a response. `X-AiRouter-Key` is the
+/// virtual key id, exactly Go's `vk`; an admin call has no key header.
+fn apply_telemetry(
+    mut response: Response,
+    gw: &Gateway,
+    vk: &str,
+    model: &str,
+    provider: &str,
+    started: Instant,
+) -> Response {
+    if !gw.router.telemetry_enabled() {
+        return response;
+    }
+    let headers = response.headers_mut();
+    let mut put = |name: &'static str, value: &str| {
+        if !value.is_empty() {
+            if let Ok(value) = axum::http::HeaderValue::from_str(value) {
+                headers.insert(axum::http::HeaderName::from_static(name), value);
+            }
+        }
+    };
+    put("x-airouter-provider", provider);
+    put("x-airouter-key", vk);
+    put("x-airouter-model", model);
+    let latency = started.elapsed().as_millis().to_string();
+    put("x-airouter-latency-ms", &latency);
+    response
 }
 
 /// Bind `listen` and serve the gateway until the process stops.

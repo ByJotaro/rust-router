@@ -30,14 +30,23 @@ mod driver;
 pub mod error;
 pub mod lane;
 mod netstack;
+pub mod path;
 mod proxy;
-mod transport;
+mod socks5udp;
+mod ssudp;
+pub mod transport;
 
 pub use account::{list_accounts, register, register_sync, AccountInfo, Identity};
 pub use driver::{loopback, DriverLaneStatus, WarpDriver, WarpDriverConfig};
 pub use error::{Result, WarpError};
 pub use lane::{group64, parse_public_ip, EgressInfo, LaneConfig, LaneStatus, WarpLane};
-pub use transport::{probe_endpoint, EndpointHealth, DEFAULT_ENDPOINTS};
+pub use path::{
+    EndpointTarget, PathChoice, PathPolicy, PathSelector, Socks5Auth, Socks5Path, SsMethod, SsPath,
+    TransportPath,
+};
+pub use transport::{
+    probe_endpoint, DirectTransport, EndpointHealth, PacketTransport, DEFAULT_ENDPOINTS,
+};
 
 pub const CRATE: &str = "rr-warp";
 

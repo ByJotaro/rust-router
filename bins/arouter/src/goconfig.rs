@@ -58,11 +58,6 @@ pub fn convert(go: &ArouterConfig) -> Converted {
                 "provider {name}: model_map is not supported by the Rust runtime; upstream ids stay unchanged"
             ));
         }
-        if p.responses_api {
-            warnings.push(format!(
-                "provider {name}: responses_api is not a separate Rust route; /v1/responses is translated to chat"
-            ));
-        }
         if !p.fallback.is_empty() {
             warnings.push(format!(
                 "provider {name}: fallbacks are not applied by the Rust runtime"
@@ -111,12 +106,6 @@ pub fn convert(go: &ArouterConfig) -> Converted {
     if !go.hub.url.trim().is_empty() && go.hub.register {
         warnings.push("hub: module registration is not implemented".into());
     }
-    if !go.routing.tiers.is_empty() {
-        warnings.push(format!(
-            "routing.strategy={} and tiers are not applied; provider declaration order is used",
-            go.routing.strategy
-        ));
-    }
 
     let config = Config {
         listen: Some(listen),
@@ -142,6 +131,17 @@ pub fn convert(go: &ArouterConfig) -> Converted {
         pool_url,
         pool_token,
         pool_static: Vec::new(),
+        routing: rr_gateway::RoutingConfig {
+            strategy: go.routing.strategy.clone(),
+            tiers: go.routing.tiers.clone(),
+            default_tier: go.routing.default_tier.clone(),
+            costs: rr_gateway::CostsConfig {
+                enabled: go.routing.costs.enabled,
+            },
+        },
+        telemetry: rr_gateway::TelemetryConfig {
+            headers: go.telemetry.headers,
+        },
         ..Default::default()
     };
     Converted { config, warnings }
@@ -218,6 +218,13 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         user_agent: p.user_agent.clone(),
         disabled_models: p.disabled_models.clone(),
         model_reasoning: p.model_reasoning.clone(),
+        responses_api: p.responses_api,
+        responses_models: p.responses_models.clone(),
+        timeout_s: p.timeout_s,
+        tier: p.tier.clone(),
+        weight: p.weight,
+        cost_per_1m_in: p.cost_per_1m_in,
+        cost_per_1m_out: p.cost_per_1m_out,
     }
 }
 
@@ -391,5 +398,50 @@ providers:
         assert_eq!(price.cost_per_1m_in, 1.5);
         assert_eq!(price.cost_per_1m_out, 2.5);
         assert!(!out.warnings.iter().any(|w| w.contains("cost accounting")));
+    }
+
+    #[test]
+    fn maps_routing_responses_timeout_and_keeps_source_untouched() {
+        let yaml = r#"
+routing:
+  strategy: weighted
+  tiers: [subscription, api, cheap, free]
+  default_tier: api
+  costs:
+    enabled: true
+telemetry:
+  headers: false
+providers:
+  native:
+    type: openai-compatible
+    base_url: https://api.example/v1
+    api_keys: [sk-test]
+    models: [resp-only]
+    responses_api: true
+    responses_models: [resp-only, other]
+    timeout_s: 42
+    tier: cheap
+    weight: 3.5
+    cost_per_1m_in: 0.25
+    cost_per_1m_out: 1.25
+"#;
+        let go = ArouterConfig::from_yaml(yaml).unwrap();
+        let out = convert(&go);
+        assert_eq!(out.config.routing.strategy, "weighted");
+        assert_eq!(out.config.routing.default_tier, "api");
+        assert!(out.config.routing.costs.enabled);
+        assert!(!out.config.telemetry.headers);
+        let provider = &out.config.providers[0];
+        assert!(provider.responses_api);
+        assert_eq!(provider.responses_models, vec!["resp-only", "other"]);
+        assert_eq!(provider.timeout_s, 42);
+        assert_eq!(provider.tier, "cheap");
+        assert_eq!(provider.weight, 3.5);
+        assert_eq!(provider.cost_per_1m_in, 0.25);
+        assert_eq!(provider.cost_per_1m_out, 1.25);
+        assert!(!out
+            .warnings
+            .iter()
+            .any(|w| w.contains("responses_api") || w.contains("routing.strategy")));
     }
 }

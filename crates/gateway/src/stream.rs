@@ -25,9 +25,115 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-/// How long a stream may be completely silent before it is cut so the caller
-/// can retry on a fresh lease. Reasoning and content bytes both slide it.
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(100);
+/// How long a stream may go without upstream DATA before it is cut so the
+/// caller can retry on a fresh lease. Mirrors Go's gateway watchdog
+/// (`internal/gateway/gateway.go`): 180 s, and comment-only keepalive lines do
+/// NOT reset it. `AI_ROUTER_GATEWAY_TIMEOUT_S` overrides it (0 disables the
+/// watchdog entirely, values below 30 are ignored like Go).
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Second cap: even a stream that keeps producing data must not live forever.
+pub const STREAM_ABSOLUTE_CAP: Duration = Duration::from_secs(30 * 60);
+/// Environment switch shared with the Go gateway.
+pub const STREAM_TIMEOUT_ENV: &str = "AI_ROUTER_GATEWAY_TIMEOUT_S";
+
+/// Idle + absolute stream watchdog. `progress` is only called for real
+/// upstream data, never for `: keepalive` comments.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamWatchdog {
+    enabled: bool,
+    idle: Duration,
+    absolute: Duration,
+    start: Instant,
+    last_progress: Instant,
+}
+
+impl StreamWatchdog {
+    pub fn new(idle: Duration, absolute: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            enabled: true,
+            idle,
+            absolute,
+            start: now,
+            last_progress: now,
+        }
+    }
+
+    /// Production configuration. `AI_ROUTER_GATEWAY_TIMEOUT_S=0` disables the
+    /// watchdog (Go returns the bare handler in that case).
+    pub fn from_env() -> Self {
+        let mut idle = STREAM_IDLE_TIMEOUT;
+        let mut enabled = true;
+        if let Ok(raw) = std::env::var(STREAM_TIMEOUT_ENV) {
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                if value == 0 {
+                    enabled = false;
+                } else if (30..=86_400).contains(&value) {
+                    idle = Duration::from_secs(value);
+                }
+            }
+        }
+        let now = Instant::now();
+        Self {
+            enabled,
+            idle,
+            absolute: STREAM_ABSOLUTE_CAP,
+            start: now,
+            last_progress: now,
+        }
+    }
+
+    /// Remaining wait before either cap fires, or `None` when the watchdog is
+    /// disabled (the caller then awaits without a timeout).
+    pub fn wait_timeout(&self) -> Option<Duration> {
+        if !self.enabled {
+            return None;
+        }
+        let idle_left = self.idle.saturating_sub(self.last_progress.elapsed());
+        let absolute_left = self.absolute.saturating_sub(self.start.elapsed());
+        Some(idle_left.min(absolute_left).max(Duration::from_millis(1)))
+    }
+
+    /// A real upstream data frame arrived; slide the idle window unless the
+    /// absolute cap has already passed (Go's `dead` guard).
+    pub fn progress(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.start.elapsed() >= self.absolute {
+            return;
+        }
+        self.last_progress = Instant::now();
+    }
+
+    pub fn absolute_expired(&self) -> bool {
+        self.enabled && self.start.elapsed() >= self.absolute
+    }
+}
+
+/// True when a chunk is only blank/comment lines (`: keepalive`). Any
+/// non-comment content counts as upstream progress.
+fn chunk_is_keepalive(chunk: &[u8]) -> bool {
+    chunk.split(|b| *b == b'\n').all(|raw| {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let line = line.trim_ascii();
+        line.is_empty() || line.starts_with(b":")
+    })
+}
+
+/// Whether a byte chunk carries at least one non-comment SSE data line. Used
+/// by response paths that do not go through [`SseRelay`].
+pub fn chunk_has_data(chunk: &[u8]) -> bool {
+    for raw in chunk.split(|b| *b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            if !rest.trim_ascii().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// How long a stream may emit only empty frames (no reasoning, no content, no
 /// calls) before it is treated as wedged.
@@ -191,7 +297,21 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: Display,
 {
-    let mut relay = SseRelay::new(opts);
+    relay_sse_with_watchdog(upstream, sink, opts, StreamWatchdog::from_env()).await
+}
+
+/// Relay with an explicit watchdog (tests use short durations).
+pub async fn relay_sse_with_watchdog<S, E>(
+    upstream: S,
+    sink: &mut dyn SseSink,
+    opts: RelayOptions<'_>,
+    watchdog: StreamWatchdog,
+) -> RelayOutcome
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Display,
+{
+    let mut relay = SseRelay::new(opts, watchdog);
     match relay.run(upstream, sink).await {
         Ok(out) => out,
         // The sink is gone (client disconnected): stop silently, do not
@@ -365,10 +485,11 @@ struct SseRelay<'a> {
     /// client already accepted.
     finish_flushed: bool,
     keepalive_start: Instant,
+    watchdog: StreamWatchdog,
 }
 
 impl<'a> SseRelay<'a> {
-    fn new(opts: RelayOptions<'a>) -> Self {
+    fn new(opts: RelayOptions<'a>, watchdog: StreamWatchdog) -> Self {
         Self {
             st: StreamState::default(),
             opts,
@@ -381,6 +502,7 @@ impl<'a> SseRelay<'a> {
             flushed_any: false,
             finish_flushed: false,
             keepalive_start: Instant::now(),
+            watchdog,
         }
     }
 
@@ -398,18 +520,38 @@ impl<'a> SseRelay<'a> {
         let mut stall_start = Instant::now();
 
         'read: loop {
-            let next = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, upstream.next()).await {
-                Err(_) => {
-                    scan_err = Some("upstream idle timeout".to_string());
-                    break 'read;
-                }
-                Ok(None) => break 'read,
-                Ok(Some(Err(e))) => {
-                    scan_err = Some(e.to_string());
-                    break 'read;
-                }
-                Ok(Some(Ok(bytes))) => bytes,
+            let next = match self.watchdog.wait_timeout() {
+                Some(limit) => match tokio::time::timeout(limit, upstream.next()).await {
+                    Err(_) => {
+                        scan_err = Some(if self.watchdog.absolute_expired() {
+                            "upstream absolute stream cap reached".to_string()
+                        } else {
+                            "upstream idle timeout".to_string()
+                        });
+                        break 'read;
+                    }
+                    Ok(None) => break 'read,
+                    Ok(Some(Err(e))) => {
+                        scan_err = Some(e.to_string());
+                        break 'read;
+                    }
+                    Ok(Some(Ok(bytes))) => bytes,
+                },
+                None => match upstream.next().await {
+                    None => break 'read,
+                    Some(Err(e)) => {
+                        scan_err = Some(e.to_string());
+                        break 'read;
+                    }
+                    Some(Ok(bytes)) => bytes,
+                },
             };
+            // Go's gateway writer advances the watchdog only for real data:
+            // `: keepalive` proves the hop is alive, not that the model is
+            // producing, so it must not extend the idle window.
+            if !chunk_is_keepalive(&next) {
+                self.watchdog.progress();
+            }
             pending.extend_from_slice(&next);
             while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = pending.drain(..=pos).collect();
@@ -1472,6 +1614,9 @@ pub fn relay_non_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct VecSink {
@@ -1940,5 +2085,135 @@ mod tests {
         let joined = lines.join("|");
         assert!(joined.contains("upstream_empty"));
         assert!(joined.contains("[DONE]"));
+    }
+
+    /// A stream that emits `count` chunks spaced by `gap`; returns the stream
+    /// and a counter so a test can prove how many chunks were consumed.
+    #[allow(clippy::type_complexity)]
+    fn paced_stream(
+        chunks: Vec<&'static [u8]>,
+        gap: Duration,
+    ) -> (
+        Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        let stream = futures_util::stream::unfold(
+            (chunks.into_iter(), std::time::Instant::now()),
+            move |(mut iter, start)| {
+                let counter = counter.clone();
+                async move {
+                    let chunk = iter.next()?;
+                    let due = start + gap * counter.load(Ordering::Relaxed) as u32;
+                    let now = std::time::Instant::now();
+                    if due > now {
+                        tokio::time::sleep(due - now).await;
+                    }
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Some((
+                        Ok::<Bytes, String>(Bytes::from_static(chunk)),
+                        (iter, start),
+                    ))
+                }
+            },
+        );
+        (Box::pin(stream), seen)
+    }
+
+    #[tokio::test]
+    async fn keepalive_comments_do_not_reset_the_idle_watchdog() {
+        let mut chunks = Vec::new();
+        for _ in 0..20 {
+            chunks.push(&b": keepalive\n\n"[..]);
+        }
+        let (stream, seen) = paced_stream(chunks, Duration::from_millis(40));
+        let mut sink = VecSink::default();
+        let started = Instant::now();
+        let outcome = relay_sse_with_watchdog(
+            stream,
+            &mut sink,
+            RelayOptions {
+                final_attempt: false,
+                reasoning_as_answer: false,
+                allowed_tools: None,
+                suppress_reasoning: false,
+            },
+            StreamWatchdog::new(Duration::from_millis(120), Duration::from_secs(10)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "keepalive-only stream was not cut by idle watchdog: {elapsed:?}"
+        );
+        assert!(
+            seen.load(Ordering::Relaxed) < 20,
+            "watchdog consumed the whole keepalive stream"
+        );
+        assert!(outcome.think_only, "a silent stream must be retryable");
+    }
+
+    #[tokio::test]
+    async fn real_content_resets_the_idle_watchdog() {
+        let mut chunks = Vec::new();
+        for _ in 0..8 {
+            chunks.push(&b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"[..]);
+        }
+        chunks.push(&b"data: [DONE]\n\n"[..]);
+        let (stream, seen) = paced_stream(chunks, Duration::from_millis(60));
+        let mut sink = VecSink::default();
+        let started = Instant::now();
+        let outcome = relay_sse_with_watchdog(
+            stream,
+            &mut sink,
+            RelayOptions {
+                final_attempt: true,
+                reasoning_as_answer: false,
+                allowed_tools: None,
+                suppress_reasoning: false,
+            },
+            StreamWatchdog::new(Duration::from_millis(120), Duration::from_secs(10)),
+        )
+        .await;
+        assert!(!outcome.think_only);
+        assert_eq!(seen.load(Ordering::Relaxed), 9);
+        assert!(
+            started.elapsed() >= Duration::from_millis(420),
+            "content stream ended early: {:?}",
+            started.elapsed()
+        );
+        let joined = sink.events.join("");
+        assert_eq!(joined.matches("\"content\":\"x\"").count(), 8);
+        assert!(sink.events.iter().any(|event| event == "[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn absolute_cap_cuts_a_stream_that_keeps_producing() {
+        let mut chunks = Vec::new();
+        for _ in 0..20 {
+            chunks.push(&b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"[..]);
+        }
+        let (stream, seen) = paced_stream(chunks, Duration::from_millis(40));
+        let mut sink = VecSink::default();
+        let started = Instant::now();
+        let _ = relay_sse_with_watchdog(
+            stream,
+            &mut sink,
+            RelayOptions {
+                final_attempt: true,
+                reasoning_as_answer: false,
+                allowed_tools: None,
+                suppress_reasoning: false,
+            },
+            StreamWatchdog::new(Duration::from_secs(10), Duration::from_millis(150)),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "absolute cap did not fire: {:?}",
+            started.elapsed()
+        );
+        assert!(seen.load(Ordering::Relaxed) < 20);
     }
 }

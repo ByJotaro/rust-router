@@ -162,6 +162,34 @@ async fn post_path_auth(
     (status, bytes)
 }
 
+async fn post_path_auth_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: Value,
+    token: Option<&str>,
+    request_id: Option<&str>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}{path}"))
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(id) = request_id {
+        builder = builder.header("x-request-id", id);
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
 async fn post_path_headers(
     addr: SocketAddr,
     path: &str,
@@ -303,7 +331,7 @@ async fn virtual_key_auth_quota_and_idempotent_replay() {
 
     // Same idempotency key + same body is a replay and must not consume the
     // single daily request a second time.
-    let (status, replay) = post_path_auth(
+    let (status, replay_headers, replay) = post_path_auth_headers(
         gateway,
         "/v1/chat/completions",
         body.clone(),
@@ -313,6 +341,18 @@ async fn virtual_key_auth_quota_and_idempotent_replay() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first, replay);
+    assert_eq!(
+        replay_headers
+            .get("x-airouter-idempotent")
+            .and_then(|v| v.to_str().ok()),
+        Some("replay")
+    );
+    assert_eq!(
+        replay_headers
+            .get("x-idempotent-replay")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
 
     // A different idempotency key is a fresh request; the daily budget is
     // already spent, so the control plane refuses it with 429.
@@ -811,4 +851,127 @@ async fn response_echoes_the_callers_request_id() {
             .and_then(|v| v.to_str().ok()),
         Some("rid-echo-test")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_stream_and_non_stream_drop_undeclared_tool_calls() {
+    let stand = stand().await;
+    let responses = json!({
+        "model": "mock-invent",
+        "input": "call something",
+        "tools": [{"type": "function", "name": "get_time", "parameters": {}}],
+        "stream": false
+    });
+    let (status, body) = post_path(stand.gateway, "/v1/responses", responses).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("get_weather"), "{text}");
+    assert!(!text.contains("function_call"), "{text}");
+
+    let responses = json!({
+        "model": "mock-invent",
+        "input": "call something",
+        "tools": [{"type": "function", "name": "get_time", "parameters": {}}],
+        "stream": true
+    });
+    let (status, body) = post_path(stand.gateway, "/v1/responses", responses).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("get_weather"), "{text}");
+    assert!(
+        !text.contains("response.function_call_arguments.delta"),
+        "{text}"
+    );
+    assert!(text.contains("response.completed"), "{text}");
+
+    // A tool-less client declared an empty set: even the gate's injected
+    // read/bash pair must not be relayed back to it.
+    let chat = json!({
+        "model": "mock-tools",
+        "messages": [{"role": "user", "content": "time"}],
+        "stream": false
+    });
+    let (status, body) = post(stand.gateway, chat).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert!(doc["choices"][0]["message"].get("tool_calls").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_headers_are_emitted_for_success_and_error() {
+    let stand = stand().await;
+    let body = json!({
+        "model": "mock-text",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false
+    });
+    let (status, headers, _) =
+        post_path_headers(stand.gateway, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-airouter-provider")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    assert_eq!(
+        headers
+            .get("x-airouter-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-text")
+    );
+    assert!(headers.get("x-airouter-latency-ms").is_some());
+    assert!(headers.get("x-airouter-key").is_none());
+
+    // Streaming responses get the same headers on the SSE response.
+    let body = json!({
+        "model": "mock-text",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true
+    });
+    let (status, headers, _) = post_path_headers(stand.gateway, "/v1/chat/completions", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-airouter-provider")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+
+    // An upstream-resolution error still names the model and latency.
+    let missing = json!({"model": "no-such-model", "messages": []});
+    let (status, headers, _) =
+        post_path_headers(stand.gateway, "/v1/chat/completions", missing).await;
+    assert!(status.is_client_error() || status.is_server_error());
+    assert_eq!(
+        headers
+            .get("x-airouter-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-such-model")
+    );
+    assert!(headers.get("x-airouter-latency-ms").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_key_header_names_the_virtual_key() {
+    let gateway = stand_with_control(10, 0).await;
+    let body = json!({
+        "model": "mock-text",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false
+    });
+    let (status, headers, _) = post_path_auth_headers(
+        gateway,
+        "/v1/chat/completions",
+        body,
+        Some(VIRTUAL_KEY),
+        Some("vk-telemetry"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let key = headers
+        .get("x-airouter-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(key.starts_with("vk_"), "unexpected key header: {key:?}");
 }

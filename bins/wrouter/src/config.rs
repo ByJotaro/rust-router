@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use rr_pool::lane::LaneSeed;
 use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode};
 use rr_store::config::WrouterConfig;
+use rr_warp::path::{PathPolicy, TransportPath};
 use serde::Deserialize;
 use serde_yaml::Value;
 
@@ -131,6 +132,9 @@ pub fn resolve_accounts_dir(
 pub struct ApiConfig {
     pub host: String,
     pub port: u16,
+    /// `token` (Go daemon default) or `loopback` (Go in-proc stand: the
+    /// listener is loopback-only and no bearer is required).
+    pub auth_mode: String,
     pub auth_token: String,
     /// Explicit opt-in for a non-loopback control listener (contract 0.1).
     pub allow_lan: bool,
@@ -141,6 +145,7 @@ impl Default for ApiConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 18787,
+            auth_mode: String::new(),
             auth_token: String::new(),
             allow_lan: false,
         }
@@ -170,6 +175,21 @@ pub struct PoolConfig {
     /// Explicit WARP endpoint candidates (`host:port`) for `driver: warp`.
     /// Empty uses the registration endpoint + built-in anycast list.
     pub endpoints: Vec<String>,
+    /// File with one transport path per line: `ss://method:password@host:port`,
+    /// `socks5://[user:pass@]host:port`, or `direct`. Relative to the config
+    /// file. Blank lines and `#` comments are ignored.
+    pub paths_file: String,
+    /// Inline transport paths, same syntax as `paths_file`.
+    pub paths: Vec<String>,
+    /// Go `pool.socks5_proxy`: one bare `[user:pass@]host:port` SOCKS5 path.
+    pub socks5_proxy: String,
+    /// Go `pool.socks5_proxies`: the list form.
+    pub socks5_proxies: Vec<String>,
+    /// Consecutive path failures after which a lane falls back to direct UDP
+    /// (the Go `directAfterPathFails` constant is 2).
+    pub direct_after_path_fails: u32,
+    /// How long a path that just failed is excluded from assignment.
+    pub path_failure_cooldown_s: u64,
     /// Explicit lane definitions with known egress (static fronts or a
     /// pinned mock stand).
     pub lanes: Vec<LaneConfig>,
@@ -194,6 +214,12 @@ impl Default for PoolConfig {
             static_entries: Vec::new(),
             static_file: String::new(),
             endpoints: Vec::new(),
+            paths_file: String::new(),
+            paths: Vec::new(),
+            socks5_proxy: String::new(),
+            socks5_proxies: Vec::new(),
+            direct_after_path_fails: 2,
+            path_failure_cooldown_s: 60,
             lanes: Vec::new(),
             health_interval_ms: 5000,
             rotate_stagger_ms: 0,
@@ -426,6 +452,8 @@ impl FileConfig {
             apply_go_config(&mut config, &go, &value, &mut warnings);
         }
         warn_unknown_keys(&value, &mut warnings);
+        // Fail malformed transport paths at load, not at a lane's handshake.
+        build_transport_paths(&config, path.parent())?;
         Ok((config, warnings))
     }
 }
@@ -437,8 +465,6 @@ fn is_go_config(value: &Value) -> bool {
         &["proxy", "http_addr"],
         &["proxy", "dns"],
         &["pool", "countries"],
-        &["pool", "socks5_proxy"],
-        &["pool", "socks5_proxies"],
         &["pool", "proxy_endpoint"],
         &["allow_native_ipv6"],
         &["warp_plus_exe"],
@@ -476,6 +502,13 @@ fn apply_go_config(
     }
     if has_path(value, &["api", "auth_token"]) {
         config.api.auth_token = go.api.auth_token.clone();
+    }
+    if let Some(mode) = value
+        .get("api")
+        .and_then(|api| api.get("auth_mode"))
+        .and_then(Value::as_str)
+    {
+        config.api.auth_mode = mode.to_string();
     }
     if has_path(value, &["api", "allow_lan"]) {
         config.api.allow_lan = go.api.allow_lan;
@@ -550,8 +583,6 @@ fn apply_go_config(
 
     for path in [
         &["pool", "countries"][..],
-        &["pool", "socks5_proxy"][..],
-        &["pool", "socks5_proxies"][..],
         &["proxy", "dns"][..],
         &["data_dir"][..],
         &["warp_plus_exe"][..],
@@ -591,7 +622,10 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
         }
     }
     let nested: &[(&str, &[&str])] = &[
-        ("api", &["host", "port", "auth_token", "allow_lan"]),
+        (
+            "api",
+            &["host", "port", "auth_mode", "auth_token", "allow_lan"],
+        ),
         (
             "proxy",
             &[
@@ -626,6 +660,12 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
                 "static",
                 "static_file",
                 "endpoints",
+                "paths_file",
+                "paths",
+                "socks5_proxy",
+                "socks5_proxies",
+                "direct_after_path_fails",
+                "path_failure_cooldown_s",
                 "lanes",
                 "health_interval_ms",
                 "rotate_stagger_ms",
@@ -792,7 +832,81 @@ pub fn build_pool_options(
         template,
         api_url: None,
         rotate_stagger_ms: pool.rotate_stagger_ms,
+        restore_attempts: 12,
+        restore_delay_ms: 3_000,
+        // WARP identities are account directories owned by the WARP driver;
+        // the manager must not invent `acct-NN` placeholders for them.
+        accounts_managed_by_driver: driver == DriverKind::Warp,
     })
+}
+
+/// Transport paths from `pool.paths_file`, `pool.paths` and the Go
+/// `pool.socks5_proxy(ies)` singletons, deduplicated in declaration order.
+/// Called at config load (malformed URLs fail there) and by the pool driver
+/// that wires `WarpDriverConfig`.
+pub fn build_transport_paths(
+    config: &FileConfig,
+    config_dir: Option<&Path>,
+) -> Result<Vec<TransportPath>, String> {
+    let mut out: Vec<TransportPath> = Vec::new();
+    {
+        let mut push = |spec: &str, source: &str| -> Result<(), String> {
+            let spec = spec.trim();
+            if spec.is_empty() || spec.starts_with('#') {
+                return Ok(());
+            }
+            let path = TransportPath::parse(spec).map_err(|err| format!("{source}: {err}"))?;
+            if !out.iter().any(|known| known == &path) {
+                out.push(path);
+            }
+            Ok(())
+        };
+        if !config.pool.paths_file.trim().is_empty() {
+            let file = resolve_path(&config.pool.paths_file, config_dir);
+            let body = fs::read_to_string(&file)
+                .map_err(|err| format!("read pool.paths_file {}: {err}", file.display()))?;
+            for (index, raw) in body.lines().enumerate() {
+                let line = strip_trailing_comment(raw).trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                push(
+                    line,
+                    &format!("pool.paths_file {}:{}", file.display(), index + 1),
+                )?;
+            }
+        }
+        for (index, spec) in config.pool.paths.iter().enumerate() {
+            push(spec, &format!("pool.paths[{index}]"))?;
+        }
+        if !config.pool.socks5_proxy.trim().is_empty() {
+            push(&config.pool.socks5_proxy, "pool.socks5_proxy")?;
+        }
+        for (index, spec) in config.pool.socks5_proxies.iter().enumerate() {
+            push(spec, &format!("pool.socks5_proxies[{index}]"))?;
+        }
+    }
+    Ok(out)
+}
+
+/// Direct-fallback policy for the pool driver.
+pub fn build_path_policy(config: &FileConfig) -> PathPolicy {
+    PathPolicy {
+        direct_after_path_fails: config.pool.direct_after_path_fails,
+        failure_cooldown: std::time::Duration::from_secs(config.pool.path_failure_cooldown_s),
+    }
+}
+
+fn strip_trailing_comment(line: &str) -> &str {
+    // A SIP002 `ss://...#name` fragment is valid, so only a comment
+    // introduced by whitespace starts a comment.
+    if let Some(index) = line.find(" #") {
+        return &line[..index];
+    }
+    if let Some(index) = line.find("\t#") {
+        return &line[..index];
+    }
+    line
 }
 
 fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
@@ -1101,6 +1215,118 @@ accounts:
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn transport_paths_combine_file_inline_and_socks_singletons() {
+        let dir = scratch("paths");
+        fs::write(
+            dir.join("paths.txt"),
+            "# fleet paths\n\nss://aes-256-gcm:secret@1.2.3.4:8388\ndirect\nsocks5://user:pass@5.6.7.8:1080 # inline\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("config.yaml"),
+            r#"
+driver: mock
+pool:
+  mode: mock
+  paths_file: paths.txt
+  paths: ["socks5://inline.example:1080"]
+  socks5_proxies: ["9.9.9.9:1080"]
+  direct_after_path_fails: 3
+  path_failure_cooldown_s: 45
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&dir.join("config.yaml")).unwrap();
+        let paths = build_transport_paths(&config, Some(&dir)).unwrap();
+        assert_eq!(paths.len(), 5, "{paths:?}");
+        assert!(matches!(paths[0], TransportPath::Ss(_)));
+        assert!(paths[1].is_direct());
+        assert!(matches!(paths[2], TransportPath::Socks5(_)));
+        assert_eq!(paths[3].label(), "socks5://inline.example:1080");
+        assert_eq!(paths[4].label(), "socks5://9.9.9.9:1080");
+        let policy = build_path_policy(&config);
+        assert_eq!(policy.direct_after_path_fails, 3);
+        assert_eq!(policy.failure_cooldown, std::time::Duration::from_secs(45));
+        assert!(!warnings.iter().any(|w| w.contains("socks5")));
+        // Re-listing the same path never duplicates it.
+        let mut config = config;
+        config.pool.paths.push("direct".into());
+        assert_eq!(build_transport_paths(&config, Some(&dir)).unwrap().len(), 5);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_transport_paths_fail_at_load() {
+        let dir = scratch("bad-paths");
+        fs::write(dir.join("paths.txt"), "ss://rc4-md5:secret@1.2.3.4:8388\n").unwrap();
+        fs::write(dir.join("config.yaml"), "pool:\n  paths_file: paths.txt\n").unwrap();
+        let err = FileConfig::load_with_warnings(&dir.join("config.yaml")).unwrap_err();
+        assert!(err.contains("unsupported ss cipher"), "{err}");
+
+        fs::write(
+            dir.join("config.yaml"),
+            "pool:\n  paths: [\"socks5://host-without-port\"]\n",
+        )
+        .unwrap();
+        let err = FileConfig::load_with_warnings(&dir.join("config.yaml")).unwrap_err();
+        assert!(err.contains("missing :port"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn go_socks5_singletons_are_no_longer_ignored() {
+        let dir = scratch("go-socks");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+data_dir: ./data
+pool:
+  enabled: true
+  socks5_proxy: "127.0.0.1:1080"
+  socks5_proxies: ["socks5://10.0.0.1:1080"]
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert_eq!(config.pool.size, 5);
+        let paths = build_transport_paths(&config, Some(&dir)).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].label(), "socks5://127.0.0.1:1080");
+        assert_eq!(paths[1].label(), "socks5://10.0.0.1:1080");
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("socks5_proxy")),
+            "{warnings:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_config_with_a_socks5_singleton_is_not_mistaken_for_go() {
+        let dir = scratch("native-socks");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: mock
+pool:
+  mode: mock
+  socks5_proxy: "127.0.0.1:1080"
+"#,
+        )
+        .unwrap();
+        let (config, _warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(!config.go_config);
+        assert_eq!(resolve_driver(&config).unwrap(), DriverKind::Mock);
+        let paths = build_transport_paths(&config, Some(&dir)).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].label(), "socks5://127.0.0.1:1080");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

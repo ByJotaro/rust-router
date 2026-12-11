@@ -22,6 +22,13 @@ use crate::model::{
     POOL_SERVERS_PATH, POOL_SERVERS_SCAN_PATH, POOL_STATUS_PATH,
 };
 
+pub const POOL_MODE_PATH: &str = "/api/v1/mode";
+pub const POOL_SWAP_IP_PATH: &str = "/api/v1/swap-ip";
+pub const POOL_LOGS_PATH: &str = "/api/v1/logs";
+pub const POOL_ACTIVITY_PATH: &str = "/api/v1/activity";
+pub const POOL_CONNECTIONS_PATH: &str = "/api/v1/connections";
+pub const POOL_SERVERS_DEEP_SCAN_PATH: &str = "/api/v1/servers/scan/deep";
+
 /// One failed pool request. `status` is `None` for transport failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolError {
@@ -168,6 +175,54 @@ pub struct DisconnectResult {
     pub status: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwapIpResult {
+    pub swapped: bool,
+    pub active: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeResult {
+    pub mode: String,
+}
+
+/// One control-plane activity row (`GET /api/v1/activity`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityEntry {
+    pub time: String,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub err: String,
+}
+
+/// One proxy connection (`GET /api/v1/connections`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnView {
+    pub proto: String,
+    pub local: String,
+    pub remote: String,
+    pub state: String,
+    pub pid: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionsBody {
+    pub count: usize,
+    pub connections: Vec<ConnView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct LogsBody {
+    logs: Vec<String>,
+}
+
 /// A user-visible Network action. All variants are one v1 request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolAction {
@@ -176,6 +231,10 @@ pub enum PoolAction {
     DeleteAccount { id: String },
     RotateAccounts { mode: String, interval_s: u32 },
     ScanServers { timeout_ms: u32, ipv4: bool },
+    DeepScanServers { timeout_ms: u32, ipv4: bool },
+    SwapIp,
+    SetMode { mode: String },
+    SetPool { enabled: bool, size: usize },
     RotatePool,
     Connect { server: Option<String> },
     Disconnect,
@@ -189,6 +248,10 @@ impl PoolAction {
             Self::DeleteAccount { .. } => "delete_account",
             Self::RotateAccounts { .. } => "rotate_accounts",
             Self::ScanServers { .. } => "scan_servers",
+            Self::DeepScanServers { .. } => "deep_scan_servers",
+            Self::SwapIp => "swap_ip",
+            Self::SetMode { .. } => "set_mode",
+            Self::SetPool { .. } => "set_pool",
             Self::RotatePool => "rotate_pool",
             Self::Connect { .. } => "connect",
             Self::Disconnect => "disconnect",
@@ -223,6 +286,33 @@ pub trait PoolApi: Send + Sync {
     fn connect(&self, server: Option<&str>) -> Result<ConnectResult, PoolError>;
     fn disconnect(&self) -> Result<DisconnectResult, PoolError>;
 
+    /// Draw a fresh WARP identity for the active account.
+    fn swap_ip(&self) -> Result<SwapIpResult, PoolError> {
+        Err(unsupported("swap_ip"))
+    }
+    /// Set egress mode (`proxy` is the only mode this daemon build supports;
+    /// `vpn` must surface the daemon's 501 honestly).
+    fn set_mode(&self, _mode: &str) -> Result<ModeResult, PoolError> {
+        Err(unsupported("mode"))
+    }
+    /// Enable/disable the pool and optionally resize it.
+    fn set_pool(&self, _enabled: bool, _size: usize) -> Result<PoolStatusView, PoolError> {
+        Err(unsupported("pool set"))
+    }
+    /// Endpoint scan with the deep strategy.
+    fn scan_servers_deep(&self, _timeout_ms: u32, _ipv4: bool) -> Result<ScanResult, PoolError> {
+        Err(unsupported("deep scan"))
+    }
+    fn logs(&self, _n: u32) -> Result<Vec<String>, PoolError> {
+        Err(unsupported("logs"))
+    }
+    fn activity(&self, _n: u32) -> Result<Vec<ActivityEntry>, PoolError> {
+        Err(unsupported("activity"))
+    }
+    fn connections(&self) -> Result<ConnectionsBody, PoolError> {
+        Err(unsupported("connections"))
+    }
+
     /// Last scan/account job started by this client, if any.
     fn last_job_id(&self) -> Option<String> {
         None
@@ -249,6 +339,29 @@ pub trait PoolApi: Send + Sync {
             PoolAction::ScanServers { timeout_ms, ipv4 } => self
                 .scan_servers(*timeout_ms, *ipv4)
                 .map(|result| format!("scan started: {}", result.scan_id)),
+            PoolAction::DeepScanServers { timeout_ms, ipv4 } => self
+                .scan_servers_deep(*timeout_ms, *ipv4)
+                .map(|result| format!("deep scan started: {}", result.scan_id)),
+            PoolAction::SwapIp => self.swap_ip().map(|result| {
+                format!(
+                    "swap-ip: swapped={} active={}",
+                    result.swapped,
+                    if result.active.is_empty() {
+                        "—"
+                    } else {
+                        &result.active
+                    }
+                )
+            }),
+            PoolAction::SetMode { mode } => self
+                .set_mode(mode)
+                .map(|result| format!("mode: {}", result.mode)),
+            PoolAction::SetPool { enabled, size } => self.set_pool(*enabled, *size).map(|pool| {
+                format!(
+                    "pool: enabled={} size={} state={}",
+                    pool.enabled, pool.size, pool.state
+                )
+            }),
             PoolAction::RotatePool => self
                 .rotate_pool()
                 .map(|result| format!("pool rotated: {} respawned", result.respawned)),
@@ -288,6 +401,18 @@ pub trait PoolApi: Send + Sync {
             Ok(pool) => snap.pool = Some(pool),
             Err(err) => snap.pool_error = Some(section_error(err)),
         }
+        match self.logs(200) {
+            Ok(logs) => snap.logs = logs,
+            Err(err) => snap.logs_error = Some(section_error(err)),
+        }
+        match self.activity(200) {
+            Ok(activity) => snap.activity = activity,
+            Err(err) => snap.activity_error = Some(section_error(err)),
+        }
+        match self.connections() {
+            Ok(connections) => snap.connections = connections,
+            Err(err) => snap.connections_error = Some(section_error(err)),
+        }
         if let Some(id) = snap.job_id.clone() {
             match self.job(&id) {
                 Ok(job) => snap.job = Some(job),
@@ -299,6 +424,13 @@ pub trait PoolApi: Send + Sync {
             }
         }
         snap
+    }
+}
+
+fn unsupported(what: &str) -> PoolError {
+    PoolError {
+        message: format!("{what} is not implemented by this daemon route"),
+        status: Some(501),
     }
 }
 
@@ -507,6 +639,55 @@ impl PoolApi for HttpPoolApi {
             "{}",
             Some(Duration::from_secs(185)),
         )
+    }
+
+    fn swap_ip(&self) -> Result<SwapIpResult, PoolError> {
+        self.send_json("POST", POOL_SWAP_IP_PATH, "{}", None)
+    }
+
+    fn set_mode(&self, mode: &str) -> Result<ModeResult, PoolError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            mode: &'a str,
+        }
+        let body = serde_json::to_string(&Body { mode })?;
+        self.send_json("POST", POOL_MODE_PATH, &body, None)
+    }
+
+    fn set_pool(&self, enabled: bool, size: usize) -> Result<PoolStatusView, PoolError> {
+        #[derive(Serialize)]
+        struct Body {
+            enabled: bool,
+            size: usize,
+        }
+        let body = serde_json::to_string(&Body { enabled, size })?;
+        self.send_json("POST", POOL_PATH, &body, None)
+    }
+
+    fn scan_servers_deep(&self, timeout_ms: u32, ipv4: bool) -> Result<ScanResult, PoolError> {
+        #[derive(Serialize)]
+        struct Body {
+            timeout_ms: u32,
+            ipv4: bool,
+        }
+        let body = serde_json::to_string(&Body { timeout_ms, ipv4 })?;
+        let result: ScanResult =
+            self.send_json("POST", POOL_SERVERS_DEEP_SCAN_PATH, &body, None)?;
+        self.remember_job(&result.scan_id);
+        Ok(result)
+    }
+
+    fn logs(&self, n: u32) -> Result<Vec<String>, PoolError> {
+        let body: LogsBody = self.get_json(&format!("{POOL_LOGS_PATH}?n={}", n.max(1)))?;
+        Ok(body.logs)
+    }
+
+    fn activity(&self, n: u32) -> Result<Vec<ActivityEntry>, PoolError> {
+        self.get_json(&format!("{POOL_ACTIVITY_PATH}?n={}", n.max(1)))
+    }
+
+    fn connections(&self) -> Result<ConnectionsBody, PoolError> {
+        self.get_json(POOL_CONNECTIONS_PATH)
     }
 
     fn connect(&self, server: Option<&str>) -> Result<ConnectResult, PoolError> {

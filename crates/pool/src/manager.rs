@@ -6,6 +6,7 @@
 //! wire contracts (`/api/v1`, `/api/v2`) keep the Go shapes.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -118,6 +119,13 @@ pub struct PoolOptions {
     /// Rolling rotate spacing. Zero for the mock stand and unit tests; the
     /// live child driver will use the Go 1-2 s stagger.
     pub rotate_stagger_ms: u64,
+    /// Restore attempts after a failed replacement before the lane is left
+    /// down (Go bind retry: 12 x 3 s). Tests shrink this.
+    pub restore_attempts: u32,
+    pub restore_delay_ms: u64,
+    /// The driver owns identity selection (WARP accounts on disk); the
+    /// manager must not fabricate `acct-NN` placeholders for its lanes.
+    pub accounts_managed_by_driver: bool,
 }
 
 impl Default for PoolOptions {
@@ -135,6 +143,9 @@ impl Default for PoolOptions {
             template: None,
             api_url: None,
             rotate_stagger_ms: 0,
+            restore_attempts: 12,
+            restore_delay_ms: 3_000,
+            accounts_managed_by_driver: false,
         }
     }
 }
@@ -168,7 +179,6 @@ struct Inner {
     event_seq: u64,
     snap: HashMap<String, SnapEntry>,
     last_rotate_event_total: u64,
-    last_event_epoch: u64,
     acquire_total: u64,
     acquire_ok: u64,
     acquire_fail: u64,
@@ -179,6 +189,9 @@ struct Inner {
     last_acquire_at_ms: Option<i64>,
     last_acquire_err: Option<String>,
     last_rotate_at_ms: Option<i64>,
+    /// Rolling start index for `rotate(n)`; Go keeps a shared rotate cursor so
+    /// repeated calls walk the fleet instead of hammering the first slots.
+    rotate_cursor: usize,
 }
 
 /// Non-exclusive v2 lease. `lease_id` is the v2 handle; `backend_id` is the
@@ -245,6 +258,13 @@ pub struct BackendStat {
     pub requests: u64,
     pub errors: u64,
     pub fails: u32,
+    pub rotations: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub direct: bool,
+    pub gate_status: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -253,9 +273,12 @@ pub struct PoolStats {
     pub enabled: bool,
     pub state: String,
     pub size: usize,
+    pub total: usize,
     pub up: usize,
     pub starting: usize,
     pub down: usize,
+    /// Identities the driver can still bind (Go `/stats` `spares`).
+    pub spares: usize,
     pub unique_egresses: usize,
     pub anycast_egresses: usize,
     pub acquire_total: u64,
@@ -307,6 +330,8 @@ pub struct AcquireResult {
     pub public_ip: String,
     pub country: String,
     pub anycast: bool,
+    /// Bound WARP identity (account directory) when the lane is managed.
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -319,6 +344,10 @@ pub struct RedrawResult {
     pub state: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub public_ip: String,
+    /// The replacement failed and the previous serving identity was restored.
+    pub rolled_back: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -340,6 +369,27 @@ pub struct RedrawSelector {
     pub id: Option<String>,
 }
 
+/// A prepared lane replacement: the runtime to stop, the runtime to start,
+/// and the identity/state needed to roll back if the replacement fails.
+#[derive(Clone, Debug)]
+struct RestartPlan {
+    old: LaneRuntime,
+    next: LaneRuntime,
+    fallback_account: Option<String>,
+    old_rotations: u64,
+    old_public_ip: Option<String>,
+    old_colo: Option<String>,
+    old_country: Option<String>,
+    old_endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RestartOutcome {
+    replaced: bool,
+    rolled_back: bool,
+    error: Option<String>,
+}
+
 /// RAII guard for the single-writer rotate path (Go `rotateMu.TryLock`).
 struct RotateGuard<'a> {
     flag: &'a AtomicBool,
@@ -355,6 +405,9 @@ pub struct PoolManager {
     inner: Mutex<Inner>,
     driver: Arc<dyn LaneDriver>,
     rotate_busy: AtomicBool,
+    /// Set by the Arc constructors so enable/disable can start/stop lanes on
+    /// a background thread without holding the API call open.
+    self_ref: std::sync::OnceLock<std::sync::Weak<PoolManager>>,
     /// Shared `<data-root>/state.json` when the daemon runs this pool live.
     /// Tests and library callers leave it `None`, so nothing is written.
     state_path: Option<PathBuf>,
@@ -380,6 +433,11 @@ impl PoolManager {
     /// `rotation`) from `state_path` and persists every later change there.
     /// Only these three settings are stored; lanes are transient and are
     /// rebuilt from the template on the next start.
+    ///
+    /// Go writes `pool_enabled`/`pool_size` at the top level of
+    /// `state.json`; older Rust builds wrote a nested `pool` object. Both
+    /// are read (top level wins) and both are written, so either daemon can
+    /// take over the file without losing the operator's setting.
     pub fn with_state_path(
         options: PoolOptions,
         driver: Arc<dyn LaneDriver>,
@@ -387,15 +445,25 @@ impl PoolManager {
     ) -> Arc<Self> {
         let mut options = options;
         if let Some(path) = &state_path {
-            if let Some(value) = state_file_value(path, POOL_STATE_KEY) {
+            let nested = state_file_value(path, POOL_STATE_KEY);
+            let top_enabled =
+                state_file_value(path, "pool_enabled").and_then(|value| value.as_bool());
+            let top_size = state_file_value(path, "pool_size")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as usize);
+            if let Some(value) = nested {
                 match serde_json::from_value::<PersistedPoolOptions>(value) {
                     Ok(persisted) => {
-                        if let Some(enabled) = persisted.enabled {
-                            options.enabled = enabled;
+                        if top_enabled.is_none() {
+                            if let Some(enabled) = persisted.enabled {
+                                options.enabled = enabled;
+                            }
                         }
-                        if let Some(size) = persisted.size {
-                            if (1..=600).contains(&size) {
-                                options.size = size;
+                        if top_size.is_none() {
+                            if let Some(size) = persisted.size {
+                                if (1..=600).contains(&size) {
+                                    options.size = size;
+                                }
                             }
                         }
                         if let Some(rotation) = persisted.rotation {
@@ -413,6 +481,22 @@ impl PoolManager {
                     }
                 }
             }
+            if let Some(enabled) = top_enabled {
+                options.enabled = enabled;
+            }
+            if let Some(size) = top_size.filter(|size| (1..=600).contains(size)) {
+                options.size = size;
+            }
+        }
+        // Never ask for more lanes than there are identities to bind. The
+        // Go service caps the same way (service.go pool size vs accounts).
+        if let Some(total) = driver.registered_accounts() {
+            if total > 0 && options.size > total {
+                options.size = total;
+            }
+        }
+        if driver.owns_accounts() {
+            options.accounts_managed_by_driver = true;
         }
         let mut accounts = build_accounts(&options);
         // A disabled pool has no serving lanes (Go `Stop` clears backends);
@@ -438,7 +522,6 @@ impl PoolManager {
             event_seq: 0,
             snap: HashMap::new(),
             last_rotate_event_total: 0,
-            last_event_epoch: 0,
             acquire_total: 0,
             acquire_ok: 0,
             acquire_fail: 0,
@@ -449,13 +532,17 @@ impl PoolManager {
             last_acquire_at_ms: None,
             last_acquire_err: None,
             last_rotate_at_ms: None,
+            rotate_cursor: 0,
         };
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             inner: Mutex::new(inner),
             driver,
             rotate_busy: AtomicBool::new(false),
+            self_ref: std::sync::OnceLock::new(),
             state_path,
-        })
+        });
+        let _ = manager.self_ref.set(Arc::downgrade(&manager));
+        manager
     }
 
     pub fn driver_name(&self) -> &'static str {
@@ -481,45 +568,7 @@ impl PoolManager {
             }
             inner.lanes.iter().map(runtime_of).collect::<Vec<_>>()
         };
-        let mut ok = 0usize;
-        // Managed WARP lanes are serial (account selection is stateful); the
-        // unmanaged external fronts are independent and a serial 200-front
-        // probe takes minutes. Sixteen in flight keeps startup bounded.
-        let (static_lanes, warp_lanes): (Vec<_>, Vec<_>) =
-            runtimes.iter().partition(|lane| !lane.managed);
-        let ok_static = AtomicUsize::new(0);
-        for chunk in static_lanes.chunks(16) {
-            std::thread::scope(|scope| {
-                for runtime in chunk {
-                    let ok_static = &ok_static;
-                    scope.spawn(move || {
-                        let res = self.driver.start(runtime);
-                        if self.apply_start(runtime, res) {
-                            ok_static.fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-        }
-        ok += ok_static.load(Ordering::Relaxed);
-        // WARP start is network-bound, not state-bound: the driver owns its
-        // account and tunnel registry behind locks. Eight in flight keeps a
-        // 200-lane cold start at tens of seconds instead of minutes.
-        let ok_warp = AtomicUsize::new(0);
-        for chunk in warp_lanes.chunks(8) {
-            std::thread::scope(|scope| {
-                for runtime in chunk {
-                    let ok_warp = &ok_warp;
-                    scope.spawn(move || {
-                        let res = self.driver.start(runtime);
-                        if self.apply_start(runtime, res) {
-                            ok_warp.fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-        }
-        ok += ok_warp.load(Ordering::Relaxed);
+        let ok = self.start_lanes(&runtimes);
         tracing::info!(
             driver = self.driver.name(),
             lanes = runtimes.len(),
@@ -527,6 +576,44 @@ impl PoolManager {
             "pool started"
         );
         runtimes.len()
+    }
+
+    /// Start a batch of lanes: a cheap 64x600 ms TCP prefilter drops external
+    /// fronts whose listener answers nothing (Go stand behaviour), then both
+    /// halves start in bounded parallel waves. A serial pass over 200 WARP
+    /// handshakes used to keep the fleet cold for minutes.
+    fn start_lanes(&self, runtimes: &[LaneRuntime]) -> usize {
+        let (static_lanes, warp_lanes): (Vec<_>, Vec<_>) =
+            runtimes.iter().cloned().partition(|lane| !lane.managed);
+        let mut ok = 0usize;
+        let (live, dead) = prefilter_fronts(&static_lanes);
+        for runtime in dead {
+            self.apply_start(
+                &runtime,
+                Err("static front did not accept TCP within 600 ms".to_string()),
+            );
+        }
+        ok += self.start_in_waves(&live, 16);
+        ok += self.start_in_waves(&warp_lanes, 16);
+        ok
+    }
+
+    fn start_in_waves(&self, runtimes: &[LaneRuntime], width: usize) -> usize {
+        let ok = AtomicUsize::new(0);
+        for chunk in runtimes.chunks(width.max(1)) {
+            std::thread::scope(|scope| {
+                for runtime in chunk {
+                    let ok = &ok;
+                    scope.spawn(move || {
+                        let res = self.driver.start(runtime);
+                        if self.apply_start(runtime, res) {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+        }
+        ok.load(Ordering::Relaxed)
     }
 
     pub fn enabled(&self) -> bool {
@@ -568,6 +655,60 @@ impl PoolManager {
         }
     }
 
+    /// Go stand `/stats` lanes: the bound identity directory, rotations,
+    /// probe counters and the serving address of every lane.
+    pub fn lane_details(&self) -> Vec<crate::lane::LaneDetail> {
+        let inner = lock(&self.inner);
+        inner
+            .lanes
+            .iter()
+            .map(crate::lane::LaneDetail::from_lane)
+            .collect()
+    }
+
+    /// Free identities the driver can still bind. Zero when it has no
+    /// account reserve of its own (static/mock) or when the file scan fails.
+    pub fn spares(&self) -> usize {
+        if let Some(spares) = self.driver.spare_accounts() {
+            return spares;
+        }
+        let inner = lock(&self.inner);
+        if inner.options.accounts.is_empty() {
+            return 0;
+        }
+        let bound: HashSet<&str> = inner
+            .lanes
+            .iter()
+            .filter(|lane| lane.managed)
+            .filter_map(|lane| lane.account.as_deref())
+            .collect();
+        inner
+            .options
+            .accounts
+            .iter()
+            .filter(|account| !bound.contains(account.as_str()))
+            .count()
+    }
+
+    /// First serving egress in slot order, used by `/api/v1/status` so a
+    /// "connected" panel never reports an empty IP while lanes serve.
+    pub fn serving_egress(&self) -> Option<crate::lane::LaneDetail> {
+        let inner = lock(&self.inner);
+        inner
+            .lanes
+            .iter()
+            .find(|lane| lane.state == LaneState::Up && lane.public_ip.is_some())
+            .map(crate::lane::LaneDetail::from_lane)
+    }
+
+    /// True when at least one managed WARP lane (not a static front) serves.
+    pub fn warp_serving(&self) -> bool {
+        lock(&self.inner)
+            .lanes
+            .iter()
+            .any(|lane| lane.managed && lane.state == LaneState::Up)
+    }
+
     /// v1 `GET /api/v1/pool` shape (Go `pool.Backend` fields).
     /// Pool rotation strategy from the configuration (reported by
     /// `/api/v1/status` and `pool/stats`).
@@ -595,6 +736,7 @@ impl PoolManager {
     }
 
     pub fn stats(&self) -> PoolStats {
+        let driver_spares = self.driver.spare_accounts();
         let inner = lock(&self.inner);
         let now = now_ms();
         let mut up = 0usize;
@@ -618,13 +760,27 @@ impl PoolManager {
         let anycast = shared_counts.values().filter(|&&n| n > 1).count();
         let started_at = inner.started_at_ms.map(|ms| ms / 1000);
         let uptime_s = inner.started_at_ms.map(|ms| ((now - ms).max(0)) / 1000);
+        let spares = driver_spares.unwrap_or_else(|| {
+            let bound: HashSet<&str> = inner
+                .lanes
+                .iter()
+                .filter_map(|lane| lane.account.as_deref())
+                .collect();
+            inner
+                .accounts
+                .iter()
+                .filter(|account| !bound.contains(account.id.as_str()))
+                .count()
+        });
         PoolStats {
             enabled: inner.enabled,
             state: state_locked(&inner),
             size: status_size_locked(&inner),
+            total: inner.lanes.len(),
             up,
             starting,
             down,
+            spares,
             unique_egresses: uniq.len(),
             anycast_egresses: anycast,
             acquire_total: inner.acquire_total,
@@ -653,6 +809,11 @@ impl PoolManager {
                     requests: lane.requests,
                     errors: lane.errors,
                     fails: lane.fails,
+                    rotations: lane.rotations,
+                    account: lane.account.clone(),
+                    direct: lane.direct,
+                    gate_status: lane.gate_status,
+                    colo: lane.colo.clone(),
                 })
                 .collect(),
             api: inner.options.api_url.clone(),
@@ -751,6 +912,10 @@ impl PoolManager {
                 public_ip: lane.public_ip.clone().unwrap_or_default(),
                 country: lane.country.clone().unwrap_or_default(),
                 anycast,
+                account: lane
+                    .account
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
             },
             runtime,
         ))
@@ -976,130 +1141,370 @@ impl PoolManager {
         Ok(())
     }
 
-    /// One health pass: expire cooldowns (fresh handshake), re-probe up and
-    /// starting lanes, and retry down lanes after their backoff.
+    /// One health pass, matching the Go stand's economy:
+    ///   * a healthy lane is probed only when its egress is empty or the
+    ///     cached verdict is older than 90 s, at most 24 wide;
+    ///   * a dead lane is stopped (releasing listeners/stack) and started
+    ///     again after its backoff, advancing the identity after repeated
+    ///     failures;
+    ///   * a cooled-down egress is replaced by a fresh handshake;
+    ///   * duplicate `/64`s are converged to two lanes per group.
     pub fn health_tick(&self) {
         let now = now_ms();
-        let mut tasks: Vec<(LaneRuntime, bool)> = Vec::new();
+        let mut restart_slots: Vec<(usize, bool)> = Vec::new();
+        let mut probe_tasks: Vec<LaneRuntime> = Vec::new();
         {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return;
             }
-            for lane in &mut inner.lanes {
-                if lane.state == LaneState::Cooldown
-                    && lane.cooldown_until_ms.map(|at| now >= at).unwrap_or(true)
-                {
-                    // A spent egress is replaced by a fresh handshake, not by
-                    // waiting for the old address to become usable.
-                    lane.generation += 1;
-                    lane.state = LaneState::Starting;
-                    lane.public_ip = None;
-                    lane.group64 = None;
-                    lane.up_at_ms = None;
-                    lane.fails = 0;
-                    lane.last_error = None;
-                    lane.next_try_ms = None;
-                }
-                if lane.state == LaneState::Dead
-                    && lane.next_try_ms.map(|at| now >= at).unwrap_or(false)
-                {
-                    lane.generation += 1;
-                    lane.state = LaneState::Starting;
-                    lane.public_ip = None;
-                    lane.group64 = None;
-                    lane.colo = None;
-                    lane.up_at_ms = None;
-                    lane.fails = 0;
-                    lane.next_try_ms = None;
-                    tasks.push((runtime_of(lane), true));
-                    continue;
-                }
-                if matches!(lane.state, LaneState::Starting | LaneState::Up) {
-                    tasks.push((runtime_of(lane), false));
+            for idx in 0..inner.lanes.len() {
+                let lane = &mut inner.lanes[idx];
+                match lane.state {
+                    LaneState::Cooldown
+                        if lane.cooldown_until_ms.map(|at| now >= at).unwrap_or(true) =>
+                    {
+                        // A spent egress is replaced by a fresh handshake, not
+                        // by waiting for the old address to become usable.
+                        let advance = true;
+                        restart_slots.push((idx, advance));
+                    }
+                    LaneState::Dead if lane.next_try_ms.map(|at| now >= at).unwrap_or(false) => {
+                        let advance = lane.consecutive_start_failures >= 2 || lane.fails >= 2;
+                        restart_slots.push((idx, advance));
+                    }
+                    LaneState::Starting => {
+                        // A start that landed leaves the lane Up; a Starting
+                        // lane whose driver runtime vanished needs a start,
+                        // not a probe (a probe cannot bind a missing lane).
+                        if !self.driver.lane_running(lane.slot) {
+                            let advance = lane.consecutive_start_failures >= 2 || lane.fails >= 2;
+                            restart_slots.push((idx, advance));
+                        }
+                    }
+                    LaneState::Up => {
+                        // Go prober economy: a healthy lane is touched only
+                        // when the cached verdict is 90 s old. Two failures
+                        // therefore span ~3 min before the lane is marked
+                        // down, never one 5 s tick.
+                        let due = lane
+                            .last_probe_ms
+                            .map(|at| now - at >= 90_000)
+                            .unwrap_or(true);
+                        if due {
+                            lane.last_probe_ms = Some(now);
+                            probe_tasks.push(runtime_of(lane));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        // Probe/restart in bounded parallel waves. A serial pass over the
-        // live fleet spends one handshake per lane and makes the monitor lag
-        // minutes behind its own 5 s cadence.
-        for chunk in tasks.chunks(8) {
+        let plans: Vec<RestartPlan> = restart_slots
+            .into_iter()
+            .filter_map(|(slot, advance)| self.prepare_restart(slot, advance, false))
+            .collect();
+        self.run_restarts(plans, 8);
+        // Egress probes: 24 workers, like the Go prober, and only the lanes
+        // due above. A failure removes the lane from the pick set after two
+        // consecutive verdicts (roughly the Go ~3 min window at this cadence).
+        for chunk in probe_tasks.chunks(24) {
             std::thread::scope(|scope| {
-                for (runtime, restart) in chunk {
-                    let restart = *restart;
+                for runtime in chunk {
+                    scope.spawn(move || match self.driver.probe(runtime) {
+                        Ok(info) => self.apply_ok(runtime, info),
+                        Err(err) => self.apply_probe_failure(runtime, err),
+                    });
+                }
+            });
+        }
+        self.prune_duplicate_groups();
+    }
+
+    /// Mark a lane for a controlled restart and return the old/new runtimes.
+    /// `advance_account` asks the driver for a different identity (rotate,
+    /// heal after repeated failures, duplicate `/64`); otherwise the current
+    /// identity is pinned (redraw keeps the account, a fresh handshake).
+    fn prepare_restart(
+        &self,
+        slot: usize,
+        advance_account: bool,
+        count_rotation: bool,
+    ) -> Option<RestartPlan> {
+        let now = now_ms();
+        let mut inner = lock(&self.inner);
+        if slot >= inner.lanes.len() || !inner.lanes[slot].managed {
+            return None;
+        }
+        let old = runtime_of(&inner.lanes[slot]);
+        let chosen = if advance_account {
+            pick_account_locked(&mut inner.accounts, now)
+        } else {
+            None
+        };
+        let lane = &mut inner.lanes[slot];
+        let old_rotations = lane.rotations;
+        lane.generation += 1;
+        lane.state = LaneState::Starting;
+        lane.public_ip = None;
+        lane.group64 = None;
+        lane.colo = None;
+        lane.up_at_ms = None;
+        lane.cooldown_until_ms = None;
+        lane.next_try_ms = None;
+        lane.fails = 0;
+        lane.last_error = None;
+        if advance_account {
+            lane.account = chosen;
+        }
+        if count_rotation {
+            lane.rotations = lane.rotations.saturating_add(1);
+        }
+        let mut next = runtime_of(lane);
+        next.avoid_account = advance_account;
+        let fallback_account = old.account.clone();
+        let old_public_ip = old.public_ip.clone();
+        let old_colo = old.colo.clone();
+        let old_country = old.country.clone();
+        let old_endpoint = old.endpoint.clone();
+        Some(RestartPlan {
+            old,
+            next,
+            fallback_account,
+            old_rotations,
+            old_public_ip,
+            old_colo,
+            old_country,
+            old_endpoint,
+        })
+    }
+
+    fn run_restarts(&self, plans: Vec<RestartPlan>, width: usize) -> usize {
+        let ok = AtomicUsize::new(0);
+        for chunk in plans.chunks(width.max(1)) {
+            std::thread::scope(|scope| {
+                for plan in chunk {
+                    let ok = &ok;
                     scope.spawn(move || {
-                        let res = if restart {
-                            self.driver.start(runtime)
-                        } else {
-                            self.driver.probe(runtime)
-                        };
-                        match res {
-                            Ok(info) => self.apply_ok(runtime, info),
-                            Err(err) => self.apply_probe_failure(runtime, err),
+                        if self.apply_restart(plan.clone()).replaced {
+                            ok.fetch_add(1, Ordering::Relaxed);
                         }
                     });
                 }
             });
         }
+        ok.load(Ordering::Relaxed)
     }
 
-    /// Rotate every managed lane onto the freshest unused account and a new
-    /// handshake, bumping the epoch. Static lanes are left untouched.
-    pub fn rotate(&self) -> Result<usize, PoolError> {
+    /// Replace one lane's runtime. The old runtime is stopped first (its
+    /// listeners and stack are released), the replacement is verified by the
+    /// driver's start probe, and a failed replacement is rolled back to the
+    /// previous account/path with the Go 12 x 3 s bind retry so a redraw never
+    /// shrinks the fleet.
+    fn apply_restart(&self, plan: RestartPlan) -> RestartOutcome {
+        self.driver.stop(&plan.old);
+        match self.driver.start(&plan.next) {
+            Ok(info) => {
+                self.apply_ok(&plan.next, info);
+                RestartOutcome {
+                    replaced: true,
+                    rolled_back: false,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    slot = plan.next.slot,
+                    id = %plan.next.id,
+                    error = %err,
+                    "lane replacement failed; restoring the serving identity"
+                );
+                let restored = self.restore_lane(&plan, &err);
+                RestartOutcome {
+                    replaced: false,
+                    rolled_back: restored,
+                    error: Some(if restored {
+                        err
+                    } else {
+                        format!("{err}; restore failed")
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Roll a lane back onto the identity it was serving with. Returns true
+    /// when the old lane answered again. Retries the bind/start after the
+    /// replacement's listeners release asynchronously (Go 12 x 3 s).
+    fn restore_lane(&self, plan: &RestartPlan, replacement_error: &str) -> bool {
+        let (attempts, delay_ms) = {
+            let inner = lock(&self.inner);
+            (
+                inner.options.restore_attempts.max(1),
+                inner.options.restore_delay_ms,
+            )
+        };
+        let mut last_error = replacement_error.to_string();
+        for attempt in 0..attempts {
+            if attempt > 0 && delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let restore = {
+                let mut inner = lock(&self.inner);
+                let Some(lane) = inner.lanes.get_mut(plan.next.slot) else {
+                    return false;
+                };
+                lane.generation += 1;
+                lane.state = LaneState::Starting;
+                lane.public_ip = plan.old_public_ip.clone();
+                lane.group64 = plan.old_public_ip.as_deref().and_then(crate::lane::group64);
+                lane.colo = plan.old_colo.clone();
+                lane.country = plan.old_country.clone();
+                lane.endpoint = plan.old_endpoint.clone();
+                lane.up_at_ms = None;
+                lane.cooldown_until_ms = None;
+                lane.next_try_ms = None;
+                lane.fails = 0;
+                lane.account = plan.fallback_account.clone();
+                lane.rotations = plan.old_rotations;
+                let mut runtime = runtime_of(lane);
+                runtime.avoid_account = false;
+                runtime
+            };
+            // Release anything the failed replacement left behind before the
+            // retry (the Go stand sleeps for the same reason).
+            self.driver.stop(&restore);
+            match self.driver.start(&restore) {
+                Ok(info) => {
+                    self.apply_ok(&restore, info);
+                    let mut inner = lock(&self.inner);
+                    if let Some(lane) = inner.lanes.get_mut(plan.next.slot) {
+                        lane.last_error = Some(format!(
+                            "replacement failed ({replacement_error}); restored previous identity"
+                        ));
+                    }
+                    return true;
+                }
+                Err(err) => last_error = err,
+            }
+        }
+        let now = now_ms();
+        let mut inner = lock(&self.inner);
+        if let Some(lane) = inner.lanes.get_mut(plan.next.slot) {
+            lane.state = LaneState::Dead;
+            lane.errors = lane.errors.saturating_add(1);
+            lane.fails = lane.fails.saturating_add(1);
+            lane.last_error = Some(format!("{replacement_error}; restore failed: {last_error}"));
+            lane.next_try_ms = Some(now + 15_000);
+        }
+        false
+    }
+
+    /// Collapse egress groups to at most two lanes: the highest-index excess
+    /// lane yields and restarts on another identity. Two tries per lane, then
+    /// the duplicate is accepted (endless churn costs more than the shared
+    /// quota), matching the Go egress prober.
+    fn prune_duplicate_groups(&self) {
+        let mut slots = Vec::new();
+        {
+            let mut inner = lock(&self.inner);
+            let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, lane) in inner.lanes.iter().enumerate() {
+                if lane.state != LaneState::Up || !lane.managed {
+                    continue;
+                }
+                if let Some(group) = lane.group64.as_deref().filter(|group| !group.is_empty()) {
+                    groups.entry(group.to_string()).or_default().push(idx);
+                }
+            }
+            for members in groups.values() {
+                if members.len() <= 2 {
+                    continue;
+                }
+                let Some(&highest) = members.iter().max() else {
+                    continue;
+                };
+                if inner.lanes[highest].dup_tries >= 2 {
+                    continue;
+                }
+                inner.lanes[highest].dup_tries += 1;
+                slots.push(highest);
+            }
+        }
+        let plans: Vec<RestartPlan> = slots
+            .into_iter()
+            .filter_map(|slot| self.prepare_restart(slot, true, false))
+            .collect();
+        self.run_restarts(plans, 8);
+    }
+
+    /// Rotate up to `requested` serving managed lanes onto the freshest
+    /// unused account and a new handshake, bumping the epoch. Static lanes
+    /// are left untouched. Default 5 (Go `/api/v1/pool/rotate`), bounded to 64
+    /// per call so a large `n` cannot occupy the control API for minutes.
+    pub fn rotate(&self, requested: usize) -> Result<usize, PoolError> {
         let _guard = self.begin_rotate()?;
-        let (count, stagger) = {
+        let (targets, stagger) = {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return Err(PoolError::disabled());
             }
+            let total = inner.lanes.len();
+            if total == 0 {
+                return Ok(0);
+            }
+            let wanted = requested.clamp(1, 64);
+            let mut targets = Vec::with_capacity(wanted);
+            for offset in 0..total {
+                let idx = (inner.rotate_cursor + offset) % total;
+                let lane = &inner.lanes[idx];
+                if lane.managed && lane.state == LaneState::Up {
+                    targets.push(idx);
+                    if targets.len() == wanted {
+                        break;
+                    }
+                }
+            }
+            inner.rotate_cursor = (inner.rotate_cursor + targets.len().max(1)) % total;
             inner.rotate_total += 1;
             inner.last_rotate_at_ms = Some(now_ms());
             inner.epoch += 1;
-            (inner.lanes.len(), inner.options.rotate_stagger_ms)
+            inner.restarts = inner.restarts.saturating_add(targets.len() as u64);
+            (targets, inner.options.rotate_stagger_ms)
         };
-        for slot in 0..count {
-            let now = now_ms();
-            let pair = {
-                let mut inner = lock(&self.inner);
-                if slot >= inner.lanes.len() || !inner.lanes[slot].managed {
-                    None
-                } else {
-                    let old = runtime_of(&inner.lanes[slot]);
-                    let account = pick_account_locked(&mut inner.accounts, now);
-                    inner.restarts = inner.restarts.saturating_add(1);
-                    let lane = &mut inner.lanes[slot];
-                    lane.account = account;
-                    lane.generation += 1;
-                    lane.state = LaneState::Starting;
-                    lane.public_ip = None;
-                    lane.group64 = None;
-                    lane.colo = None;
-                    lane.up_at_ms = None;
-                    lane.fails = 0;
-                    lane.last_error = None;
-                    lane.cooldown_until_ms = None;
-                    lane.next_try_ms = None;
-                    Some((old, runtime_of(lane)))
+        let plans: Vec<RestartPlan> = targets
+            .into_iter()
+            .filter_map(|slot| self.prepare_restart(slot, true, true))
+            .collect();
+        let ok = AtomicUsize::new(0);
+        for chunk in plans.chunks(8) {
+            std::thread::scope(|scope| {
+                for plan in chunk {
+                    let ok = &ok;
+                    scope.spawn(move || {
+                        if self.apply_restart(plan.clone()).replaced {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
                 }
-            };
-            if let Some((old, runtime)) = pair {
-                self.driver.stop(&old);
-                let res = self.driver.start(&runtime);
-                self.apply_start(&runtime, res);
-                if stagger > 0 {
-                    std::thread::sleep(Duration::from_millis(stagger));
-                }
+            });
+            if stagger > 0 {
+                std::thread::sleep(Duration::from_millis(stagger));
             }
         }
-        tracing::info!(lanes = count, "pool rotated");
-        Ok(count)
+        let rotated = ok.load(Ordering::Relaxed);
+        tracing::info!(requested, rotated, "pool rotated");
+        Ok(rotated)
     }
 
-    /// Redraw one lane's handshake while keeping its account.
+    /// Redraw one lane's handshake while keeping its account. The replacement
+    /// is verified by the driver's start probe; if it fails the previous
+    /// identity is restored with the Go bind retry instead of losing a
+    /// serving lane.
     pub fn redraw(&self, selector: RedrawSelector) -> Result<RedrawResult, PoolError> {
         let _guard = self.begin_rotate()?;
         let now = now_ms();
-        let (runtime, old) = {
+        let slot = {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return Err(PoolError::disabled());
@@ -1128,136 +1533,96 @@ impl PoolManager {
             }
             inner.epoch += 1;
             inner.last_rotate_at_ms = Some(now);
-            let old = runtime_of(&inner.lanes[slot]);
             inner.restarts = inner.restarts.saturating_add(1);
-            let lane = &mut inner.lanes[slot];
-            lane.generation += 1;
-            lane.state = LaneState::Starting;
-            lane.public_ip = None;
-            lane.group64 = None;
-            lane.colo = None;
-            lane.up_at_ms = None;
-            lane.fails = 0;
-            lane.last_error = None;
-            lane.cooldown_until_ms = None;
-            lane.next_try_ms = None;
-            (runtime_of(lane), old)
+            slot
         };
-        self.driver.stop(&old);
-        let res = self.driver.start(&runtime);
-        self.apply_start(&runtime, res);
+        let Some(plan) = self.prepare_restart(slot, false, true) else {
+            return Err(PoolError::new(
+                PoolErrorKind::NotFound,
+                "lane disappeared before redraw",
+            ));
+        };
+        let outcome = self.apply_restart(plan);
         let inner = lock(&self.inner);
-        let lane = inner
-            .lanes
-            .iter()
-            .find(|lane| lane.id == runtime.id)
-            .or_else(|| inner.lanes.get(runtime.slot));
-        let Some(lane) = lane else {
-            return Err(PoolError::new(PoolErrorKind::NotFound, "lane disappeared"));
-        };
+        let lane = inner.lanes.get(slot).ok_or_else(|| {
+            PoolError::new(PoolErrorKind::NotFound, "lane disappeared after redraw")
+        })?;
         let result = RedrawResult {
             slot: lane.slot,
             id: lane.id.clone(),
             http_addr: lane.proxy.trim_start_matches("http://").to_string(),
             state: lane.v1_state().to_string(),
             public_ip: lane.public_ip.clone().unwrap_or_default(),
+            rolled_back: outcome.rolled_back,
+            error: outcome.error.clone(),
         };
         tracing::info!(
             slot = result.slot,
             state = %result.state,
             ip = %result.public_ip,
+            rolled_back = result.rolled_back,
             "pool redraw one"
         );
         Ok(result)
     }
 
-    /// Re-handshake every managed lane on its current account and collapse
-    /// duplicate /64s (two lanes in one group spend one budget).
+    /// Re-handshake every serving managed lane on its current account and
+    /// collapse duplicate /64s (two lanes in one group spend one budget).
+    /// Each replacement is verified and rolled back on failure.
     pub fn retunnel(&self) -> Result<usize, PoolError> {
         let _guard = self.begin_rotate()?;
-        let (count, stagger) = {
+        let (targets, stagger) = {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return Err(PoolError::disabled());
             }
             inner.epoch += 1;
             inner.last_rotate_at_ms = Some(now_ms());
-            (inner.lanes.len(), inner.options.rotate_stagger_ms)
+            let targets: Vec<usize> = inner
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| lane.managed && lane.state == LaneState::Up)
+                .map(|(slot, _)| slot)
+                .collect();
+            inner.restarts = inner.restarts.saturating_add(targets.len() as u64);
+            (targets, inner.options.rotate_stagger_ms)
         };
-        for slot in 0..count {
-            let pair = {
-                let mut inner = lock(&self.inner);
-                if slot >= inner.lanes.len() || !inner.lanes[slot].managed {
-                    None
-                } else {
-                    let old = runtime_of(&inner.lanes[slot]);
-                    inner.restarts = inner.restarts.saturating_add(1);
-                    let lane = &mut inner.lanes[slot];
-                    lane.generation += 1;
-                    lane.state = LaneState::Starting;
-                    lane.public_ip = None;
-                    lane.group64 = None;
-                    lane.colo = None;
-                    lane.up_at_ms = None;
-                    lane.fails = 0;
-                    lane.last_error = None;
-                    lane.cooldown_until_ms = None;
-                    lane.next_try_ms = None;
-                    Some((old, runtime_of(lane)))
+        let plans: Vec<RestartPlan> = targets
+            .into_iter()
+            .filter_map(|slot| self.prepare_restart(slot, false, true))
+            .collect();
+        let ok = AtomicUsize::new(0);
+        for chunk in plans.chunks(8) {
+            std::thread::scope(|scope| {
+                for plan in chunk {
+                    let ok = &ok;
+                    scope.spawn(move || {
+                        if self.apply_restart(plan.clone()).replaced {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
                 }
-            };
-            if let Some((old, runtime)) = pair {
-                self.driver.stop(&old);
-                let res = self.driver.start(&runtime);
-                self.apply_start(&runtime, res);
-                if stagger > 0 {
-                    std::thread::sleep(Duration::from_millis(stagger));
-                }
+            });
+            if stagger > 0 {
+                std::thread::sleep(Duration::from_millis(stagger));
             }
         }
         // Collapse any /64 collision the fresh draws produced. Two passes,
-        // like the Go retunnel.
+        // like the Go retunnel; each pass restarts at most the highest-index
+        // excess lane of each group.
         for _ in 0..2 {
-            let dup_slots = {
-                let inner = lock(&self.inner);
-                duplicate_slots_locked(&inner)
-            };
-            if dup_slots.is_empty() {
-                break;
-            }
-            for slot in dup_slots {
-                let pair = {
-                    let mut inner = lock(&self.inner);
-                    if slot >= inner.lanes.len() || !inner.lanes[slot].managed {
-                        None
-                    } else {
-                        let old = runtime_of(&inner.lanes[slot]);
-                        inner.restarts = inner.restarts.saturating_add(1);
-                        let lane = &mut inner.lanes[slot];
-                        lane.generation += 1;
-                        lane.state = LaneState::Starting;
-                        lane.public_ip = None;
-                        lane.group64 = None;
-                        lane.up_at_ms = None;
-                        lane.fails = 0;
-                        Some((old, runtime_of(lane)))
-                    }
-                };
-                if let Some((old, runtime)) = pair {
-                    self.driver.stop(&old);
-                    let res = self.driver.start(&runtime);
-                    self.apply_start(&runtime, res);
-                }
-            }
+            self.prune_duplicate_groups();
         }
-        tracing::info!(lanes = count, "pool retunnel redrawn");
-        Ok(count)
+        let respawned = ok.load(Ordering::Relaxed);
+        tracing::info!(lanes = respawned, "pool retunnel redrawn");
+        Ok(respawned)
     }
 
-    /// Persist the operator-visible pool settings (`enabled`, `size`,
-    /// `rotation`) into the shared state file. Lanes stay transient. A write
-    /// failure is logged, not turned into a fake "nothing changed": the
-    /// in-memory action already happened.
+    /// Persist the operator-visible pool settings into the shared state
+    /// file. Lanes stay transient. Go writes `pool_enabled`/`pool_size` at
+    /// the top level; the nested object is kept for older Rust readers, and
+    /// both are updated in one atomic write.
     fn persist_pool_state(&self) {
         let Some(path) = &self.state_path else {
             return;
@@ -1275,13 +1640,51 @@ impl PoolManager {
             "size": size,
             "rotation": rotation,
         });
-        if let Err(err) = update_state_file(path, &[(POOL_STATE_KEY, value)]) {
+        if let Err(err) = update_state_file(
+            path,
+            &[
+                ("pool_enabled", json!(enabled)),
+                ("pool_size", json!(size)),
+                (POOL_STATE_KEY, value),
+            ],
+        ) {
             tracing::warn!(state = %path.display(), error = %err, "persist pool settings");
         }
     }
 
+    /// Run a lane batch on a detached thread so enable/disable and resize
+    /// return without waiting for hundreds of handshakes (Go starts the pool
+    /// asynchronously for the same reason). Falls back to inline execution
+    /// when the manager was not built through an `Arc` constructor.
+    fn spawn_lanes(&self, runtimes: Vec<LaneRuntime>, start: bool) {
+        if runtimes.is_empty() {
+            return;
+        }
+        let Some(this) = self.self_ref.get().and_then(|weak| weak.upgrade()) else {
+            if start {
+                self.start_lanes(&runtimes);
+            } else {
+                for runtime in &runtimes {
+                    self.driver.stop(runtime);
+                }
+            }
+            return;
+        };
+        std::thread::spawn(move || {
+            if start {
+                this.start_lanes(&runtimes);
+            } else {
+                for runtime in &runtimes {
+                    this.driver.stop(runtime);
+                }
+            }
+        });
+    }
+
     /// Enable/disable the pool. Disabling stops every driver and clears the
-    /// lane table (Go `Stop` clears backends); enabling rebuilds and starts.
+    /// lane table (Go `Stop` clears backends); enabling rebuilds the lanes
+    /// and starts them on a detached thread, so the API answers immediately
+    /// while the fleet is still handshaking.
     pub fn set_enabled(&self, enabled: bool) -> Result<usize, PoolError> {
         let _guard = self.begin_rotate()?;
         if enabled {
@@ -1305,19 +1708,15 @@ impl PoolManager {
                     lane.generation += 1;
                     lane.state = LaneState::Starting;
                     lane.fails = 0;
+                    lane.consecutive_start_failures = 0;
                     lane.next_try_ms = None;
                 }
                 inner.lanes.iter().map(runtime_of).collect::<Vec<_>>()
             };
-            let mut ok = 0usize;
-            for runtime in &runtimes {
-                let res = self.driver.start(runtime);
-                if self.apply_start(runtime, res) {
-                    ok += 1;
-                }
-            }
             self.persist_pool_state();
-            Ok(ok)
+            let count = runtimes.len();
+            self.spawn_lanes(runtimes, true);
+            Ok(count)
         } else {
             let runtimes = {
                 let mut inner = lock(&self.inner);
@@ -1331,16 +1730,16 @@ impl PoolManager {
                 let lanes = std::mem::take(&mut inner.lanes);
                 lanes.iter().map(runtime_of).collect::<Vec<_>>()
             };
-            for runtime in &runtimes {
-                self.driver.stop(runtime);
-            }
             self.persist_pool_state();
+            self.spawn_lanes(runtimes, false);
             Ok(0)
         }
     }
 
     /// Resize the active lane set. Static-only pools cannot grow past their
-    /// configured entries; templated (mock/child) pools mint new slots.
+    /// configured entries; templated (mock/child) pools mint new slots. The
+    /// requested size is capped to the identities the driver can bind, and
+    /// new lanes start in the background.
     pub fn set_size(&self, size: usize) -> Result<usize, PoolError> {
         let _guard = self.begin_rotate()?;
         if size == 0 {
@@ -1349,6 +1748,10 @@ impl PoolManager {
         if size > 600 {
             return Err(PoolError::bad_request("size must be <= 600"));
         }
+        let size = match self.driver.registered_accounts() {
+            Some(total) if total > 0 => size.min(total),
+            _ => size,
+        };
         let mut to_start: Vec<LaneRuntime> = Vec::new();
         let mut to_stop: Vec<LaneRuntime> = Vec::new();
         let was_enabled;
@@ -1373,29 +1776,32 @@ impl PoolManager {
                         }
                     }
                 } else if size > managed_before {
-                    let Some(template) = inner.options.template.clone() else {
+                    if let Some(template) = inner.options.template.clone() {
+                        let now = now_ms();
+                        let mut next_slot = inner
+                            .lanes
+                            .iter()
+                            .map(|lane| lane.slot)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        for managed_index in managed_before..size {
+                            let mut seed = template.seed(managed_index);
+                            seed.account = pick_account_locked(&mut inner.accounts, now);
+                            let mut lane = Lane::new(next_slot, seed);
+                            lane.generation = 1;
+                            lane.state = LaneState::Starting;
+                            let runtime = runtime_of(&lane);
+                            inner.lanes.push(lane);
+                            to_start.push(runtime);
+                            next_slot = next_slot.saturating_add(1);
+                        }
+                    } else if size > inner.lanes.len() {
+                        // Static-only pools have nothing to mint past their
+                        // configured fronts. A same-size resize is accepted.
                         return Err(PoolError::bad_request(
                             "size exceeds configured static lanes",
                         ));
-                    };
-                    let now = now_ms();
-                    let mut next_slot = inner
-                        .lanes
-                        .iter()
-                        .map(|lane| lane.slot)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    for managed_index in managed_before..size {
-                        let mut seed = template.seed(managed_index);
-                        seed.account = pick_account_locked(&mut inner.accounts, now);
-                        let mut lane = Lane::new(next_slot, seed);
-                        lane.generation = 1;
-                        lane.state = LaneState::Starting;
-                        let runtime = runtime_of(&lane);
-                        inner.lanes.push(lane);
-                        to_start.push(runtime);
-                        next_slot = next_slot.saturating_add(1);
                     }
                 }
                 inner.options.size = size;
@@ -1408,10 +1814,7 @@ impl PoolManager {
         for runtime in &to_stop {
             self.driver.stop(runtime);
         }
-        for runtime in &to_start {
-            let res = self.driver.start(runtime);
-            self.apply_start(runtime, res);
-        }
+        self.spawn_lanes(to_start, true);
         self.persist_pool_state();
         Ok(lock(&self.inner).lanes.len())
     }
@@ -1459,31 +1862,32 @@ impl PoolManager {
             inner.snap.insert(id, cur);
         }
         for (id, cur, prev) in changes {
+            let endpoint = inner
+                .lanes
+                .iter()
+                .find(|lane| lane.id == id)
+                .and_then(|lane| lane.endpoint.clone());
             let kind = match prev.as_ref() {
                 Some(prev) if prev.state == cur.state => "backend.restarted",
                 _ if cur.state == LaneState::Up => "backend.up",
                 _ if cur.state == LaneState::Starting => "backend.starting",
                 _ => "backend.down",
             };
-            let data = json!({
+            let mut data = json!({
                 "backend": id,
                 "from": prev.as_ref().map(|p| state_name(p.state)).unwrap_or(""),
                 "to": state_name(cur.state),
                 "ip": cur.ip,
             });
+            if let Some(endpoint) = endpoint {
+                data["endpoint"] = json!(endpoint);
+            }
             emit_locked(&mut inner, kind, epoch, now_s, Some(data));
             inner.snap.insert(id, cur);
         }
-        if epoch != inner.last_event_epoch {
-            inner.last_event_epoch = epoch;
-            emit_locked(
-                &mut inner,
-                "pool.epoch",
-                epoch,
-                now_s,
-                Some(json!({"epoch": epoch})),
-            );
-        }
+        // No synthetic `pool.epoch` events: the Go sampler only reports
+        // backend transitions and `pool.rotated`, and an epoch frame on every
+        // rotate change flooded the v2 ring.
         if inner.rotate_total != inner.last_rotate_event_total {
             inner.last_rotate_event_total = inner.rotate_total;
             let rotate_total = inner.rotate_total;
@@ -1526,6 +1930,8 @@ impl PoolManager {
                     lane.state = LaneState::Dead;
                     lane.errors = lane.errors.saturating_add(1);
                     lane.fails = lane.fails.saturating_add(1);
+                    lane.consecutive_start_failures =
+                        lane.consecutive_start_failures.saturating_add(1);
                     lane.score = (lane.score - 0.2).max(0.0);
                     lane.last_error = Some(format!("start: {err}"));
                     lane.next_try_ms = Some(now + 15_000);
@@ -1537,6 +1943,13 @@ impl PoolManager {
 
     fn apply_ok(&self, runtime: &LaneRuntime, info: ProbeInfo) {
         let now = now_ms();
+        // The driver owns the identity behind the slot; publish what it
+        // actually bound instead of the manager's placeholder.
+        let bound = if runtime.managed {
+            self.driver.bound_account(runtime.slot)
+        } else {
+            None
+        };
         let mut inner = lock(&self.inner);
         let Some(lane) = generation_lane_mut(&mut inner, runtime) else {
             return;
@@ -1561,8 +1974,13 @@ impl PoolManager {
             return;
         }
         lane.set_ok(info.public_ip, info.colo, info.country, now);
+        lane.last_probe_ms = Some(now);
+        lane.consecutive_start_failures = 0;
         if info.endpoint.is_some() {
             lane.endpoint = info.endpoint;
+        }
+        if let Some(account) = bound {
+            lane.account = Some(account);
         }
     }
 
@@ -1573,14 +1991,12 @@ impl PoolManager {
             return;
         };
         lane.fails = lane.fails.saturating_add(1);
+        lane.last_probe_ms = Some(now);
         lane.score = (lane.score - 0.2).max(0.0);
         lane.last_error = Some(err);
-        let limit = if lane.state == LaneState::Starting {
-            5
-        } else {
-            3
-        };
-        if lane.fails >= limit {
+        // Two consecutive failed egress probes take the lane out, matching
+        // the Go stand's ~3 min window at the 90 s probe cadence.
+        if lane.fails >= 2 {
             lane.state = LaneState::Dead;
             lane.next_try_ms = Some(now + 15_000);
         }
@@ -1599,6 +2015,11 @@ fn build_accounts(options: &PoolOptions) -> Vec<AccountSlot> {
                 created_seq: i as u64,
             })
             .collect();
+    }
+    // The WARP driver picks real directories from disk; fabricating
+    // `acct-NN` here made `/stats` and the lane account field lie.
+    if options.accounts_managed_by_driver {
+        return Vec::new();
     }
     let count = options.size.clamp(4, 256);
     (0..count)
@@ -1630,7 +2051,7 @@ fn build_initial_lanes(options: &PoolOptions, accounts: &mut [AccountSlot], now:
         .filter(|seed| !seed.managed)
         .cloned()
         .collect();
-    let mut seeds = if let Some(template) = &options.template {
+    let seeds = if let Some(template) = &options.template {
         let target = options.size.max(1);
         while managed.len() < target {
             managed.push(template.seed(managed.len()));
@@ -1643,9 +2064,6 @@ fn build_initial_lanes(options: &PoolOptions, accounts: &mut [AccountSlot], now:
         all.append(&mut statics);
         all
     };
-    if options.template.is_none() && options.size > 0 && seeds.len() > options.size {
-        seeds.truncate(options.size);
-    }
     let mut lanes: Vec<Lane> = seeds
         .into_iter()
         .enumerate()
@@ -1737,6 +2155,59 @@ fn state_locked(inner: &Inner) -> String {
     }
 }
 
+/// Go stand startup gate: dial every external front once with a 600 ms
+/// budget, 64 wide. Dead listeners are marked down without each paying a
+/// full driver probe, and reachable fronts then start in parallel.
+fn prefilter_fronts(lanes: &[LaneRuntime]) -> (Vec<LaneRuntime>, Vec<LaneRuntime>) {
+    use std::net::ToSocketAddrs;
+    let live = Vec::with_capacity(lanes.len());
+    let dead = Vec::new();
+    if lanes.is_empty() {
+        return (live, dead);
+    }
+    let next = AtomicUsize::new(0);
+    let live = Mutex::new(live);
+    let dead = Mutex::new(dead);
+    let workers = lanes.len().min(64);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(lane) = lanes.get(idx) else { break };
+                let front = strip_front_scheme(if lane.socks.is_empty() {
+                    &lane.proxy
+                } else {
+                    &lane.socks
+                });
+                let reachable = front
+                    .to_socket_addrs()
+                    .map(|addrs| {
+                        addrs.into_iter().any(|addr| {
+                            TcpStream::connect_timeout(&addr, Duration::from_millis(600)).is_ok()
+                        })
+                    })
+                    .unwrap_or(false);
+                if reachable {
+                    live.lock().unwrap().push(lane.clone());
+                } else {
+                    dead.lock().unwrap().push(lane.clone());
+                }
+            });
+        }
+    });
+    let live = live.into_inner().unwrap_or_default();
+    let dead = dead.into_inner().unwrap_or_default();
+    (live, dead)
+}
+
+fn strip_front_scheme(addr: &str) -> &str {
+    addr.trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("socks5://")
+        .trim_start_matches("socks://")
+}
+
 fn status_size_locked(inner: &Inner) -> usize {
     if !inner.lanes.is_empty() {
         inner.lanes.len()
@@ -1756,8 +2227,11 @@ fn runtime_of(lane: &Lane) -> LaneRuntime {
         account: lane.account.clone(),
         country: lane.country.clone(),
         public_ip: lane.public_ip.clone(),
+        colo: lane.colo.clone(),
+        endpoint: lane.endpoint.clone(),
         generation: lane.generation,
         managed: lane.managed,
+        avoid_account: false,
     }
 }
 
@@ -1928,26 +2402,6 @@ fn find_slot_locked(lanes: &[Lane], port: Option<u16>, id: Option<&str>) -> Opti
     None
 }
 
-fn duplicate_slots_locked(inner: &Inner) -> Vec<usize> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut dups = Vec::new();
-    for (idx, lane) in inner.lanes.iter().enumerate() {
-        if !lane.managed {
-            continue;
-        }
-        let Some(group) = lane.group64.as_deref() else {
-            continue;
-        };
-        if group.is_empty() {
-            continue;
-        }
-        if seen.insert(group.to_string(), idx).is_some() {
-            dups.push(idx);
-        }
-    }
-    dups
-}
-
 fn emit_locked(inner: &mut Inner, kind: &str, epoch: u64, at: i64, data: Option<Value>) {
     inner.event_seq += 1;
     let event = PoolEvent {
@@ -1973,8 +2427,11 @@ pub fn runtime_from_seed(seed: &LaneSeed, slot: usize, generation: u64) -> LaneR
         account: seed.account.clone(),
         country: seed.country.clone(),
         public_ip: seed.public_ip.clone(),
+        colo: None,
+        endpoint: None,
         generation,
         managed: seed.managed,
+        avoid_account: false,
     }
 }
 
@@ -2106,6 +2563,9 @@ mod tests {
         assert_eq!(saved["pool"]["enabled"], false);
         assert_eq!(saved["pool"]["size"], 3);
         assert_eq!(saved["pool"]["rotation"], "sticky_slot");
+        // Go reads the top-level keys: both must be written too.
+        assert_eq!(saved["pool_enabled"], false);
+        assert_eq!(saved["pool_size"], 3);
         assert_eq!(saved["active_account_id"], "acct-9");
         assert_eq!(saved["rotate_mode"], "interval");
         assert_eq!(saved["rotate_interval_s"], 120);
@@ -2143,6 +2603,17 @@ mod tests {
         assert_eq!(driver.starts.load(Ordering::SeqCst), 8);
 
         let probed = Instant::now();
+        // The Go cadence: a fresh start is a recent verdict, so the first
+        // tick must not probe healthy lanes. Age the cached verdict and the
+        // same tick probes all of them in parallel.
+        manager.health_tick();
+        assert_eq!(driver.probes.load(Ordering::SeqCst), 0);
+        {
+            let mut inner = lock(&manager.inner);
+            for lane in &mut inner.lanes {
+                lane.last_probe_ms = Some(now_ms() - 91_000);
+            }
+        }
         manager.health_tick();
         let health_elapsed = probed.elapsed();
         assert_eq!(driver.probes.load(Ordering::SeqCst), 8);
@@ -2246,7 +2717,7 @@ mod tests {
             .iter()
             .map(|l| l.public_ip.clone().unwrap())
             .collect();
-        assert_eq!(manager.rotate().unwrap(), 3);
+        assert_eq!(manager.rotate(3).unwrap(), 3);
         assert!(manager.epoch() > epoch_before);
         let snap = manager.snapshot();
         assert!(snap.lanes.iter().all(|l| l.state == LaneState::Up));
@@ -2295,7 +2766,7 @@ mod tests {
                 .map(|lane| lane.account.clone())
                 .collect()
         };
-        manager.rotate().unwrap();
+        manager.rotate(5).unwrap();
         let accounts_after: Vec<Option<String>> = {
             let inner = lock(&manager.inner);
             inner
@@ -2349,6 +2820,12 @@ mod tests {
     fn set_size_grows_and_shrinks_mock_pool() {
         let manager = mock_manager(3);
         assert_eq!(manager.set_size(6).unwrap(), 6);
+        // Resize starts new lanes on a detached thread, so the control API
+        // answers before the handshakes complete.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.health().up < 6 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let snap = manager.snapshot();
         assert_eq!(snap.lanes.len(), 6);
         assert_eq!(snap.up, 6);
@@ -2367,35 +2844,55 @@ mod tests {
         manager.sample_events();
         let events = manager.events_since(first);
         assert!(events.iter().any(|e| e.kind == "backend.down"));
+        let before_rotate = manager.events_last_seq();
+        manager.rotate(2).unwrap();
+        manager.sample_events();
+        let rotated_events = manager.events_since(before_rotate);
+        assert!(
+            rotated_events.iter().any(|e| e.kind == "pool.rotated"),
+            "{rotated_events:?}"
+        );
+        assert!(
+            rotated_events.iter().all(|e| e.kind != "pool.epoch"),
+            "no synthetic epoch events: {rotated_events:?}"
+        );
+        assert!(
+            rotated_events.iter().any(|e| matches!(
+                e.kind.as_str(),
+                "backend.up" | "backend.starting" | "backend.restarted"
+            )),
+            "lane transitions are reported: {rotated_events:?}"
+        );
     }
 
     #[test]
     fn shared_public_ip_is_anycast() {
+        struct SameIpDriver;
+        impl LaneDriver for SameIpDriver {
+            fn name(&self) -> &'static str {
+                "same-ip"
+            }
+            fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+                Ok(ProbeInfo {
+                    public_ip: Some("203.0.113.9".into()),
+                    colo: Some("MOCK".into()),
+                    country: Some("MD".into()),
+                    endpoint: Some(format!("mock:{}", lane.slot)),
+                })
+            }
+            fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+                self.start(lane)
+            }
+        }
         let options = PoolOptions {
-            enabled: true,
-            size: 2,
-            seeds: vec![
-                LaneSeed::static_lane(
-                    "a",
-                    "127.0.0.1:28000",
-                    "127.0.0.1:28050",
-                    None,
-                    Some("203.0.113.9".into()),
-                ),
-                LaneSeed::static_lane(
-                    "b",
-                    "127.0.0.1:28001",
-                    "127.0.0.1:28051",
-                    None,
-                    Some("203.0.113.9".into()),
-                ),
-            ],
-            ..PoolOptions::default()
+            seeds: Vec::new(),
+            ..pool_options(2)
         };
-        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        let manager = PoolManager::new(options, Arc::new(SameIpDriver));
         manager.start();
         let first = manager.acquire().unwrap();
         assert!(first.anycast);
+        assert_eq!(first.public_ip, "203.0.113.9");
         let stats = manager.stats();
         assert_eq!(stats.anycast_egresses, 1);
         assert_eq!(stats.unique_egresses, 1);
@@ -2411,5 +2908,240 @@ mod tests {
         let stats = manager.stats();
         assert_eq!(stats.up, 3);
         assert_eq!(stats.down, 0);
+    }
+    /// Driver that logs stop/start order and can fail the next start.
+    struct LifecycleDriver {
+        events: Mutex<Vec<String>>,
+        fail_next_start: AtomicBool,
+        seq: AtomicUsize,
+        probe_fails: AtomicBool,
+    }
+
+    impl LifecycleDriver {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+                fail_next_start: AtomicBool::new(false),
+                seq: AtomicUsize::new(0),
+                probe_fails: AtomicBool::new(false),
+            }
+        }
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+        fn info(&self, lane: &LaneRuntime) -> ProbeInfo {
+            ProbeInfo {
+                public_ip: Some(format!(
+                    "2a09:bac:aa:bb::{:x}",
+                    self.seq.fetch_add(1, Ordering::SeqCst) + 1
+                )),
+                colo: Some("MOCK".into()),
+                country: Some("MD".into()),
+                endpoint: Some(format!("mock:{}", lane.slot)),
+            }
+        }
+    }
+
+    impl LaneDriver for LifecycleDriver {
+        fn name(&self) -> &'static str {
+            "lifecycle"
+        }
+        fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("start:{}:{:?}", lane.slot, lane.account));
+            if self.fail_next_start.swap(false, Ordering::SeqCst) {
+                return Err("injected start failure".into());
+            }
+            Ok(self.info(lane))
+        }
+        fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            if self.probe_fails.load(Ordering::SeqCst) {
+                return Err("injected probe failure".into());
+            }
+            Ok(self.info(lane))
+        }
+        fn stop(&self, lane: &LaneRuntime) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("stop:{}", lane.slot));
+        }
+    }
+
+    fn lifecycle_manager(size: usize, driver: Arc<LifecycleDriver>) -> Arc<PoolManager> {
+        let options = PoolOptions {
+            enabled: true,
+            size,
+            accounts: (0..size).map(|i| format!("acct-{i}")).collect(),
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, driver);
+        manager.start();
+        manager
+    }
+
+    #[test]
+    fn heal_stops_the_old_lane_then_starts_and_advances_after_repeated_failures() {
+        let driver = Arc::new(LifecycleDriver::new());
+        let manager = lifecycle_manager(2, driver.clone());
+        let account_before = manager.lane("lane-0").unwrap().id;
+        assert!(account_before.contains("lane-0"));
+        let account0 = lock(&manager.inner).lanes[0].account.clone();
+
+        // First heal attempt: dead lane, one failure -> same identity.
+        manager.mark_failure("lane-0", "test failure").unwrap();
+        {
+            let mut inner = lock(&manager.inner);
+            inner.lanes[0].next_try_ms = Some(0);
+        }
+        driver.events.lock().unwrap().clear();
+        manager.health_tick();
+        let events = driver.events();
+        assert_eq!(
+            events.first().map(String::as_str),
+            Some("stop:0"),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.starts_with("start:0")),
+            "{events:?}"
+        );
+        assert_eq!(manager.lane("lane-0").unwrap().state, LaneState::Up);
+        assert_eq!(lock(&manager.inner).lanes[0].account, account0);
+
+        // Repeated failures: the healer must advance to another account.
+        {
+            let mut inner = lock(&manager.inner);
+            let lane = &mut inner.lanes[0];
+            lane.state = LaneState::Dead;
+            lane.consecutive_start_failures = 2;
+            lane.fails = 2;
+            lane.next_try_ms = Some(0);
+        }
+        manager.health_tick();
+        let advanced = lock(&manager.inner).lanes[0].account.clone();
+        assert_ne!(advanced, account0, "identity did not advance");
+        assert_eq!(manager.lane("lane-0").unwrap().state, LaneState::Up);
+    }
+
+    #[test]
+    fn failed_redraw_rolls_back_to_the_previous_identity_and_does_not_shrink() {
+        let driver = Arc::new(LifecycleDriver::new());
+        let manager = lifecycle_manager(2, driver.clone());
+        let before_account = lock(&manager.inner).lanes[0].account.clone();
+        let before_ip = lock(&manager.inner).lanes[0].public_ip.clone();
+        driver.fail_next_start.store(true, Ordering::SeqCst);
+        let result = manager
+            .redraw(RedrawSelector {
+                slot: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(result.rolled_back, "redraw must report the rollback");
+        assert!(result.error.unwrap().contains("injected start failure"));
+        let inner = lock(&manager.inner);
+        assert_eq!(inner.lanes.len(), 2, "a failed redraw must not shrink");
+        assert_eq!(inner.lanes[0].state, LaneState::Up);
+        assert_eq!(inner.lanes[0].account, before_account);
+        assert!(inner.lanes[0].public_ip.is_some());
+        assert_ne!(inner.lanes[0].public_ip, before_ip);
+        assert!(
+            driver
+                .events()
+                .iter()
+                .filter(|e| e.starts_with("stop:0"))
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn duplicate_64_is_pruned_at_most_twice() {
+        struct DupDriver {
+            starts: AtomicUsize,
+        }
+        impl LaneDriver for DupDriver {
+            fn name(&self) -> &'static str {
+                "dup"
+            }
+            fn start(&self, _lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(ProbeInfo {
+                    public_ip: Some("2a09:bac:12:34::9".into()),
+                    colo: Some("MOCK".into()),
+                    country: Some("MD".into()),
+                    endpoint: None,
+                })
+            }
+            fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+                self.start(lane)
+            }
+        }
+        let driver = Arc::new(DupDriver {
+            starts: AtomicUsize::new(0),
+        });
+        let options = PoolOptions {
+            enabled: true,
+            size: 3,
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, driver.clone());
+        manager.start();
+        let starts_after_start = driver.starts.load(Ordering::SeqCst);
+        manager.health_tick();
+        let after_first = driver.starts.load(Ordering::SeqCst);
+        assert_eq!(
+            after_first,
+            starts_after_start + 1,
+            "one excess lane per group"
+        );
+        manager.health_tick();
+        let after_second = driver.starts.load(Ordering::SeqCst);
+        assert_eq!(after_second, after_first + 1, "second attempt allowed");
+        manager.health_tick();
+        assert_eq!(
+            driver.starts.load(Ordering::SeqCst),
+            after_second,
+            "third attempt must be refused"
+        );
+        let inner = lock(&manager.inner);
+        assert_eq!(inner.lanes[2].dup_tries, 2);
+    }
+
+    #[test]
+    fn probe_failures_only_after_the_90s_cadence_and_two_verdicts() {
+        let driver = Arc::new(LifecycleDriver::new());
+        driver.probe_fails.store(true, Ordering::SeqCst);
+        let manager = lifecycle_manager(2, driver.clone());
+        {
+            let mut inner = lock(&manager.inner);
+            for lane in &mut inner.lanes {
+                lane.last_probe_ms = Some(now_ms() - 91_000);
+            }
+        }
+        manager.health_tick();
+        assert_eq!(lock(&manager.inner).lanes[0].fails, 1);
+        assert_eq!(manager.lane("lane-0").unwrap().state, LaneState::Up);
+        // The 90 s cadence means the next tick has nothing due.
+        manager.health_tick();
+        assert_eq!(lock(&manager.inner).lanes[0].fails, 1);
+        {
+            let mut inner = lock(&manager.inner);
+            inner.lanes[0].last_probe_ms = Some(now_ms() - 91_000);
+        }
+        manager.health_tick();
+        assert_eq!(manager.lane("lane-0").unwrap().state, LaneState::Dead);
     }
 }

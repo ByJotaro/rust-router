@@ -99,6 +99,23 @@ pub struct Lane {
     pub errors: u64,
     pub fails: u32,
     pub last_lease_ms: Option<i64>,
+    /// Successful respawns/redraws seen on this slot (Go stand `rotations`).
+    pub rotations: u64,
+    /// Last egress-probe attempt. The prober only touches a healthy lane when
+    /// this is empty or older than 90 s (Go stand cadence), never every tick.
+    pub last_probe_ms: Option<i64>,
+    /// Consecutive failed starts. Two in a row make the healer advance the
+    /// WARP identity instead of retrying a wedged account forever.
+    pub consecutive_start_failures: u32,
+    /// Redraws caused by a duplicate egress `/64`; capped at two.
+    pub dup_tries: u32,
+    /// True for lanes that run the direct WARP bind (no `ss://`/SOCKS
+    /// transport hop). The transport agent owns path selection; until it is
+    /// wired every managed lane is direct and static fronts are not.
+    pub direct: bool,
+    /// Upstream qualification of the lane (opencode gate). 0 = not measured;
+    /// the gate monitor, when configured, publishes 200/429/403 here.
+    pub gate_status: i64,
 }
 
 impl Lane {
@@ -128,6 +145,12 @@ impl Lane {
             errors: 0,
             fails: 0,
             last_lease_ms: None,
+            rotations: 0,
+            last_probe_ms: None,
+            consecutive_start_failures: 0,
+            dup_tries: 0,
+            direct: seed.managed,
+            gate_status: 0,
         }
     }
 
@@ -207,6 +230,68 @@ impl Lane {
             score: self.score,
             last_ok_ms: self.last_ok_ms,
             last_error: self.last_error.clone(),
+        }
+    }
+}
+
+/// One lane as the Go stand's `/stats` reports it. `slot` is the WARP
+/// identity directory actually bound to the lane (`external` for static
+/// fronts), which is what the live account-autorefresh consumer maps back to
+/// an account id; `i` stays the numeric pool index.
+#[derive(Clone, Debug, Serialize)]
+pub struct LaneDetail {
+    pub i: usize,
+    pub slot: String,
+    pub socks: String,
+    pub http: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub public_ip: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub err: String,
+    pub rotations: u64,
+    pub direct: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub gate_status: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up_at: Option<i64>,
+    pub requests: u64,
+    pub errors: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+}
+
+impl LaneDetail {
+    pub fn from_lane(lane: &Lane) -> Self {
+        let (slot, account) = if lane.managed {
+            let account = lane.account.clone().filter(|path| !path.trim().is_empty());
+            (account.clone().unwrap_or_else(|| lane.id.clone()), account)
+        } else {
+            ("external".to_string(), None)
+        };
+        Self {
+            i: lane.slot,
+            slot,
+            socks: lane.socks.clone(),
+            http: lane.proxy.trim_start_matches("http://").to_string(),
+            public_ip: lane.public_ip.clone().unwrap_or_default(),
+            state: lane.v1_state().to_string(),
+            err: lane.last_error.clone().unwrap_or_default(),
+            rotations: lane.rotations,
+            direct: lane.direct,
+            account,
+            gate_status: lane.gate_status,
+            up_at: lane.up_at_ms.map(|ms| ms / 1000),
+            requests: lane.requests,
+            errors: lane.errors,
+            endpoint: lane.endpoint.clone(),
+            colo: lane.colo.clone(),
+            country: lane.country.clone(),
         }
     }
 }
@@ -333,6 +418,7 @@ pub struct BackendView {
     pub err: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    pub rotations: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub anycast: bool,
 }
@@ -349,6 +435,7 @@ impl BackendView {
             state: lane.v1_state().to_string(),
             err: lane.last_error.clone(),
             endpoint: lane.endpoint.clone(),
+            rotations: lane.rotations,
             anycast,
         }
     }

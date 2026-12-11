@@ -199,6 +199,16 @@ CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_external
     ON events(external_id) WHERE external_id IS NOT NULL;
 
+-- Panel combo editor: one row per named chain; `steps_json` stores the graph.
+CREATE TABLE IF NOT EXISTS combo_presets (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    model       TEXT    NOT NULL DEFAULT '',
+    steps_json  TEXT    NOT NULL DEFAULT '[]',
+    created_at  TEXT    NOT NULL DEFAULT '',
+    updated_at  TEXT    NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS idempotency (
     idem_key     TEXT PRIMARY KEY,
     request_hash TEXT    NOT NULL,

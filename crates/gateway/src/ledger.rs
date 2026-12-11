@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::stream::Usage;
 
@@ -37,17 +37,46 @@ pub struct RequestRecord {
 }
 
 /// Level 2: one upstream attempt.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpstreamRecord {
     pub provider: String,
     pub url: String,
     pub model: String,
+    /// Zero-based attempt index inside the router loop. The journal derives
+    /// `attempts = max(attempt) + 1`, so the first try is still 1 there.
     pub attempt: u32,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     /// The egress proxy used for this attempt, when one was selected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Pool lane identity leased for this attempt. Empty for direct lanes and
+    /// for gated attempts that ran without a pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_id: Option<String>,
+    /// Public egress address the pool reported for the leased lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<String>,
+    /// IPv6 /64 group of the egress, from the pool lease or derived from the
+    /// lease's own IPv6 address. Never guessed for an IPv4 anycast address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group64: Option<String>,
+    /// Wall time the pool spent handing out the lane before the attempt.
+    #[serde(default)]
+    pub wait_ms: i64,
+    /// Wall time already spent in this turn before the attempt started.
+    #[serde(default)]
+    pub retry_ms: i64,
+    /// Account label when the serving layer knows one (pool account or
+    /// virtual key). None when it is not available at this level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Combo graph identity; None for ordinary (non-combo) calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo_name: Option<String>,
+    /// Combo graph walk trace; None for ordinary calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo_path: Option<String>,
 }
 
 /// Header names whose values are credentials, never diagnostics.
@@ -385,6 +414,7 @@ mod tests {
                 headers: vec![],
                 body: Bytes::from_static(b"{\"model\":\"m\"}"),
                 proxy: None,
+                ..UpstreamRecord::default()
             },
         );
         l.response(
@@ -417,6 +447,7 @@ mod tests {
             ],
             body: Bytes::from_static(b"{}"),
             proxy: Some("http://127.0.0.1:1".into()),
+            ..UpstreamRecord::default()
         };
         redact_upstream(&mut rec);
         let json = serde_json::to_string(&rec).unwrap();
@@ -426,6 +457,35 @@ mod tests {
         assert!(!json.contains("SECRET"), "{json}");
         assert!(json.contains("[redacted]"), "{json}");
         assert!(json.contains("\"content-type\""), "{json}");
+    }
+
+    #[test]
+    fn lane_telemetry_serializes_and_old_records_still_deserialize() {
+        let rec = UpstreamRecord {
+            provider: "p".into(),
+            lane_id: Some("lane-1".into()),
+            public_ip: Some("2a00:1::1".into()),
+            group64: Some("2a00:1:2:3".into()),
+            wait_ms: 42,
+            retry_ms: 7,
+            attempt: 2,
+            account: Some("acct".into()),
+            combo_name: Some("combo".into()),
+            combo_path: Some("1:p:win".into()),
+            ..UpstreamRecord::default()
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"lane_id\":\"lane-1\""));
+        assert!(json.contains("\"wait_ms\":42"));
+        // A record written before the extension has none of the new keys and
+        // must still deserialize with neutral defaults.
+        let old: UpstreamRecord = serde_json::from_str(
+            r#"{"provider":"p","url":"u","model":"m","attempt":0,"headers":[],"body":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.attempt, 0);
+        assert!(old.lane_id.is_none());
+        assert_eq!(old.wait_ms, 0);
     }
 
     #[test]

@@ -7,14 +7,20 @@
 pub mod api;
 pub mod app;
 pub mod autostart;
+pub mod bypass;
+pub mod combos;
+pub mod config_editor;
 pub mod demo;
+pub mod gateway_client;
 pub mod i18n;
+pub mod journal;
 pub mod model;
 pub mod pool_api;
 pub mod session;
 pub mod sparkline;
 pub mod theme;
 pub mod tray;
+pub mod usage;
 pub mod widgets;
 
 pub use app::{render_headless, run_native, HeadlessReport, PanelApp};

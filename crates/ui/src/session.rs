@@ -40,6 +40,7 @@ impl ConnectionState {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum LiveCommand {
     Refresh,
     Action(UiAction),

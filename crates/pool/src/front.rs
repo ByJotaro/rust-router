@@ -1,11 +1,14 @@
 //! Local proxy fronts: HTTP CONNECT and SOCKS5.
 //!
-//! Each accepted request acquires a pool lane through
-//! [`PoolManager::acquire_for_proxy`], asks the configured
-//! [`LaneConnector`] to open a byte tunnel through that lane, and then moves
-//! bytes in both directions with `copy_bidirectional` (which shuts down the
-//! peer's write half on EOF, so half-close works). Nothing is buffered beyond
-//! the protocol head and any bytes the client pipelined immediately after it.
+//! Each accepted request picks a healthy pool lane according to the
+//! configured rotation policy (`sticky_destination`, `sticky_slot` or
+//! `per_connection` — Go `internal/pool/pool.go:974 Pick`), asks the
+//! configured [`LaneConnector`] to open a byte tunnel through that lane, and
+//! then moves bytes in both directions with `copy_bidirectional` (which shuts
+//! down the peer's write half on EOF, so half-close works). A failed dial or
+//! handshake retries the next distinct healthy lane inside a 10 s budget, like
+//! Go `frontproxy.pickAndConnect`. Nothing is buffered beyond the protocol
+//! head and any bytes the client pipelined immediately after it.
 //!
 //! The connector is the trait seam for the raw WARP dataplane
 //! (`crates/warp`, owned elsewhere). This crate never spawns a child process.
@@ -14,7 +17,7 @@
 //!   * [`UpstreamConnector`] — CONNECT/SOCKS5 to the lane's configured
 //!     upstream front, i.e. bytes really traverse the selected static lane.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -31,10 +34,20 @@ use tokio::sync::watch;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::manager::{PoolManager, ProxyLease};
+use crate::driver::LaneRuntime;
+use crate::lane::BackendView;
+use crate::manager::PoolManager;
 
 const MAX_HTTP_HEAD: usize = 32 * 1024;
 const MAX_UPSTREAM_HEAD: usize = 16 * 1024;
+/// Go `frontproxy.pickAndConnect`: overall retry budget for one client
+/// request, across every distinct healthy backend it tries.
+const CONNECT_BUDGET: Duration = Duration::from_secs(10);
+/// Go dials each backend with `dialTimeout = 5s`, capped by the remaining
+/// budget.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Go `pool.DefaultRotationTTL`.
+const DEFAULT_ROTATION_TTL: Duration = Duration::from_secs(600);
 
 /// A byte stream returned by a lane connector. `prefix` holds bytes that were
 /// already read while parsing a proxy response (e.g. a target banner that
@@ -105,8 +118,6 @@ pub type ConnectFuture = Pin<Box<dyn Future<Output = io::Result<TunnelStream>> +
 pub trait LaneConnector: Send + Sync {
     fn connect(&self, lane: LaneRuntime, target: String) -> ConnectFuture;
 }
-
-use crate::driver::LaneRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamMode {
@@ -460,6 +471,10 @@ impl Drop for ConnGuard {
 // fronts
 // ---------------------------------------------------------------------
 
+/// Listener/auth settings for a [`ProxyFront`]. Rotation is deliberately not
+/// a field here: the mode/TTL come from the pool manager's public health
+/// accessor (`pool.rotation` / `pool.rotation_ttl_s`), and callers that need a
+/// per-front override use [`ProxyFront::start_with_rotation`].
 #[derive(Clone, Debug)]
 pub struct ProxyFrontConfig {
     pub http_listen: String,
@@ -605,6 +620,344 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Front-proxy egress affinity, mirroring the Go pool rotation modes
+/// (`internal/pool/pool.go:74-81`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotationMode {
+    /// Next healthy backend per connection, no affinity.
+    PerConnection,
+    /// The same destination keeps one backend while it is up and the sliding
+    /// TTL has not expired (Go default).
+    StickyDestination,
+    /// One backend serves every destination for the TTL.
+    StickySlot,
+}
+
+/// Rotation settings used by a [`ProxyFront`]. The default mirrors Go:
+/// `sticky_destination` with a 10 minute sliding TTL and a 10 s connect
+/// budget. The daemon normally inherits the mode/TTL from the pool manager
+/// (`PoolManager::health()`), which is where `pool.rotation` is configured;
+/// `start_with_rotation` is the explicit seam for tests and callers that want
+/// to override it per front.
+#[derive(Clone, Copy, Debug)]
+pub struct RotationPolicy {
+    pub mode: RotationMode,
+    pub ttl: Duration,
+    pub connect_budget: Duration,
+    /// Per-backend dial+handshake cap (Go uses 5 s). Kept configurable so the
+    /// retry/budget tests do not spend real seconds on hanging sockets.
+    pub attempt_timeout: Duration,
+}
+
+impl RotationPolicy {
+    pub fn new(mode: &str, ttl: Duration) -> Self {
+        Self {
+            mode: RotationMode::from_config(mode),
+            ttl: if ttl.is_zero() {
+                DEFAULT_ROTATION_TTL
+            } else {
+                ttl
+            },
+            connect_budget: CONNECT_BUDGET,
+            attempt_timeout: ATTEMPT_TIMEOUT,
+        }
+    }
+
+    /// Inherit the manager's configured rotation (`pool.rotation`,
+    /// `pool.rotation_ttl_s`) through its public health accessor.
+    pub fn from_manager(pool: &PoolManager) -> Self {
+        let health = pool.health();
+        Self {
+            mode: RotationMode::from_config(&health.rotation),
+            ttl: if health.rotation_ttl_s == 0 {
+                DEFAULT_ROTATION_TTL
+            } else {
+                Duration::from_secs(health.rotation_ttl_s)
+            },
+            connect_budget: CONNECT_BUDGET,
+            attempt_timeout: ATTEMPT_TIMEOUT,
+        }
+    }
+
+    /// Override the overall retry budget (default 10 s).
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.connect_budget = budget.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Override the per-backend attempt cap (default 5 s).
+    pub fn with_attempt_timeout(mut self, timeout: Duration) -> Self {
+        self.attempt_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self {
+            mode: RotationMode::StickyDestination,
+            ttl: DEFAULT_ROTATION_TTL,
+            connect_budget: CONNECT_BUDGET,
+            attempt_timeout: ATTEMPT_TIMEOUT,
+        }
+    }
+}
+
+impl RotationMode {
+    fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sticky_slot" | "sticky-slot" => Self::StickySlot,
+            "per_connection" | "per-connection" => Self::PerConnection,
+            "" | "sticky_destination" | "sticky-destination" => Self::StickyDestination,
+            // Go Pick's default branch is per-connection for unknown modes.
+            _ => Self::PerConnection,
+        }
+    }
+}
+
+struct Affinity {
+    backend: String,
+    rotations: u64,
+    expires: std::time::Instant,
+}
+
+#[derive(Default)]
+struct PickState {
+    rr: usize,
+    slot: Option<Affinity>,
+    destinations: HashMap<String, Affinity>,
+}
+
+struct PickedLane {
+    id: String,
+    rotations: u64,
+    runtime: LaneRuntime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickError {
+    /// The pool is administratively disabled.
+    Disabled,
+    /// No lane is up.
+    NoBackend,
+    /// Every healthy backend was already tried (or is excluded) for this
+    /// request.
+    Exhausted,
+}
+
+/// Destination-affinity-aware picker over the pool's public status view. The
+/// manager exposes lanes and health but not a destination-aware pick, so the
+/// front owns the sticky state and revalidates every affinity entry against
+/// live `up` state and the lane's rotation counter on each call.
+struct FrontPicker {
+    pool: Arc<PoolManager>,
+    policy: Option<RotationPolicy>,
+    state: Mutex<PickState>,
+}
+
+impl FrontPicker {
+    fn new(pool: Arc<PoolManager>, policy: Option<RotationPolicy>) -> Self {
+        Self {
+            pool,
+            policy,
+            state: Mutex::new(PickState::default()),
+        }
+    }
+
+    fn policy(&self) -> RotationPolicy {
+        self.policy
+            .unwrap_or_else(|| RotationPolicy::from_manager(&self.pool))
+    }
+
+    fn pick(&self, dest: &str, exclude: &HashSet<String>) -> Result<PickedLane, PickError> {
+        let policy = self.policy();
+        let status = self.pool.status();
+        if !status.enabled {
+            return Err(PickError::Disabled);
+        }
+        if !status.backends.iter().any(|backend| backend.state == "up") {
+            return Err(PickError::NoBackend);
+        }
+        let mut state = lock(&self.state);
+        let now = std::time::Instant::now();
+        let pick_fresh = |state: &mut PickState| -> Result<PickedLane, PickError> {
+            let picked = self.round_robin(&status.backends, state, exclude)?;
+            Ok(picked)
+        };
+        match policy.mode {
+            RotationMode::StickySlot => {
+                let sticky = state
+                    .slot
+                    .as_ref()
+                    .filter(|entry| entry.expires > now)
+                    .filter(|entry| !exclude.contains(&entry.backend))
+                    .map(|entry| (entry.backend.clone(), entry.rotations));
+                if let Some((backend, rotations)) = sticky {
+                    if let Some((index, view)) = live_backend(&status.backends, &backend, rotations)
+                    {
+                        if let Some(entry) = state.slot.as_mut() {
+                            entry.expires = now + policy.ttl;
+                        }
+                        return Ok(picked_lane(index, view));
+                    }
+                }
+                let picked = pick_fresh(&mut state)?;
+                state.slot = Some(Affinity {
+                    backend: picked.id.clone(),
+                    rotations: picked.rotations,
+                    expires: now + policy.ttl,
+                });
+                Ok(picked)
+            }
+            RotationMode::StickyDestination => {
+                let sticky = state
+                    .destinations
+                    .get(dest)
+                    .filter(|entry| entry.expires > now)
+                    .filter(|entry| !exclude.contains(&entry.backend))
+                    .map(|entry| (entry.backend.clone(), entry.rotations));
+                if let Some((backend, rotations)) = sticky {
+                    if let Some((index, view)) = live_backend(&status.backends, &backend, rotations)
+                    {
+                        if let Some(entry) = state.destinations.get_mut(dest) {
+                            entry.expires = now + policy.ttl;
+                        }
+                        return Ok(picked_lane(index, view));
+                    }
+                }
+                let picked = pick_fresh(&mut state)?;
+                state.destinations.retain(|_, entry| entry.expires > now);
+                if !dest.is_empty() {
+                    state.destinations.insert(
+                        dest.to_string(),
+                        Affinity {
+                            backend: picked.id.clone(),
+                            rotations: picked.rotations,
+                            expires: now + policy.ttl,
+                        },
+                    );
+                }
+                Ok(picked)
+            }
+            RotationMode::PerConnection => pick_fresh(&mut state),
+        }
+    }
+
+    fn round_robin(
+        &self,
+        backends: &[BackendView],
+        state: &mut PickState,
+        exclude: &HashSet<String>,
+    ) -> Result<PickedLane, PickError> {
+        let count = backends.len();
+        if count == 0 {
+            return Err(PickError::NoBackend);
+        }
+        let mut index = state.rr % count;
+        for _ in 0..count {
+            let view = &backends[index];
+            if view.state == "up" && !exclude.contains(&view.id) {
+                state.rr = (index + 1) % count;
+                return Ok(picked_lane(index, view));
+            }
+            index = (index + 1) % count;
+        }
+        Err(PickError::Exhausted)
+    }
+}
+
+fn live_backend<'a>(
+    backends: &'a [BackendView],
+    id: &str,
+    rotations: u64,
+) -> Option<(usize, &'a BackendView)> {
+    backends
+        .iter()
+        .enumerate()
+        .find(|(_, view)| view.id == id && view.state == "up" && view.rotations == rotations)
+}
+
+fn picked_lane(index: usize, view: &BackendView) -> PickedLane {
+    let proxy = if view.http_addr.is_empty() {
+        String::new()
+    } else {
+        format!("http://{}", view.http_addr)
+    };
+    PickedLane {
+        id: view.id.clone(),
+        rotations: view.rotations,
+        runtime: LaneRuntime {
+            slot: index,
+            id: view.id.clone(),
+            socks: view.socks_addr.clone(),
+            proxy,
+            account: None,
+            country: view.country.clone(),
+            public_ip: view.public_ip.clone(),
+            colo: view.colo.clone(),
+            endpoint: view.endpoint.clone(),
+            generation: view.rotations,
+            managed: false,
+            avoid_account: false,
+        },
+    }
+}
+
+enum ConnectFailure {
+    /// Pool disabled or no healthy backend: HTTP 503 / SOCKS 0x01.
+    Unavailable,
+    /// Every distinct healthy backend failed or the 10 s budget expired:
+    /// HTTP 502 / SOCKS 0x01. Never falls back to a direct dial.
+    Exhausted(Option<io::Error>),
+}
+
+/// Go `frontproxy.pickAndConnect`: walk distinct healthy backends until one
+/// completes the tunnel, bounded by the overall rotation budget.
+async fn connect_via_pool(
+    connector: &Arc<dyn LaneConnector>,
+    picker: &FrontPicker,
+    target: &str,
+    attempt_cap: Duration,
+) -> Result<TunnelStream, ConnectFailure> {
+    let policy = picker.policy();
+    let deadline = std::time::Instant::now() + policy.connect_budget;
+    let attempt_cap = attempt_cap
+        .min(policy.attempt_timeout)
+        .max(Duration::from_millis(1));
+    let mut tried = HashSet::new();
+    let mut last_error = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectFailure::Exhausted(last_error));
+        }
+        let picked = match picker.pick(target, &tried) {
+            Ok(picked) => picked,
+            Err(PickError::Disabled | PickError::NoBackend) => {
+                return Err(ConnectFailure::Unavailable)
+            }
+            Err(PickError::Exhausted) => return Err(ConnectFailure::Exhausted(last_error)),
+        };
+        let PickedLane {
+            id,
+            runtime,
+            rotations: _,
+        } = picked;
+        tried.insert(id);
+        let timeout = remaining.min(attempt_cap);
+        match tokio::time::timeout(timeout, connector.connect(runtime, target.to_string())).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => {
+                last_error = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "lane connect timed out",
+                ))
+            }
+        }
+    }
+}
+
 pub struct ProxyFront {
     metrics: Arc<ProxyMetrics>,
     http_addr: SocketAddr,
@@ -614,10 +967,34 @@ pub struct ProxyFront {
 }
 
 impl ProxyFront {
+    /// Start the front with the manager's configured rotation policy
+    /// (`pool.rotation` / `pool.rotation_ttl_s`), defaulting to
+    /// `sticky_destination` + 600 s when the manager reports neither.
     pub async fn start(
         pool: Arc<PoolManager>,
         connector: Arc<dyn LaneConnector>,
         config: ProxyFrontConfig,
+    ) -> io::Result<Self> {
+        Self::start_inner(pool, connector, config, None).await
+    }
+
+    /// Start the front with an explicit rotation policy. This is the seam for
+    /// operator overrides and tests; the mode/TTL still affect only this
+    /// front, never the manager's own rotation bookkeeping.
+    pub async fn start_with_rotation(
+        pool: Arc<PoolManager>,
+        connector: Arc<dyn LaneConnector>,
+        config: ProxyFrontConfig,
+        policy: RotationPolicy,
+    ) -> io::Result<Self> {
+        Self::start_inner(pool, connector, config, Some(policy)).await
+    }
+
+    async fn start_inner(
+        pool: Arc<PoolManager>,
+        connector: Arc<dyn LaneConnector>,
+        config: ProxyFrontConfig,
+        policy: Option<RotationPolicy>,
     ) -> io::Result<Self> {
         let auth = Arc::new(FrontAuth::from_config(&config)?);
         let http_listener = TcpListener::bind(&config.http_listen).await?;
@@ -626,6 +1003,7 @@ impl ProxyFront {
         let socks_addr = socks_listener.local_addr()?;
         let metrics = Arc::new(ProxyMetrics::new());
         metrics.mark_running(http_addr.to_string(), socks_addr.to_string());
+        let picker = Arc::new(FrontPicker::new(pool, policy));
 
         let (shutdown, rx_http) = watch::channel(false);
         let rx_socks = shutdown.subscribe();
@@ -633,7 +1011,7 @@ impl ProxyFront {
         let limit = (config.max_conns > 0).then(|| Arc::new(Semaphore::new(config.max_conns)));
         let http_task = tokio::spawn(serve_http(
             http_listener,
-            pool.clone(),
+            picker.clone(),
             connector.clone(),
             metrics.clone(),
             timeout,
@@ -643,7 +1021,7 @@ impl ProxyFront {
         ));
         let socks_task = tokio::spawn(serve_socks(
             socks_listener,
-            pool,
+            picker,
             connector,
             metrics.clone(),
             timeout,
@@ -685,7 +1063,7 @@ impl Drop for ProxyFront {
 #[allow(clippy::too_many_arguments)]
 async fn serve_http(
     listener: TcpListener,
-    pool: Arc<PoolManager>,
+    picker: Arc<FrontPicker>,
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
@@ -717,13 +1095,13 @@ async fn serve_http(
                         .local_addr()
                         .map(|addr| addr.to_string())
                         .unwrap_or_default();
-                    let pool = pool.clone();
+                    let picker = picker.clone();
                     let connector = connector.clone();
                     let metrics = metrics.clone();
                     let auth = auth.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_http(stream, peer.to_string(), local, pool, connector, metrics, timeout, auth)
+                        handle_http(stream, peer.to_string(), local, picker, connector, metrics, timeout, auth)
                             .await;
                     });
                 }
@@ -741,7 +1119,7 @@ async fn handle_http(
     mut client: TcpStream,
     peer: String,
     local: String,
-    pool: Arc<PoolManager>,
+    picker: Arc<FrontPicker>,
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
@@ -785,22 +1163,17 @@ async fn handle_http(
         }
     };
 
-    let lease = match pool.acquire_for_proxy() {
-        Ok(lease) => lease,
-        Err(_) => {
+    let mut upstream = match connect_via_pool(&connector, &picker, &target, timeout).await {
+        Ok(stream) => stream,
+        Err(ConnectFailure::Unavailable) => {
             metrics.record_rejected();
             let _ = http_error(&mut client, 503, "Service Unavailable").await;
             return;
         }
-    };
-    let _release = LeaseRelease {
-        pool: pool.clone(),
-        lease_id: lease.lease.lease_id.clone(),
-    };
-
-    let mut upstream = match connect_lane(&connector, &lease, &target, timeout).await {
-        Ok(stream) => stream,
-        Err(_) => {
+        Err(ConnectFailure::Exhausted(err)) => {
+            if let Some(err) = err {
+                tracing::debug!(error = %err, "http proxy: every distinct pool backend failed");
+            }
             metrics.record_failure();
             let _ = http_error(&mut client, 502, "Bad Gateway").await;
             return;
@@ -826,7 +1199,7 @@ async fn handle_http(
 #[allow(clippy::too_many_arguments)]
 async fn serve_socks(
     listener: TcpListener,
-    pool: Arc<PoolManager>,
+    picker: Arc<FrontPicker>,
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
@@ -858,13 +1231,13 @@ async fn serve_socks(
                         .local_addr()
                         .map(|addr| addr.to_string())
                         .unwrap_or_default();
-                    let pool = pool.clone();
+                    let picker = picker.clone();
                     let connector = connector.clone();
                     let metrics = metrics.clone();
                     let auth = auth.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_socks(stream, peer.to_string(), local, pool, connector, metrics, timeout, auth)
+                        handle_socks(stream, peer.to_string(), local, picker, connector, metrics, timeout, auth)
                             .await;
                     });
                 }
@@ -882,7 +1255,7 @@ async fn handle_socks(
     mut client: TcpStream,
     peer: String,
     local: String,
-    pool: Arc<PoolManager>,
+    picker: Arc<FrontPicker>,
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
@@ -974,21 +1347,17 @@ async fn handle_socks(
         return;
     }
 
-    let lease = match pool.acquire_for_proxy() {
-        Ok(lease) => lease,
-        Err(_) => {
+    let mut upstream = match connect_via_pool(&connector, &picker, &target, timeout).await {
+        Ok(stream) => stream,
+        Err(ConnectFailure::Unavailable) => {
             metrics.record_rejected();
             let _ = socks_reply(&mut client, 0x01).await;
             return;
         }
-    };
-    let _release = LeaseRelease {
-        pool: pool.clone(),
-        lease_id: lease.lease.lease_id.clone(),
-    };
-    let mut upstream = match connect_lane(&connector, &lease, &target, timeout).await {
-        Ok(stream) => stream,
-        Err(_) => {
+        Err(ConnectFailure::Exhausted(err)) => {
+            if let Some(err) = err {
+                tracing::debug!(error = %err, "socks proxy: every distinct pool backend failed");
+            }
             metrics.record_failure();
             let _ = socks_reply(&mut client, 0x01).await;
             return;
@@ -1000,31 +1369,6 @@ async fn handle_socks(
     if let Err(err) = copy_bidirectional(&mut client, &mut upstream).await {
         tracing::debug!(error = %err, "socks proxy tunnel ended");
     }
-}
-
-struct LeaseRelease {
-    pool: Arc<PoolManager>,
-    lease_id: String,
-}
-
-impl Drop for LeaseRelease {
-    fn drop(&mut self) {
-        let _ = self.pool.release(&self.lease_id);
-    }
-}
-
-async fn connect_lane(
-    connector: &Arc<dyn LaneConnector>,
-    lease: &ProxyLease,
-    target: &str,
-    timeout: Duration,
-) -> io::Result<TunnelStream> {
-    tokio::time::timeout(
-        timeout,
-        connector.connect(lease.runtime.clone(), target.to_string()),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lane connect timed out"))?
 }
 
 async fn http_error(stream: &mut TcpStream, code: u16, reason: &str) -> io::Result<()> {
@@ -1216,6 +1560,7 @@ mod tests {
     use crate::driver::MockDriver;
     use crate::lane::LaneSeed;
     use crate::manager::{LaneTemplate, PoolManager, PoolOptions};
+    use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpStream as Client;
 
     async fn echo_server() -> SocketAddr {
@@ -1348,21 +1693,39 @@ mod tests {
         let accepted = Arc::new(AtomicBool::new(false));
         let accepted_flag = accepted.clone();
         tokio::spawn(async move {
-            let (mut client, _) = upstream.accept().await.unwrap();
-            let (head, leftover) = read_head_limited(&mut client, MAX_UPSTREAM_HEAD)
-                .await
-                .unwrap();
-            assert!(parse_connect(&head).is_ok());
-            accepted_flag.store(true, Ordering::SeqCst);
-            let mut target = TcpStream::connect(target).await.unwrap();
-            client
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-            if !leftover.is_empty() {
-                target.write_all(&leftover).await.unwrap();
+            loop {
+                let Ok((mut client, _)) = upstream.accept().await else {
+                    break;
+                };
+                let accepted_flag = accepted_flag.clone();
+                tokio::spawn(async move {
+                    // The pool prefilter opens a bare TCP probe on this lane
+                    // before the front serves traffic; it never sends a head.
+                    let Ok((head, leftover)) =
+                        read_head_limited(&mut client, MAX_UPSTREAM_HEAD).await
+                    else {
+                        return;
+                    };
+                    if parse_connect(&head).is_err() {
+                        return;
+                    }
+                    accepted_flag.store(true, Ordering::SeqCst);
+                    let Ok(mut target) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if !leftover.is_empty() {
+                        let _ = target.write_all(&leftover).await;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                });
             }
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
         });
 
         let lane = LaneSeed::static_lane(
@@ -1672,5 +2035,319 @@ mod tests {
         );
         assert!(split_host_port("[::1]").is_ok());
         assert!(normalize_target("bad target").is_err());
+    }
+    // -----------------------------------------------------------------
+    // rotation / retry
+    // -----------------------------------------------------------------
+
+    #[derive(Clone, Copy)]
+    enum FakeUpstreamKind {
+        Tunnel,
+        Reset,
+        Status502,
+        Hang,
+    }
+
+    struct FakeUpstream {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+    }
+
+    async fn fake_upstream(kind: FakeUpstreamKind) -> FakeUpstream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    // Count only real CONNECT attempts: the pool's static
+                    // prefilter opens a bare TCP probe that sends no head.
+                    let Ok((head, leftover)) =
+                        read_head_limited(&mut client, MAX_UPSTREAM_HEAD).await
+                    else {
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    match kind {
+                        FakeUpstreamKind::Tunnel => {
+                            let Ok(target) = parse_connect(&head) else {
+                                return;
+                            };
+                            let Ok(mut origin) = TcpStream::connect(&target).await else {
+                                return;
+                            };
+                            if client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if !leftover.is_empty() {
+                                let _ = origin.write_all(&leftover).await;
+                            }
+                            let _ = copy_bidirectional(&mut client, &mut origin).await;
+                        }
+                        FakeUpstreamKind::Reset => {
+                            let _ = client.shutdown().await;
+                        }
+                        FakeUpstreamKind::Status502 => {
+                            let _ = client
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                        FakeUpstreamKind::Hang => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    }
+                });
+            }
+        });
+        FakeUpstream { addr, hits }
+    }
+
+    fn static_pool(addrs: &[SocketAddr], enabled: bool) -> Arc<PoolManager> {
+        let seeds = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| {
+                LaneSeed::static_lane(
+                    format!("static-{index}"),
+                    addr.to_string(),
+                    format!("http://{addr}"),
+                    None,
+                    Some(format!("203.0.113.{}", index + 1)),
+                )
+            })
+            .collect();
+        let options = PoolOptions {
+            enabled,
+            size: addrs.len(),
+            seeds,
+            rotate_stagger_ms: 0,
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        manager
+    }
+
+    fn rotation_config() -> ProxyFrontConfig {
+        ProxyFrontConfig {
+            http_listen: "127.0.0.1:0".into(),
+            socks_listen: "127.0.0.1:0".into(),
+            connect_timeout: Duration::from_secs(30),
+            auth_mode: "loopback".into(),
+            auth_token: String::new(),
+            allow_lan: false,
+            max_conns: 0,
+        }
+    }
+
+    async fn http_connect(front: &ProxyFront, target: SocketAddr) -> (u16, Vec<u8>) {
+        let mut client = Client::connect(front.http_addr()).await.unwrap();
+        let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        let status = parse_http_status(&head).unwrap_or(0);
+        if status == 200 {
+            client.write_all(b"ping").await.unwrap();
+            let mut echoed = [0u8; 4];
+            client.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"ping");
+        }
+        (status, head)
+    }
+
+    #[tokio::test]
+    async fn rotation_retries_distinct_backends_until_one_tunnels() {
+        let target = echo_server().await;
+        let first = fake_upstream(FakeUpstreamKind::Reset).await;
+        let second = fake_upstream(FakeUpstreamKind::Status502).await;
+        let third = fake_upstream(FakeUpstreamKind::Tunnel).await;
+        let pool = static_pool(&[first.addr, second.addr, third.addr], true);
+        let front = ProxyFront::start_with_rotation(
+            pool,
+            Arc::new(UpstreamConnector::new(
+                UpstreamMode::Http,
+                Duration::from_secs(5),
+            )),
+            rotation_config(),
+            RotationPolicy::new("per_connection", Duration::from_secs(600)),
+        )
+        .await
+        .unwrap();
+
+        let (status, head) = http_connect(&front, target).await;
+        assert_eq!(status, 200, "{head:?}");
+        assert_eq!(first.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(third.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sticky_destination_keeps_backend_until_ttl_expires() {
+        let target = echo_server().await;
+        let first = fake_upstream(FakeUpstreamKind::Tunnel).await;
+        let second = fake_upstream(FakeUpstreamKind::Tunnel).await;
+        let pool = static_pool(&[first.addr, second.addr], true);
+        let front = ProxyFront::start_with_rotation(
+            pool,
+            Arc::new(UpstreamConnector::new(
+                UpstreamMode::Http,
+                Duration::from_secs(5),
+            )),
+            rotation_config(),
+            RotationPolicy::new("sticky_destination", Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(http_connect(&front, target).await.0, 200);
+        assert_eq!(http_connect(&front, target).await.0, 200);
+        assert_eq!(first.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second.hits.load(Ordering::SeqCst), 0);
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(http_connect(&front, target).await.0, 200);
+        assert_eq!(first.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sticky_slot_serves_every_destination_from_one_backend() {
+        let first_target = echo_server().await;
+        let second_target = echo_server().await;
+        let first = fake_upstream(FakeUpstreamKind::Tunnel).await;
+        let second = fake_upstream(FakeUpstreamKind::Tunnel).await;
+        let pool = static_pool(&[first.addr, second.addr], true);
+        let front = ProxyFront::start_with_rotation(
+            pool,
+            Arc::new(UpstreamConnector::new(
+                UpstreamMode::Http,
+                Duration::from_secs(5),
+            )),
+            rotation_config(),
+            RotationPolicy::new("sticky_slot", Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(http_connect(&front, first_target).await.0, 200);
+        assert_eq!(http_connect(&front, second_target).await.0, 200);
+        assert_eq!(first.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn rotation_budget_exhausts_hanging_backends_and_returns_502() {
+        let target = echo_server().await;
+        let first = fake_upstream(FakeUpstreamKind::Hang).await;
+        let second = fake_upstream(FakeUpstreamKind::Hang).await;
+        let third = fake_upstream(FakeUpstreamKind::Hang).await;
+        let pool = static_pool(&[first.addr, second.addr, third.addr], true);
+        let policy = RotationPolicy::new("per_connection", Duration::from_secs(600))
+            .with_budget(Duration::from_millis(600))
+            .with_attempt_timeout(Duration::from_millis(100));
+        let front = ProxyFront::start_with_rotation(
+            pool,
+            Arc::new(UpstreamConnector::new(
+                UpstreamMode::Http,
+                Duration::from_secs(5),
+            )),
+            rotation_config(),
+            policy,
+        )
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let (status, head) = http_connect(&front, target).await;
+        assert_eq!(status, 502, "{head:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "retry budget took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(first.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(third.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_and_empty_pool_return_503_and_socks_general_failure() {
+        for (enabled, lanes) in [(false, 0usize), (true, 0usize)] {
+            let pool = if lanes == 0 {
+                static_pool(&[], enabled)
+            } else {
+                unreachable!()
+            };
+            let front = ProxyFront::start_with_rotation(
+                pool,
+                Arc::new(DirectConnector::new(Duration::from_secs(2))),
+                rotation_config(),
+                RotationPolicy::new("per_connection", Duration::from_secs(600)),
+            )
+            .await
+            .unwrap();
+            let target = echo_server().await;
+
+            let (status, head) = http_connect(&front, target).await;
+            assert_eq!(status, 503, "enabled={enabled}: {head:?}");
+
+            let mut client = Client::connect(front.socks_addr()).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut greeting = [0u8; 2];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 0]);
+            let port = target.port();
+            let mut request = vec![5u8, 1, 0, 1];
+            request.extend_from_slice(&[127, 0, 0, 1]);
+            request.extend_from_slice(&port.to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut reply = [0u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0x01, "enabled={enabled}");
+        }
+    }
+
+    #[test]
+    fn rotation_policy_follows_manager_health() {
+        let options = PoolOptions {
+            enabled: true,
+            size: 1,
+            rotation: "sticky_slot".into(),
+            rotation_ttl_s: 42,
+            rotate_stagger_ms: 0,
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        let policy = RotationPolicy::from_manager(&manager);
+        assert_eq!(policy.mode, RotationMode::StickySlot);
+        assert_eq!(policy.ttl, Duration::from_secs(42));
+        assert_eq!(policy.connect_budget, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rotation_policy_defaults_match_go() {
+        let policy = RotationPolicy::default();
+        assert_eq!(policy.mode, RotationMode::StickyDestination);
+        assert_eq!(policy.ttl, Duration::from_secs(600));
+        assert_eq!(policy.connect_budget, Duration::from_secs(10));
+        assert_eq!(policy.attempt_timeout, Duration::from_secs(5));
+        assert_eq!(
+            RotationPolicy::new("sticky_slot", Duration::ZERO).ttl,
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            RotationPolicy::new("bogus", Duration::from_secs(1)).mode,
+            RotationMode::PerConnection
+        );
     }
 }

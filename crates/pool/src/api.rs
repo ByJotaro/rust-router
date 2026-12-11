@@ -50,6 +50,8 @@ pub struct AppState {
     pub scanner: Option<Arc<dyn ServerScanner>>,
     pub jobs: Arc<JobStore>,
     pub proxy_auth_mode: String,
+    /// Tokenless control API; only valid when the listener is loopback.
+    pub api_auth_loopback: bool,
     pub ui: Arc<dyn UiHost>,
     /// Active egress mode. This build implements the per-app `proxy` mode;
     /// `vpn` (system TUN) is refused with 501 instead of being silently
@@ -144,6 +146,10 @@ pub struct Services {
     pub accounts: Option<Arc<dyn AccountRegistry>>,
     pub scanner: Option<Arc<dyn ServerScanner>>,
     pub proxy_auth_mode: String,
+    /// API auth mode `loopback`: the listener is guaranteed to be on a
+    /// loopback address, so the Go stand's tokenless control API is preserved.
+    /// `false` keeps the bearer-token requirement.
+    pub api_auth_loopback: bool,
 }
 
 /// Process-local job registry for asynchronous account registration and
@@ -278,6 +284,7 @@ pub fn router_services_with_ui(
         } else {
             services.proxy_auth_mode
         },
+        api_auth_loopback: services.api_auth_loopback,
         ui,
         mode: Arc::new(std::sync::Mutex::new("proxy".to_string())),
     };
@@ -312,6 +319,8 @@ pub fn router_services_with_ui(
         .route("/api/v1/pool/redraw", post(v1_redraw))
         .route("/api/v1/pool/retunnel", post(v1_retunnel))
         .route("/api/v1/pool/stats", get(v1_stats))
+        .route("/stats", get(v1_stats))
+        .route("/api/v1/stats", get(v1_stats))
         .route("/api/v1/pool/health", get(v1_pool_health))
         .merge(ui::routes())
         .route("/api/v2/pool/snapshot", get(v2_snapshot))
@@ -364,7 +373,18 @@ async fn method_not_allowed() -> Response {
 
 async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if matches!(path, "/health" | "/healthz" | "/api/v1/health") {
+    // Stand/loopback mode reproduces the Go in-proc server, which has no
+    // bearer at all. It is only reachable when the listener is loopback
+    // (validated at startup); non-loopback binds keep token mode.
+    if state.api_auth_loopback {
+        return next.run(req).await;
+    }
+    // The Go stand exposes `/stats` without auth; live account-autorefresh
+    // reads the slot->account map from it on loopback.
+    if matches!(
+        path,
+        "/health" | "/healthz" | "/api/v1/health" | "/stats" | "/api/v1/stats"
+    ) {
         return next.run(req).await;
     }
     let header = req
@@ -529,16 +549,55 @@ fn status_snapshot(state: &AppState) -> StatusBody {
         }
         None => (String::new(), String::new(), 0, 0, 0),
     };
+    // A serving lane is the only honest source of `connected`/`public_ip`.
+    // The account registry says which identity the panel selected, not
+    // whether a dataplane answered.
+    let egress = state.pool.serving_egress();
+    let connected = egress.is_some();
+    let public_ip = egress
+        .as_ref()
+        .map(|lane| lane.public_ip.clone())
+        .unwrap_or_default();
+    let socks_addr = if socks_addr.is_empty() {
+        egress
+            .as_ref()
+            .map(|lane| lane.socks.clone())
+            .unwrap_or_default()
+    } else {
+        socks_addr
+    };
+    let http_addr = if http_addr.is_empty() {
+        egress
+            .as_ref()
+            .map(|lane| lane.http.clone())
+            .unwrap_or_default()
+    } else {
+        http_addr
+    };
+    let active_account_id = if active_account_id.is_empty() {
+        egress
+            .as_ref()
+            .and_then(|lane| lane.account.clone())
+            .unwrap_or_default()
+    } else {
+        active_account_id
+    };
     StatusBody {
-        connected: !active_account_id.is_empty(),
+        connected,
         active_account_id,
-        public_ip: String::new(),
-        warp_on: false,
+        public_ip,
+        warp_on: status.enabled && state.pool.warp_serving(),
         latency_ms: 0,
         socks_addr,
         http_addr,
-        server: String::new(),
-        colo: String::new(),
+        server: egress
+            .as_ref()
+            .and_then(|lane| lane.endpoint.clone())
+            .unwrap_or_default(),
+        colo: egress
+            .as_ref()
+            .and_then(|lane| lane.colo.clone())
+            .unwrap_or_default(),
         rotate_mode,
         rotate_interval_s,
         mode: state
@@ -900,14 +959,30 @@ async fn swap_ip_common(state: &AppState) -> Result<(String, usize), Response> {
                     Err(error_response(StatusCode::CONFLICT, "Conflict", message))
                 }
                 Ok(id) => {
-                    let redrawn = match state.pool.retunnel() {
-                        Ok(count) => count,
+                    // Flip the panel's active account, then reconnect serving
+                    // managed lanes to fresh identities so the egress really
+                    // changes. `retunnel` was inert here: it kept the current
+                    // accounts and only drew a new `/64` per lane.
+                    let redrawn = match state.pool.rotate(5) {
+                        Ok(count) if count > 0 => count,
+                        Ok(_) => {
+                            let message =
+                                "account changed but no managed lane is serving to reconnect"
+                                    .to_string();
+                            state.control.record_activity(
+                                "accounts.swap_ip",
+                                format!("active={id}"),
+                                false,
+                                &message,
+                            );
+                            return Err(error_response(StatusCode::CONFLICT, "Conflict", message));
+                        }
                         // A disabled pool has no serving lanes to redraw; the
                         // account change still applies to the next enable.
                         Err(err) if err.kind == PoolErrorKind::PoolDisabled => 0,
                         Err(err) => {
                             let message = format!(
-                                "account {id} is active but the pool lane redraw failed: {}",
+                                "account {id} is active but the pool lane reconnect failed: {}",
                                 err.message
                             );
                             state.control.record_activity(
@@ -944,7 +1019,15 @@ async fn swap_ip_common(state: &AppState) -> Result<(String, usize), Response> {
 
 async fn v1_swap_ip(State(state): State<AppState>) -> Response {
     match swap_ip_common(&state).await {
-        Ok((id, _)) => json_response(StatusCode::OK, &json!({ "swapped": true, "active": id })),
+        Ok((id, rotated)) => {
+            let mut body = json!({ "swapped": true, "active": id, "rotated": rotated });
+            if let Some(egress) = state.pool.serving_egress() {
+                if !egress.public_ip.is_empty() {
+                    body["public_ip"] = json!(egress.public_ip);
+                }
+            }
+            json_response(StatusCode::OK, &body)
+        }
         Err(response) => response,
     }
 }
@@ -1255,6 +1338,8 @@ struct V1Acquire {
     anycast: String,
     id: String,
     lease_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 async fn v1_acquire(State(state): State<AppState>) -> Response {
@@ -1268,6 +1353,7 @@ async fn v1_acquire(State(state): State<AppState>) -> Response {
                 anycast: lease.anycast.to_string(),
                 id: lease.id,
                 lease_id: lease.lease_id,
+                account: lease.account,
             },
         ),
         Err(err) => v1_error(err),
@@ -1293,13 +1379,22 @@ async fn v1_release(State(state): State<AppState>, body: Bytes) -> Response {
     }
 }
 
-async fn v1_rotate(State(state): State<AppState>) -> Response {
-    match state.pool.rotate() {
+#[derive(Deserialize, Default)]
+struct RotateQuery {
+    n: Option<usize>,
+}
+
+async fn v1_rotate(State(state): State<AppState>, Query(query): Query<RotateQuery>) -> Response {
+    let requested = query.n.unwrap_or(5).clamp(1, 64);
+    match state.pool.rotate(requested) {
         Ok(n) => {
             state
                 .control
                 .record_activity("pool.rotate", format!("respawned={n}"), true, "");
-            json_response(StatusCode::OK, &json!({"rotated": true, "respawned": n}))
+            json_response(
+                StatusCode::OK,
+                &json!({"rotated": n, "respawned": n, "requested": requested}),
+            )
         }
         Err(err) => {
             state
@@ -1379,8 +1474,11 @@ async fn v1_stats(State(state): State<AppState>) -> Response {
 }
 
 /// `PoolStats` with the live front fields the daemon can honestly report.
+/// `/stats` also carries the Go `lanes` slot->account map the live
+/// account-autorefresh consumer reads.
 fn stats_value(state: &AppState) -> Value {
     let mut value = serde_json::to_value(state.pool.stats()).unwrap_or_else(|_| json!({}));
+    value["lanes"] = serde_json::to_value(state.pool.lane_details()).unwrap_or(Value::Null);
     if let Some(metrics) = &state.metrics {
         let snap = metrics.snapshot();
         if snap.running {
@@ -1534,11 +1632,11 @@ async fn v2_rotate(State(state): State<AppState>, body: Bytes) -> Response {
         Ok(req) => req,
         Err(err) => return v2_error(err),
     };
-    match state.pool.rotate() {
+    match state.pool.rotate(5) {
         Ok(n) => json_response(
             StatusCode::OK,
             &json!({
-                "rotated": true,
+                "rotated": n,
                 "respawned": n,
                 "epoch": state.pool.epoch(),
                 "keep_leases": req.keep_leases,
@@ -1554,6 +1652,9 @@ struct EventsQuery {
 }
 
 async fn v2_events(State(state): State<AppState>, Query(query): Query<EventsQuery>) -> Response {
+    if !state.pool.enabled() {
+        return v2_error(PoolError::disabled());
+    }
     let since = query.since.unwrap_or(0);
     let deadline = tokio::time::Instant::now() + EVENT_LONG_POLL;
     loop {
@@ -1984,7 +2085,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(rotated["rotated"], true);
+        assert_eq!(rotated["rotated"], 4);
         assert!(rotated["epoch"].as_u64().unwrap() > epoch);
 
         let body = format!("{{\"lease_ids\":[\"{}\"]}}", ids[0]);
@@ -2003,6 +2104,8 @@ mod tests {
     #[tokio::test]
     async fn v2_events_returns_samples() {
         let (app, manager) = test_app();
+        // First sample records the baseline; events are edges from there.
+        manager.sample_events();
         manager.mark_429("lane-0", 5).unwrap();
         manager.sample_events();
         let (status, events) = call(
@@ -2532,6 +2635,7 @@ mod tests {
                 accounts: Some(accounts),
                 scanner: Some(scanner),
                 proxy_auth_mode: "token".into(),
+                api_auth_loopback: false,
             },
         );
         (app, manager)
@@ -3122,7 +3226,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(rotated["rotated"], true);
+        assert_eq!(rotated["rotated"], 4);
         assert!(rotated["respawned"].as_u64().unwrap() >= 1);
 
         let (status, activity) = call(
@@ -3360,5 +3464,168 @@ mod tests {
         let gap: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(gap["dropped_before"], 5);
         assert_eq!(gap["oldest"], 6);
+    }
+    /// Driver whose accounts are real directories owned by the dataplane.
+    struct AccountDriver {
+        seq: TestAtomicU64,
+    }
+
+    impl LaneDriver for AccountDriver {
+        fn name(&self) -> &'static str {
+            "account"
+        }
+        fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            let n = self.seq.fetch_add(1, Ordering::SeqCst);
+            Ok(ProbeInfo {
+                public_ip: Some(format!("2a09:bac:77:88::{n:x}")),
+                colo: Some("MOCK".into()),
+                country: Some("MD".into()),
+                endpoint: Some(format!("mock:{}", lane.slot)),
+            })
+        }
+        fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+            self.start(lane)
+        }
+        fn bound_account(&self, slot: usize) -> Option<String> {
+            Some(format!(
+                "C:\\warp\\accounts\\00000000-0000-0000-0000-{:012}",
+                slot + 1
+            ))
+        }
+        fn spare_accounts(&self) -> Option<usize> {
+            Some(3)
+        }
+        fn registered_accounts(&self) -> Option<usize> {
+            Some(5)
+        }
+        fn owns_accounts(&self) -> bool {
+            true
+        }
+    }
+
+    fn account_app(loopback_auth: bool) -> (Router, Arc<PoolManager>) {
+        let options = PoolOptions {
+            enabled: true,
+            size: 2,
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(
+            options,
+            Arc::new(AccountDriver {
+                seq: TestAtomicU64::new(0),
+            }),
+        );
+        manager.start();
+        let app = router_services(
+            manager.clone(),
+            "test-token",
+            Arc::new(Control::new()),
+            None,
+            Services {
+                accounts: None,
+                scanner: None,
+                proxy_auth_mode: "token".into(),
+                api_auth_loopback: loopback_auth,
+            },
+        );
+        (app, manager)
+    }
+
+    #[tokio::test]
+    async fn stats_is_open_and_maps_every_lane_to_its_bound_account() {
+        let (app, manager) = account_app(false);
+        let (status, body) = call(&app, "GET", "/stats", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["up"], 2);
+        assert_eq!(body["spares"], 3);
+        let lanes = body["lanes"].as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        for (i, lane) in lanes.iter().enumerate() {
+            assert_eq!(lane["i"], i);
+            assert_eq!(lane["state"], "up");
+            let slot = lane["slot"].as_str().unwrap();
+            assert!(slot.contains("accounts"), "slot is the account dir: {slot}");
+            assert_eq!(lane["account"], slot);
+            assert!(!lane["public_ip"].as_str().unwrap().is_empty());
+            assert!(lane["rotations"].is_number());
+        }
+        // Static pool stats still carry the account-free identity check.
+        assert_eq!(manager.lane_count(), 2);
+        // No token was sent: the token-mode router must still reject other
+        // control routes while `/stats` stays open like the Go stand.
+        let (status, _) = call(&app, "GET", "/api/v1/pool", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn loopback_auth_mode_accepts_tokenless_control_requests() {
+        let (app, _) = account_app(true);
+        let (status, body) = call(&app, "GET", "/api/v1/pool", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["size"], 2);
+    }
+
+    #[tokio::test]
+    async fn v1_rotate_honors_n_and_reports_the_true_count() {
+        let (app, manager) = test_app();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/rotate?n=2",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["rotated"], 2);
+        assert_eq!(body["requested"], 2);
+        let rotations: u64 = manager
+            .lane_details()
+            .iter()
+            .map(|lane| lane.rotations)
+            .sum();
+        assert_eq!(rotations, 2, "rotated count must match lanes restarted");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/rotate",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["requested"], 5);
+        assert_eq!(
+            body["rotated"], 4,
+            "all four serving lanes, bounded by pool size"
+        );
+    }
+    #[tokio::test]
+    async fn status_reports_only_serving_lanes() {
+        let (app, manager) = test_app();
+        let (status, body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["connected"], true);
+        assert_eq!(body["warp_on"], true);
+        assert_eq!(body["pool_active"], 4);
+        assert!(!body["public_ip"].as_str().unwrap().is_empty());
+        assert!(!body["socks_addr"].as_str().unwrap().is_empty());
+
+        manager.set_enabled(false).unwrap();
+        let (status, body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["connected"], false,
+            "zero serving lanes cannot be green"
+        );
+        assert_eq!(body["warp_on"], false);
+        assert_eq!(body["public_ip"], "");
+        assert_eq!(body["pool_active"], 0);
     }
 }

@@ -302,9 +302,15 @@ curl.exe -sS -o NUL -w "%{http_code}`n" `
   http://127.0.0.1:19002/api/v1/ui/snapshot
 ```
 
-There is no persistent API-key database in the arouter daemon yet; a restart
-resets in-memory revocations and usage counters. Do not describe a restart as
-a durable key rotation until the store is wired.
+The SQLite control store persists virtual keys, quota reservations, spend and
+idempotency state, so key revocation and quota counters survive a restart.
+`wrouter` runs `mock`, `static` and `warp` drivers in one process, reads the Go
+`config.yaml` subset (`api`, `pool`, `proxy`, `warp.size/endpoints`, `static`)
+and runs WARP lanes with HTTP/SOCKS fronts over direct UDP, SOCKS5 UDP
+ASSOCIATE or Shadowsocks UDP. The Go-only keys (`driver`, `accounts_dir`) are
+appended in the runtime copy; the account files are read-only. `arouter` reads
+the Go provider/key tables and the OpenAI surface, but not `state.db`. MASQUE
+and TUN modes are not implemented.
 
 ## 7. Live migration / two-daemon cutover protocol
 

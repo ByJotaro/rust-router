@@ -954,8 +954,9 @@ compatibility surface:
 | POST | `/admin/bypass/reset` | Rust: `501` |
 
 Admin endpoints require the admin token; a virtual key is `403 FORBIDDEN`.
-The Rust panel does not yet mirror `/api/v1/ui/bypass*` or the full pool route
-set; its pool controls go through the wrouter API client.
+The Rust panel reads `/api/v1/ui/bypass` for the catalog and renders the
+backend's explicit unsupported answer for live `bypass_run`/`bypass_apply`/
+`bypass_reset`; its pool controls go through the wrouter API client.
 
 ### 3.7 arouter OpenAI data plane (unchanged)
 

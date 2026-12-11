@@ -7,6 +7,7 @@
 //! Every server field has a serde default so a panel built ahead of a daemon
 //! can still render a partial snapshot instead of failing the whole screen.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rr_common::LaneState;
@@ -27,7 +28,22 @@ pub struct PanelSnapshot {
     pub keys: Vec<KeyView>,
     pub logs: Vec<LogEntry>,
     pub requests: Vec<RequestRow>,
+    pub requests_total: u64,
     pub series: Vec<SeriesPoint>,
+    /// Durable usage snapshot: 90-day totals plus today's row.
+    pub usage: UsageSnapshot,
+    /// Optional per-day rows when a daemon sends them in the snapshot.
+    pub usage_days: Vec<UsageDay>,
+    pub usage_models: Vec<UsageModel>,
+    pub usage_providers: Vec<UsageProvider>,
+    pub egress: Vec<EgressEvent>,
+    pub combos: Vec<ComboView>,
+    pub bypass: BypassState,
+    pub config_yaml: String,
+    /// Cached on-demand healthcheck rows (`healthcheck` action fills them).
+    pub health: Vec<HealthRow>,
+    /// Unix ms when the health rows were checked; 0 means never.
+    pub health_checked_at_ms: i64,
     pub settings: SettingsView,
     /// Named subsystems this daemon build cannot report. The panel renders
     /// these as `unavailable` instead of treating a missing/zero field as real.
@@ -98,6 +114,15 @@ pub struct LaneView {
     pub last_ok_ms: Option<i64>,
     pub last_error: String,
     pub requests: u64,
+    pub errors: u64,
+    pub account: String,
+    pub rotations: u64,
+    pub gate_status: u16,
+    pub gate_retry_after: u64,
+    pub gate_error: String,
+    pub direct: bool,
+    pub up_at_ms: Option<i64>,
+    pub latency_ms: u64,
 }
 
 impl Default for LaneView {
@@ -112,6 +137,15 @@ impl Default for LaneView {
             last_ok_ms: None,
             last_error: String::new(),
             requests: 0,
+            errors: 0,
+            account: String::new(),
+            rotations: 0,
+            gate_status: 0,
+            gate_retry_after: 0,
+            gate_error: String::new(),
+            direct: false,
+            up_at_ms: None,
+            latency_ms: 0,
         }
     }
 }
@@ -160,6 +194,48 @@ pub struct ProviderView {
     /// Models disabled for this provider in the live config.
     pub disabled_models: Vec<String>,
     pub keys: Vec<ProviderKeyView>,
+    // --- provider configuration (panel contract additions) ---
+    pub timeout_s: u64,
+    pub auth_mode: String,
+    pub user_agent: String,
+    pub responses_api: bool,
+    pub responses_models: Vec<String>,
+    pub key_swap: String,
+    pub error_policy: String,
+    pub cooldown_s: u64,
+    pub model_reasoning: BTreeMap<String, String>,
+    /// Every model the provider knows plus its enabled flag (`GET` snapshot).
+    pub models_all: Vec<ModelEntry>,
+}
+
+/// One model row from `providers[].models_all`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelEntry {
+    pub id: String,
+    pub enabled: bool,
+}
+
+impl ProviderView {
+    /// Enabled model ids, preferring `models_all` when the daemon sends it.
+    pub fn model_ids(&self) -> Vec<String> {
+        if self.models_all.is_empty() {
+            self.models.clone()
+        } else {
+            self.models_all
+                .iter()
+                .filter(|model| model.enabled)
+                .map(|model| model.id.clone())
+                .collect()
+        }
+    }
+
+    pub fn reasoning_for(&self, model: &str) -> &str {
+        self.model_reasoning
+            .get(model)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
 }
 
 impl ProviderView {
@@ -187,6 +263,18 @@ pub struct ProviderKeyView {
     pub requests: u64,
     pub errors: u64,
     pub last_used_ms: Option<i64>,
+    /// `enabled && no active backoff`; meaningful only when
+    /// `health_available` is true.
+    pub healthy: bool,
+    /// True once the daemon recorded at least one outcome for this key.
+    pub health_available: bool,
+    pub failures: u32,
+    /// Seconds until the key is admitted again; 0 when healthy.
+    pub backoff_secs: i64,
+    /// Unix ms alias some daemons send; 0 when only `backoff_secs` is used.
+    pub backoff_until_ms: i64,
+    /// Per-key quota in tokens when the runtime knows one.
+    pub quota: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -201,15 +289,30 @@ pub struct RequestRow {
     pub requested_model: String,
     pub provider: String,
     pub lane_id: String,
+    pub connection_id: String,
     pub public_ip: String,
+    pub proxy: String,
     pub duration_ms: u64,
     pub prompt: u64,
     pub completion: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub compressed: u64,
+    pub cost_cents: i64,
     pub status: String,
     pub http_status: u16,
     pub error: String,
     pub method: String,
     pub path: String,
+    pub account: String,
+    pub group64: String,
+    pub attempts: i64,
+    pub waited_ms: i64,
+    pub retry_ms: i64,
+    pub combo_name: String,
+    pub combo_step_id: String,
+    pub combo_path: Vec<String>,
 }
 
 impl RequestRow {
@@ -363,6 +466,222 @@ pub struct SeriesPoint {
     pub tokens: u64,
 }
 
+// ---------------------------------------------------------------------------
+// Usage / egress / combos / bypass / health (UI parity contract additions)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageTotals {
+    pub requests: i64,
+    pub errors: i64,
+    /// Wire name is `prompt` (Go `UsageTotals`).
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub compressed: i64,
+    pub cost_cents: i64,
+}
+
+impl UsageTotals {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt.max(0).saturating_add(self.completion.max(0)) as u64
+    }
+}
+
+/// Snapshot usage block (`UsageSnapshot`): 90-day totals plus today.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSnapshot {
+    /// False when no durable ledger is attached: zeros are not a measured day.
+    pub available: bool,
+    pub totals_90d: UsageTotals,
+    pub today: UsageTotals,
+}
+
+impl UsageSnapshot {
+    /// Best snapshot total for the selected window. The snapshot only carries
+    /// 90 days; a 365-day view must come from `usage_analytics`.
+    pub fn totals_for(&self, days: u32) -> UsageTotals {
+        let _ = days;
+        self.totals_90d.clone()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageDay {
+    pub day: String,
+    pub requests: i64,
+    /// Not present in `daily_usage.series`; 0 when the daemon omitted it.
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageModel {
+    pub model: String,
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    /// Wire name is `total` (token total computed by the store).
+    pub total: i64,
+    pub last_used: String,
+    pub cost_cents: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageProvider {
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub total: i64,
+    pub last_used: String,
+    pub cost_cents: i64,
+}
+
+/// One normalized egress event (`EgressEventView`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EgressEvent {
+    pub id: i64,
+    pub ts: String,
+    pub ts_ms: i64,
+    pub kind: String,
+    pub proxy: String,
+    pub ip: String,
+    pub provider: String,
+    pub status: i64,
+    pub ok: bool,
+    pub message: String,
+    /// None when the producer did not measure latency; never invented.
+    #[serde(default)]
+    pub latency_ms: Option<i64>,
+}
+
+/// One combo graph preset. `steps` is a graph, not a linear pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComboView {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub steps: Vec<ComboStep>,
+}
+
+/// One node of a combo graph.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComboStep {
+    pub id: String,
+    /// `start` | `step` | `condition` | `finish`.
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    /// Error classes that make this condition edge fire:
+    /// `quota|auth|network|gate_terminal|pool_exhausted|*`.
+    pub on: Vec<String>,
+    /// Forward jump target step id.
+    pub to: String,
+    pub stop: bool,
+    pub quota_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassCatalogItem {
+    pub id: String,
+    pub label: String,
+    pub schema: BTreeMap<String, String>,
+    pub reverse: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassActive {
+    pub tool_kit: String,
+    pub ua: String,
+    pub session: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassLane {
+    pub id: String,
+    pub proxy: String,
+    pub status: u16,
+    pub model: String,
+    pub err: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassRow {
+    pub id: String,
+    pub kit: String,
+    pub status: u16,
+    pub public_ip: String,
+    pub latency_ms: u64,
+    pub err: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassState {
+    pub running: bool,
+    pub phase: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub fresh: u32,
+    pub all_params: bool,
+    pub catalog: Vec<BypassCatalogItem>,
+    pub active: BypassActive,
+    pub lanes: Vec<BypassLane>,
+    pub rows: Vec<BypassRow>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthRow {
+    /// Channel/provider name (`name` on the wire).
+    pub name: String,
+    /// Provider type (`type` on the wire).
+    #[serde(rename = "type")]
+    pub channel_type: String,
+    pub endpoint: String,
+    /// `direct` | `static` | `pool`.
+    pub route: String,
+    /// True when the route's transport exists in this process.
+    pub transport_ready: bool,
+    pub latency_ms: i64,
+    pub http: u16,
+    pub ok: bool,
+    pub last_err: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsView {
@@ -409,6 +728,7 @@ impl LevelFilter {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum UiEvent {
     Snapshot(PanelSnapshot),
     Gateway(GatewayStats),
@@ -510,9 +830,15 @@ impl Default for Notice {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum UiAction {
+    /// Rotate the live pool.
     RotatePool,
     RedrawPool,
+    RedrawLane {
+        #[serde(default)]
+        proxy: String,
+    },
     ReloadBook,
     TestProvider {
         name: String,
@@ -536,10 +862,35 @@ pub enum UiAction {
     UpsertProvider {
         name: String,
         base_url: String,
+        #[serde(default)]
         models: Vec<String>,
+        #[serde(default)]
         api_keys: Vec<String>,
+        #[serde(default)]
         transport: String,
+        #[serde(default)]
         proxy: Option<String>,
+        // Additive provider fields: null/omitted preserves the live value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled_models: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_reasoning: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responses_api: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responses_models: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_swap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_policy: Option<String>,
     },
     DeleteProvider {
         name: String,
@@ -567,7 +918,133 @@ pub enum UiAction {
         #[serde(default)]
         key_id: String,
     },
-    ClearLogs,
+    /// Pull the provider's model catalog from upstream, optionally pruning.
+    SyncProviderModels {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        prune: bool,
+    },
+    SetModelEnabled {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// Set reasoning effort for one model; `effort: ""` clears the override.
+    SetModelReasoning {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        effort: String,
+    },
+    TestKey {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        key_id: String,
+    },
+    SetKeyEnabled {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        enabled: bool,
+    },
+    SaveConfig {
+        #[serde(default)]
+        config: String,
+    },
+    ReloadConfig,
+    QueryRequests {
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        since: String,
+        #[serde(default)]
+        q: String,
+    },
+    RequestDetail {
+        id: i64,
+    },
+    ExportLogs {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        format: String,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        since: String,
+        #[serde(default)]
+        q: String,
+    },
+    QueryEgress {
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        since: String,
+    },
+    UsageAnalytics {
+        #[serde(default)]
+        days: u32,
+    },
+    DailyUsage {
+        #[serde(default)]
+        days: u32,
+    },
+    /// Probe one provider; empty string sweeps every provider.
+    Healthcheck {
+        #[serde(default)]
+        provider: String,
+    },
+    /// Clear a journal. Empty `kind` clears the daemon log ring.
+    ClearLogs {
+        #[serde(default)]
+        kind: String,
+    },
+    ComboList,
+    ComboSave {
+        combo: ComboView,
+    },
+    ComboDelete {
+        #[serde(default)]
+        id: String,
+    },
+    ComboTest {
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        steps: Vec<ComboStep>,
+    },
+    BypassCatalog,
+    BypassState,
+    BypassRun {
+        #[serde(default)]
+        fresh: u32,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        all_params: bool,
+    },
+    BypassApply {
+        #[serde(default)]
+        id: String,
+    },
+    BypassReset,
 }
 
 impl UiAction {
@@ -575,6 +1052,7 @@ impl UiAction {
         match self {
             Self::RotatePool => "rotate_pool",
             Self::RedrawPool => "redraw_pool",
+            Self::RedrawLane { .. } => "redraw_lane",
             Self::ReloadBook => "reload_book",
             Self::TestProvider { .. } => "test_provider",
             Self::RevokeKey { .. } => "revoke_key",
@@ -585,8 +1063,50 @@ impl UiAction {
             Self::AddProviderKeys { .. } => "add_provider_keys",
             Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
             Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
-            Self::ClearLogs => "clear_logs",
+            Self::SyncProviderModels { .. } => "sync_provider_models",
+            Self::SetModelEnabled { .. } => "set_model_enabled",
+            Self::SetModelReasoning { .. } => "set_model_reasoning",
+            Self::TestKey { .. } => "test_key",
+            Self::SetKeyEnabled { .. } => "set_key_enabled",
+            Self::SaveConfig { .. } => "save_config",
+            Self::ReloadConfig => "reload_config",
+            Self::QueryRequests { .. } => "query_requests",
+            Self::RequestDetail { .. } => "request_detail",
+            Self::ExportLogs { .. } => "export_logs",
+            Self::QueryEgress { .. } => "query_egress",
+            Self::UsageAnalytics { .. } => "usage_analytics",
+            Self::DailyUsage { .. } => "daily_usage",
+            Self::Healthcheck { .. } => "healthcheck",
+            Self::ClearLogs { .. } => "clear_logs",
+            Self::ComboList => "combo_list",
+            Self::ComboSave { .. } => "combo_save",
+            Self::ComboDelete { .. } => "combo_delete",
+            Self::ComboTest { .. } => "combo_test",
+            Self::BypassCatalog => "bypass_catalog",
+            Self::BypassState => "bypass_state",
+            Self::BypassRun { .. } => "bypass_run",
+            Self::BypassApply { .. } => "bypass_apply",
+            Self::BypassReset => "bypass_reset",
         }
+    }
+
+    /// Read actions return a structured payload in `ActionResult.data`.
+    pub fn reads_data(&self) -> bool {
+        matches!(
+            self,
+            Self::QueryRequests { .. }
+                | Self::RequestDetail { .. }
+                | Self::ExportLogs { .. }
+                | Self::QueryEgress { .. }
+                | Self::UsageAnalytics { .. }
+                | Self::DailyUsage { .. }
+                | Self::Healthcheck { .. }
+                | Self::ComboList
+                | Self::ComboTest { .. }
+                | Self::BypassCatalog
+                | Self::BypassState
+                | Self::SyncProviderModels { .. }
+        )
     }
 }
 
@@ -608,9 +1128,29 @@ pub struct ActionResult {
     pub supported: Vec<String>,
     #[serde(default)]
     pub unavailable: Vec<String>,
+    /// Structured payload for read actions (`query_requests`, `combo_list`, ...).
+    /// `None` when the daemon did not return one.
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
 }
 
 impl ActionResult {
+    /// Attach a structured payload for a read action.
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    /// Parse `data` into a typed payload, keeping a readable error otherwise.
+    pub fn data_as<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        match &self.data {
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|err| format!("data: {err}"))
+            }
+            None => Err("no data".to_owned()),
+        }
+    }
+
     pub fn ok(message: impl Into<String>) -> Self {
         Self {
             ok: true,
@@ -619,6 +1159,7 @@ impl ActionResult {
             key_id: String::new(),
             supported: Vec::new(),
             unavailable: Vec::new(),
+            data: None,
         }
     }
 
@@ -630,6 +1171,7 @@ impl ActionResult {
             key_id: String::new(),
             supported: Vec::new(),
             unavailable: Vec::new(),
+            data: None,
         }
     }
 
@@ -777,6 +1319,8 @@ pub struct PoolBackend {
     pub endpoint: String,
     pub err: String,
     pub anycast: bool,
+    /// Measured egress latency, 0 when the daemon did not report one.
+    pub latency_ms: u64,
 }
 
 impl PoolBackend {
@@ -875,6 +1419,13 @@ pub struct PoolSnapshot {
     pub job: Option<PoolJob>,
     pub job_id: Option<String>,
     pub job_error: Option<PoolSectionError>,
+    /// wrouter control-plane observability (empty + error when unsupported).
+    pub logs: Vec<String>,
+    pub logs_error: Option<PoolSectionError>,
+    pub activity: Vec<crate::pool_api::ActivityEntry>,
+    pub activity_error: Option<PoolSectionError>,
+    pub connections: crate::pool_api::ConnectionsBody,
+    pub connections_error: Option<PoolSectionError>,
 }
 
 impl PoolSnapshot {
@@ -895,6 +1446,15 @@ impl PoolSnapshot {
         if let Some(err) = &self.job_error {
             errors.push(("job", err));
         }
+        if let Some(err) = &self.logs_error {
+            errors.push(("logs", err));
+        }
+        if let Some(err) = &self.activity_error {
+            errors.push(("activity", err));
+        }
+        if let Some(err) = &self.connections_error {
+            errors.push(("connections", err));
+        }
         errors
     }
 
@@ -903,6 +1463,9 @@ impl PoolSnapshot {
             + usize::from(self.accounts_error.is_none())
             + usize::from(self.servers_error.is_none())
             + usize::from(self.pool.is_some())
+            + usize::from(self.logs_error.is_none())
+            + usize::from(self.activity_error.is_none())
+            + usize::from(self.connections_error.is_none())
     }
 
     /// A refresh where every independent GET failed: the daemon is down or
@@ -912,6 +1475,9 @@ impl PoolSnapshot {
             && self.accounts_error.is_some()
             && self.servers_error.is_some()
             && self.pool_error.is_some()
+            && self.logs_error.is_some()
+            && self.activity_error.is_some()
+            && self.connections_error.is_some()
     }
 
     pub fn first_error(&self) -> Option<&PoolSectionError> {
@@ -921,6 +1487,9 @@ impl PoolSnapshot {
             .or(self.servers_error.as_ref())
             .or(self.pool_error.as_ref())
             .or(self.job_error.as_ref())
+            .or(self.logs_error.as_ref())
+            .or(self.activity_error.as_ref())
+            .or(self.connections_error.as_ref())
     }
 
     pub fn pool_up(&self) -> Option<usize> {
@@ -1098,6 +1667,148 @@ mod tests {
     }
 
     #[test]
+    fn actual_gateway_usage_health_and_egress_shapes_parse() {
+        let usage: UsageSnapshot = serde_json::from_str(
+            r#"{"available":true,
+                "totals_90d":{"requests":10,"errors":1,"prompt":100,"completion":50,
+                              "cache_read":7,"cache_write":2,"reasoning":3,
+                              "compressed":4,"cost_cents":9},
+                "today":{"requests":1,"prompt":10,"completion":5,"cost_cents":1}}"#,
+        )
+        .expect("usage snapshot");
+        assert!(usage.available);
+        assert_eq!(usage.totals_90d.requests, 10);
+        assert_eq!(usage.totals_90d.total_tokens(), 150);
+
+        let health: HealthRow = serde_json::from_str(
+            r#"{"name":"opencode","type":"cli","endpoint":"https://opencode.ai",
+                "route":"pool","transport_ready":true,"latency_ms":842,
+                "http":200,"ok":true,"last_err":""}"#,
+        )
+        .expect("channel health");
+        assert_eq!(health.name, "opencode");
+        assert_eq!(health.channel_type, "cli");
+        assert!(health.transport_ready);
+
+        let egress: EgressEvent = serde_json::from_str(
+            r#"{"id":7,"ts":"2026-12-11T00:00:00Z","ts_ms":1,"kind":"gate",
+                "proxy":"127.0.0.1:8120","ip":"203.0.113.7","provider":"opencode",
+                "status":429,"ok":false,"message":"quota","latency_ms":12}"#,
+        )
+        .expect("egress event");
+        assert_eq!(egress.ip, "203.0.113.7");
+        assert_eq!(egress.latency_ms, Some(12));
+        assert!(!egress.ok);
+
+        let row: RequestRow = serde_json::from_str(
+            r#"{"id":3,"model":"muse","requested_model":"muse","provider":"opencode",
+                "account":"a1","group64":"2a01:4f8:1::/64","lane_id":"l1",
+                "attempts":2,"waited_ms":40,"retry_ms":300,
+                "combo_path":["start","quota"],"status":"error","http_status":429}"#,
+        )
+        .expect("request row");
+        assert_eq!(row.attempts, 2);
+        assert_eq!(row.combo_path, vec!["start", "quota"]);
+        assert_eq!(row.account, "a1");
+    }
+
+    #[test]
+    fn parity_actions_roundtrip_contract_fields() {
+        let actions = vec![
+            UiAction::UpsertProvider {
+                name: "p".into(),
+                base_url: "https://example/v1".into(),
+                models: vec!["m".into()],
+                api_keys: vec![],
+                transport: "direct".into(),
+                proxy: None,
+                auth_mode: Some("bearer".into()),
+                user_agent: Some("ua".into()),
+                headers: None,
+                disabled_models: Some(vec!["bad".into()]),
+                model_reasoning: Some(BTreeMap::from([("m".into(), "max".into())])),
+                timeout_s: Some(300),
+                responses_api: Some(true),
+                responses_models: Some(vec!["m".into()]),
+                key_swap: Some("rotate".into()),
+                error_policy: Some("classify_retry".into()),
+            },
+            UiAction::SyncProviderModels {
+                provider: "p".into(),
+                prune: true,
+            },
+            UiAction::SetModelEnabled {
+                provider: "p".into(),
+                model: "m".into(),
+                enabled: false,
+            },
+            UiAction::SetModelReasoning {
+                provider: "p".into(),
+                model: "m".into(),
+                effort: "".into(),
+            },
+            UiAction::QueryRequests {
+                limit: 50,
+                offset: 100,
+                model: "m".into(),
+                status: "error".into(),
+                since: "2026-12-11".into(),
+                q: "429".into(),
+            },
+            UiAction::Healthcheck {
+                provider: String::new(),
+            },
+            UiAction::ClearLogs {
+                kind: "request".into(),
+            },
+            UiAction::RotatePool,
+            UiAction::ComboTest {
+                model: "m".into(),
+                steps: vec![ComboStep {
+                    id: "start".into(),
+                    kind: "start".into(),
+                    ..ComboStep::default()
+                }],
+            },
+            UiAction::BypassRun {
+                fresh: 8,
+                model: "m".into(),
+                all_params: false,
+            },
+        ];
+        for action in actions {
+            let value = serde_json::to_value(&action).unwrap();
+            let restored: UiAction = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(restored, action);
+            assert_eq!(value["action"], action.name());
+        }
+        let upsert = serde_json::to_value(UiAction::UpsertProvider {
+            name: "p".into(),
+            base_url: "https://example/v1".into(),
+            models: vec![],
+            api_keys: vec![],
+            transport: "direct".into(),
+            proxy: None,
+            auth_mode: Some("bearer".into()),
+            user_agent: None,
+            headers: None,
+            disabled_models: None,
+            model_reasoning: None,
+            timeout_s: Some(30),
+            responses_api: None,
+            responses_models: None,
+            key_swap: None,
+            error_policy: None,
+        })
+        .unwrap();
+        assert_eq!(upsert["timeout_s"], 30);
+        assert!(
+            upsert.get("user_agent").is_none(),
+            "omitted fields stay absent"
+        );
+    }
+
+    #[test]
     fn pool_snapshot_separates_empty_from_unavailable() {
         let mut snap = PoolSnapshot {
             accounts_error: Some(PoolSectionError {
@@ -1113,7 +1824,7 @@ mod tests {
             status: Some(501),
         });
         assert!(!snap.all_failed());
-        assert_eq!(snap.loaded_sections(), 2);
+        assert_eq!(snap.loaded_sections(), 5);
         assert!(snap.section_errors()[1].1.unavailable());
         assert_eq!(
             snap.section_errors()[1].1.render(),

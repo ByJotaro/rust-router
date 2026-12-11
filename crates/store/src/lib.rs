@@ -9,6 +9,7 @@
 //!   (`importer`, source opened read-only).
 
 pub mod clock;
+pub mod combo;
 pub mod config;
 pub mod control_store;
 pub mod db;
@@ -16,13 +17,14 @@ pub mod importer;
 pub mod schema;
 pub mod secret;
 
+pub use combo::{combo_steps_json, parse_combo_steps, ComboPreset, ComboStep};
 pub use config::{ArouterConfig, ConfigError, WrouterConfig};
 pub use control_store::SqliteControlStore;
 pub use db::{
     lane_state_str, parse_lane_state, AccountRecord, EventRow, IdempotencyLookup,
-    IdempotencyRecord, NewEvent, NewRequest, PruneReport, RequestRow, Store, StoreError,
-    UsageAggregate, UsageDayRow, UsageModelRow, UsageProviderRow, DETAILED_TTL_SECS,
-    USAGE_TTL_DAYS,
+    IdempotencyRecord, NewEvent, NewRequest, PruneReport, RequestQuery, RequestRow, Store,
+    StoreError, UsageAggregate, UsageDayModelRow, UsageDayRow, UsageModelRow, UsageProviderRow,
+    DETAILED_TTL_SECS, USAGE_TTL_DAYS,
 };
 pub use importer::{
     detect_go_config, import_go_config, import_go_state, GoConfig, GoConfigKind, ImportOptions,

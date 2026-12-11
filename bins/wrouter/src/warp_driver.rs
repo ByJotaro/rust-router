@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rr_pool::driver::{LaneDriver, LaneRuntime, ProbeInfo, StaticDriver};
+use rr_warp::path::{PathPolicy, TransportPath};
 use rr_warp::{EgressInfo, WarpDriver, WarpDriverConfig};
 
 pub struct WarpPoolDriver {
@@ -38,10 +39,30 @@ impl WarpPoolDriver {
         endpoints: Vec<String>,
         preferred: Option<String>,
     ) -> Result<Self, String> {
+        Self::with_transport(
+            accounts_dir,
+            endpoints,
+            preferred,
+            Vec::new(),
+            PathPolicy::default(),
+        )
+    }
+
+    /// Build the adapter with the configured SS/SOCKS5 UDP paths. Every lane
+    /// shares one least-used selector, so the pool spreads over paths.
+    pub fn with_transport(
+        accounts_dir: PathBuf,
+        endpoints: Vec<String>,
+        preferred: Option<String>,
+        paths: Vec<TransportPath>,
+        path_policy: PathPolicy,
+    ) -> Result<Self, String> {
         let cfg = WarpDriverConfig {
             accounts_dir,
             endpoint: preferred.filter(|value| !value.trim().is_empty()),
             endpoints,
+            paths,
+            path_policy,
             ..WarpDriverConfig::default()
         };
         let inner = WarpDriver::new(cfg)?;
@@ -120,11 +141,17 @@ impl LaneDriver for WarpPoolDriver {
         }
         let socks = parse_addr(&lane.socks, "lane SOCKS")?;
         let http = http_addr(lane)?;
-        let avoid = self
-            .last
-            .lock()
-            .ok()
-            .and_then(|last| last.get(&lane.slot).cloned());
+        // Pinned ids pin the account; a free-choice start avoids the last
+        // bound identity only when the manager asked for a different one
+        // (rotate/heal). A plain retry may reuse the same identity.
+        let avoid = if lane.avoid_account {
+            self.last
+                .lock()
+                .ok()
+                .and_then(|last| last.get(&lane.slot).cloned())
+        } else {
+            None
+        };
         let pinned_account = self.lane_account(lane);
         let egress = driver_call(|| {
             if let Some(account) = pinned_account {
@@ -166,6 +193,28 @@ impl LaneDriver for WarpPoolDriver {
         }
         driver_call(|| self.inner.stop(lane.slot));
     }
+
+    fn bound_account(&self, slot: usize) -> Option<String> {
+        self.inner
+            .bound_account(slot)
+            .map(|path| path.display().to_string())
+    }
+
+    fn spare_accounts(&self) -> Option<usize> {
+        Some(self.inner.spare_accounts())
+    }
+
+    fn registered_accounts(&self) -> Option<usize> {
+        Some(self.inner.registered_accounts())
+    }
+
+    fn owns_accounts(&self) -> bool {
+        true
+    }
+
+    fn lane_running(&self, slot: usize) -> bool {
+        self.inner.lane_alive(slot)
+    }
 }
 
 impl Drop for WarpPoolDriver {
@@ -202,8 +251,11 @@ mod tests {
             account: Some("acct-7".into()),
             country: None,
             public_ip: None,
+            colo: None,
+            endpoint: None,
             generation: 1,
             managed: true,
+            avoid_account: false,
         };
         let pinned = driver.lane_account(&lane).expect("pinned account");
         assert_eq!(pinned, account);
@@ -227,8 +279,11 @@ mod tests {
             account: None,
             country: None,
             public_ip: None,
+            colo: None,
+            endpoint: None,
             generation: 1,
             managed: true,
+            avoid_account: false,
         };
         let err = driver.start(&lane).unwrap_err();
         assert!(err.contains("no free WARP account"), "{err}");

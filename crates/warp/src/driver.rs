@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::account::list_accounts;
 use crate::lane::{EgressInfo, LaneConfig, WarpLane};
+use crate::path::{PathPolicy, PathSelector, TransportPath};
 
 #[derive(Clone, Debug)]
 pub struct WarpDriverConfig {
@@ -37,6 +38,11 @@ pub struct WarpDriverConfig {
     pub bind_attempts: u32,
     pub bind_retry_delay: Duration,
     pub worker_threads: usize,
+    /// Third-party UDP paths (SS/SOCKS5) shared by every lane. Empty keeps the
+    /// direct-WARP dataplane.
+    pub paths: Vec<TransportPath>,
+    /// Direct fallback after consecutive path failures.
+    pub path_policy: PathPolicy,
 }
 
 impl Default for WarpDriverConfig {
@@ -52,9 +58,11 @@ impl Default for WarpDriverConfig {
             dial_timeout: Duration::from_secs(20),
             probe_timeout: Duration::from_secs(10),
             require_ipv6: true,
-            bind_attempts: 10,
-            bind_retry_delay: Duration::from_millis(300),
+            bind_attempts: 12,
+            bind_retry_delay: Duration::from_secs(3),
             worker_threads: 2,
+            paths: Vec::new(),
+            path_policy: PathPolicy::default(),
         }
     }
 }
@@ -66,6 +74,10 @@ pub struct DriverLaneStatus {
     pub socks_addr: String,
     pub http_addr: String,
     pub alive: bool,
+    /// Path label without credentials; `direct` for the plain dataplane.
+    pub path: String,
+    pub direct: bool,
+    pub path_fails: u32,
     pub last_egress: Option<EgressInfo>,
 }
 
@@ -79,6 +91,13 @@ pub struct WarpDriver {
     cfg: WarpDriverConfig,
     rt: tokio::runtime::Runtime,
     lanes: Mutex<HashMap<usize, Entry>>,
+    /// Per-slot start counter. Every respawn advances the endpoint selection
+    /// instead of pinning the one that just failed (Go `nextEndpoint`).
+    starts: Mutex<HashMap<usize, usize>>,
+    /// One least-used allocator shared by every lane, so a pool of N lanes
+    /// spreads over the configured SS/SOCKS5 paths instead of each lane
+    /// picking the same first path.
+    path_selector: Option<Arc<PathSelector>>,
 }
 
 impl WarpDriver {
@@ -95,10 +114,18 @@ impl WarpDriver {
             .thread_name("rr-warp")
             .build()
             .map_err(|e| format!("tokio runtime: {e}"))?;
+        let path_selector = (!cfg.paths.is_empty()).then(|| {
+            Arc::new(PathSelector::new(
+                cfg.paths.clone(),
+                cfg.path_policy.clone(),
+            ))
+        });
         Ok(Self {
             cfg,
             rt,
             lanes: Mutex::new(HashMap::new()),
+            starts: Mutex::new(HashMap::new()),
+            path_selector,
         })
     }
 
@@ -150,11 +177,22 @@ impl WarpDriver {
         account_dir: impl AsRef<Path>,
     ) -> Result<EgressInfo, String> {
         let account_dir = account_dir.as_ref().to_path_buf();
+        // Stop-before-start: a healer may call start on a slot whose previous
+        // stack is still registered. Releasing it here removes the pool's
+        // dependency on a perfectly ordered caller and matches Go respawn
+        // (old worker stopped, then the replacement binds).
+        let previous = self
+            .lanes
+            .lock()
+            .map_err(|_| "driver lock poisoned")?
+            .remove(&slot);
+        if let Some(entry) = previous {
+            if let Ok(mut lane) = entry.lane.lock() {
+                self.rt.block_on(lane.stop());
+            }
+        }
         {
             let lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-            if lanes.contains_key(&slot) {
-                return Err(format!("lane slot {slot} is already running"));
-            }
             let canonical_account = canonical(&account_dir);
             if lanes
                 .values()
@@ -166,13 +204,22 @@ impl WarpDriver {
                 ));
             }
         }
+        // Advance the endpoint on every (re)start of this slot, so a lane
+        // that failed on one anycast endpoint does not retry the same one.
+        let start_seq = {
+            let mut starts = self.starts.lock().map_err(|_| "driver lock poisoned")?;
+            let counter = starts.entry(slot).or_insert(0);
+            let seq = *counter;
+            *counter = counter.saturating_add(1);
+            seq
+        };
         let lane = self.rt.block_on(async {
             let mut cfg = LaneConfig::new(&account_dir, socks, http);
             cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
                 if self.cfg.endpoints.is_empty() {
                     None
                 } else {
-                    Some(self.cfg.endpoints[slot % self.cfg.endpoints.len()].clone())
+                    Some(self.cfg.endpoints[(slot + start_seq) % self.cfg.endpoints.len()].clone())
                 }
             });
             cfg.endpoints = self.cfg.endpoints.clone();
@@ -185,6 +232,10 @@ impl WarpDriver {
             cfg.require_ipv6 = self.cfg.require_ipv6;
             cfg.bind_attempts = self.cfg.bind_attempts;
             cfg.bind_retry_delay = self.cfg.bind_retry_delay;
+            cfg.paths = self.cfg.paths.clone();
+            cfg.path_policy = self.cfg.path_policy.clone();
+            cfg.path_selector = self.path_selector.clone();
+            cfg.path_lane_id = format!("slot-{slot}");
             WarpLane::start(cfg).await
         })?;
         let egress = match self.rt.block_on(lane.probe()) {
@@ -327,6 +378,9 @@ impl WarpDriver {
             socks_addr: state.socks_addr,
             http_addr: state.http_addr,
             alive: state.alive,
+            path: state.path,
+            direct: state.direct,
+            path_fails: state.path_fails,
             last_egress: state.last_egress,
         })
     }
@@ -344,6 +398,36 @@ impl WarpDriver {
             .into_iter()
             .filter_map(|slot| self.status(slot))
             .collect()
+    }
+
+    /// The account directory the driver actually bound to `slot`.
+    pub fn bound_account(&self, slot: usize) -> Option<PathBuf> {
+        self.lanes
+            .lock()
+            .ok()?
+            .get(&slot)
+            .map(|entry| entry.account.clone())
+    }
+
+    /// Whether a live runtime for `slot` exists (listeners + stack).
+    pub fn lane_alive(&self, slot: usize) -> bool {
+        self.status(slot)
+            .map(|status| status.alive)
+            .unwrap_or(false)
+    }
+
+    /// Total registered identities on disk (`reg.json` present).
+    pub fn registered_accounts(&self) -> usize {
+        list_accounts(&self.cfg.accounts_dir)
+            .map(|accounts| accounts.len())
+            .unwrap_or(0)
+    }
+
+    /// Identities still free to bind: registered minus every live slot.
+    pub fn spare_accounts(&self) -> usize {
+        let total = self.registered_accounts();
+        let used = self.lanes.lock().map(|lanes| lanes.len()).unwrap_or(0);
+        total.saturating_sub(used)
     }
 
     fn lane_for(&self, slot: usize) -> Result<Arc<Mutex<WarpLane>>, String> {

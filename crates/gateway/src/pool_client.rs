@@ -28,8 +28,12 @@ pub struct PoolLane {
     pub lease_id: String,
     pub proxy_url: String,
     pub public_ip: String,
+    /// IPv6 /64 group when the pool reports one for the lease.
+    pub group64: Option<String>,
     pub country: String,
     pub anycast: bool,
+    /// Bound WARP identity when the pool reports it.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -130,8 +134,10 @@ impl PoolClient {
             lease_id: lease.lease_id,
             proxy_url: lease.proxy_url,
             public_ip: lease.public_ip,
+            group64: lease.group64,
             country: lease.country,
             anycast: matches!(lease.anycast.as_str(), "true" | "1"),
+            account: lease.account,
         })
     }
 
@@ -337,9 +343,13 @@ struct V1Lease {
     #[serde(default)]
     public_ip: String,
     #[serde(default)]
+    group64: Option<String>,
+    #[serde(default)]
     country: String,
     #[serde(default)]
     anycast: String,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]

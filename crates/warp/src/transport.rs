@@ -2,10 +2,18 @@
 //!
 //! Cloudflare WARP speaks standard WireGuard on UDP. `boringtun` supplies the
 //! userspace protocol engine; this module owns endpoint candidate selection,
-//! the handshake, and the established `Tunn` + `UdpSocket` pair handed to the
-//! smoltcp task. No OS tunnel device or child process is involved.
+//! the handshake, the transport path (direct UDP, SOCKS5 UDP ASSOCIATE or
+//! Shadowsocks AEAD UDP) and the established `Tunn` + [`PacketTransport`]
+//! pair handed to the smoltcp task. No OS tunnel device or child process is
+//! involved.
+//!
+//! The Go stand reaches a different WARP colo by carrying the WireGuard UDP
+//! through a third-party relay (`cmd/warp-router/socks5bind.go`,
+//! `ssbind.go`). [`PacketTransport`] is that seam: the direct variant passes
+//! datagrams to the kernel socket without an intermediate copy, while the
+//! proxied variants frame/seal each datagram and unwrap replies.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use boringtun::noise::{Tunn, TunnResult};
@@ -16,6 +24,9 @@ use tracing::debug;
 
 use crate::account::Identity;
 use crate::error::{Result, WarpError};
+use crate::path::{EndpointTarget, TransportPath};
+use crate::socks5udp::Socks5Transport;
+use crate::ssudp::SsTransport;
 
 /// Endpoints used by the Go stand and known to answer WARP handshakes.
 pub const DEFAULT_ENDPOINTS: &[&str] = &[
@@ -34,24 +45,123 @@ pub struct EndpointHealth {
 
 pub(crate) struct ConnectedTunnel {
     pub tunn: Tunn,
-    pub udp: UdpSocket,
+    pub transport: PacketTransport,
     pub endpoint: String,
     pub handshake: Duration,
 }
 
-/// Try the configured endpoint (or the built-in candidates) until one
-/// completes a WireGuard handshake. Each attempt uses a fresh Tunn so a
-/// silent endpoint cannot poison the next one.
-/// Connect using an optional preferred endpoint plus an explicit candidate
-/// list (e.g. `pool.endpoints` or a cached scan result). The configured list
-/// is tried before the built-in anycast defaults.
-pub(crate) async fn connect_with(
+/// WireGuard datagram transport to one endpoint.
+pub enum PacketTransport {
+    Direct(DirectTransport),
+    Socks5(Socks5Transport),
+    Ss(SsTransport),
+}
+
+impl PacketTransport {
+    /// Open the selected path. Direct resolves the endpoint on the host
+    /// (IPv4 first, matching the old data plane); proxied paths never do
+    /// host DNS for the WARP endpoint: a hostname stays a hostname and the
+    /// relay resolves it (SOCKS5 `ATYP=0x03` / SIP004 domain address).
+    pub async fn open(
+        path: &TransportPath,
+        target: &EndpointTarget,
+        timeout: Duration,
+    ) -> Result<Self> {
+        match path {
+            TransportPath::Direct => Ok(Self::Direct(DirectTransport::open(target).await?)),
+            TransportPath::Socks5(proxy) => Ok(Self::Socks5(
+                Socks5Transport::open(proxy, target.clone(), timeout).await?,
+            )),
+            TransportPath::Ss(proxy) => Ok(Self::Ss(
+                SsTransport::open(proxy, target.clone(), timeout).await?,
+            )),
+        }
+    }
+
+    pub async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Direct(transport) => transport.send(payload).await,
+            Self::Socks5(transport) => transport.send(payload).await,
+            Self::Ss(transport) => transport.send(payload).await,
+        }
+    }
+
+    pub async fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Direct(transport) => transport.recv(buf).await,
+            Self::Socks5(transport) => transport.recv(buf).await,
+            Self::Ss(transport) => transport.recv(buf).await,
+        }
+    }
+
+    /// IP the last datagram came from, for boringtun's cookie/roaming check.
+    pub fn last_source(&self) -> Option<IpAddr> {
+        match self {
+            Self::Direct(transport) => Some(transport.peer.ip()),
+            Self::Socks5(transport) => transport.last_source(),
+            Self::Ss(transport) => transport.last_source(),
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
+    /// Destination the WireGuard datagrams are addressed to.
+    pub fn endpoint(&self) -> String {
+        match self {
+            Self::Direct(transport) => transport.peer.to_string(),
+            Self::Socks5(transport) => transport.target().label(),
+            Self::Ss(transport) => transport.target().label(),
+        }
+    }
+}
+
+/// Zero-copy direct UDP transport: `send`/`recv` operate on the caller's
+/// buffer, exactly like the previous `UdpSocket` data plane.
+pub struct DirectTransport {
+    socket: UdpSocket,
+    peer: SocketAddr,
+}
+
+impl DirectTransport {
+    pub async fn open(target: &EndpointTarget) -> Result<Self> {
+        let addr = resolve_direct(target).await?;
+        let bind = if addr.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(addr).await?;
+        Ok(Self { socket, peer: addr })
+    }
+
+    pub async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.socket.send(payload).await?;
+        Ok(())
+    }
+
+    pub async fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        Ok(self.socket.recv(buf).await?)
+    }
+
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+}
+
+/// Connect through an explicit transport path. Proxied paths prefer the
+/// registration's IPv6 endpoint (the lane's own `/128` path) over the shared
+/// IPv4 anycast, and never resolve a hostname through host DNS.
+pub(crate) async fn connect_with_path(
     identity: &Identity,
     endpoint: Option<&str>,
     endpoints: &[String],
     timeout: Duration,
+    path: &TransportPath,
 ) -> Result<ConnectedTunnel> {
-    let candidates = endpoint_candidates(identity, endpoint, endpoints);
+    let candidates = endpoint_candidates(identity, endpoint, endpoints, !path.is_direct());
     let started = Instant::now();
     let mut last_error = None;
     for candidate in candidates {
@@ -60,17 +170,17 @@ pub(crate) async fn connect_with(
             break;
         }
         let per_try = remaining.min(Duration::from_secs(6));
-        match handshake(identity, &candidate, per_try).await {
-            Ok((tunn, udp, elapsed)) => {
+        match handshake(identity, &candidate, per_try, path).await {
+            Ok((tunn, transport, elapsed)) => {
                 return Ok(ConnectedTunnel {
                     tunn,
-                    udp,
+                    transport,
                     endpoint: candidate,
                     handshake: elapsed,
                 });
             }
             Err(e) => {
-                debug!(endpoint = %candidate, error = %e, "WARP endpoint failed");
+                debug!(endpoint = %candidate, path = %path.label(), error = %e, "WARP endpoint failed");
                 last_error = Some(e);
             }
         }
@@ -79,14 +189,14 @@ pub(crate) async fn connect_with(
 }
 
 /// Measure a single endpoint's handshake RTT. Used for endpoint health and
-/// for callers that keep their own endpoint book.
+/// for callers that keep their own endpoint book. Always direct UDP.
 pub async fn probe_endpoint(
     identity: &Identity,
     endpoint: &str,
     timeout: Duration,
 ) -> EndpointHealth {
     let started = Instant::now();
-    match handshake(identity, endpoint, timeout).await {
+    match handshake(identity, endpoint, timeout, &TransportPath::Direct).await {
         Ok(_) => EndpointHealth {
             endpoint: endpoint.to_string(),
             rtt_ms: started.elapsed().as_millis() as u64,
@@ -104,18 +214,24 @@ fn endpoint_candidates(
     identity: &Identity,
     override_endpoint: Option<&str>,
     configured: &[String],
+    prefer_v6: bool,
 ) -> Vec<String> {
     if let Some(endpoint) = override_endpoint {
         // An explicit selection is authoritative: never silently fall back to
         // another endpoint when the operator pinned one.
         if !endpoint.trim().is_empty() {
-            return vec![endpoint.trim().to_string()];
+            return vec![normalize_endpoint(endpoint.trim())];
         }
     }
     let mut out: Vec<String> = Vec::new();
+    if prefer_v6 {
+        if let Some(endpoint) = peer_endpoint_v6(identity) {
+            out.push(endpoint);
+        }
+    }
     if let Some(endpoint) = identity.peer_endpoint() {
         let endpoint = normalize_endpoint(&endpoint);
-        if !endpoint.is_empty() {
+        if !endpoint.is_empty() && !out.iter().any(|e| e == &endpoint) {
             out.push(endpoint);
         }
     }
@@ -133,14 +249,34 @@ fn endpoint_candidates(
     out
 }
 
+/// The registration's IPv6 peer endpoint, preferred by proxied paths. WARP
+/// hands every device its own `/128`; dialing it keeps lanes on distinct
+/// registered paths instead of the shared IPv4 anycast.
+fn peer_endpoint_v6(identity: &Identity) -> Option<String> {
+    let endpoint = identity.config.peers.first()?.endpoint.as_ref()?;
+    let raw = endpoint.v6.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        let port = if addr.port() == 0 { 2408 } else { addr.port() };
+        return Some(SocketAddr::new(addr.ip(), port).to_string());
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        let port = endpoint.ports.first().copied().unwrap_or(2408);
+        return Some(SocketAddr::new(ip, port).to_string());
+    }
+    None
+}
+
 async fn handshake(
     identity: &Identity,
     endpoint: &str,
     timeout: Duration,
-) -> Result<(Tunn, UdpSocket, Duration)> {
-    let addr = resolve_endpoint(endpoint).await?;
-    let udp = UdpSocket::bind("0.0.0.0:0").await?;
-    udp.connect(addr).await?;
+    path: &TransportPath,
+) -> Result<(Tunn, PacketTransport, Duration)> {
+    let target = EndpointTarget::parse(endpoint).map_err(WarpError::Endpoint)?;
+    let mut transport = PacketTransport::open(path, &target, timeout).await?;
 
     let private = identity.private_key_bytes()?;
     let peer = identity.peer_public_key_bytes()?;
@@ -161,7 +297,7 @@ async fn handshake(
 
     match tunn.format_handshake_initiation(&mut buf, false) {
         TunnResult::WriteToNetwork(packet) => {
-            udp.send(packet).await?;
+            transport.send(packet).await?;
         }
         TunnResult::Err(e) => {
             return Err(WarpError::Tunnel(format!("handshake initiation: {e:?}")));
@@ -182,7 +318,7 @@ async fn handshake(
             match tunn.update_timers(&mut dst) {
                 TunnResult::WriteToNetwork(packet) => {
                     let n = packet.len();
-                    udp.send(packet).await?;
+                    transport.send(packet).await?;
                     debug!(n, "handshake timer");
                 }
                 TunnResult::Done => break,
@@ -195,13 +331,13 @@ async fn handshake(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait = remaining.min(Duration::from_millis(200));
-        match tokio::time::timeout(wait, udp.recv(&mut buf)).await {
+        match tokio::time::timeout(wait, transport.recv(&mut buf)).await {
             Ok(Ok(n)) => {
-                let src = udp.peer_addr().ok().map(|a| a.ip());
+                let src = transport.last_source();
                 match tunn.decapsulate(src, &buf[..n], &mut dst) {
                     TunnResult::WriteToNetwork(packet) => {
                         let n = packet.len();
-                        udp.send(packet).await?;
+                        transport.send(packet).await?;
                         debug!(n, "handshake response ack");
                     }
                     TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {}
@@ -211,10 +347,10 @@ async fn handshake(
                     }
                 }
                 if tunn.stats().0.is_some() {
-                    return Ok((tunn, udp, started.elapsed()));
+                    return Ok((tunn, transport, started.elapsed()));
                 }
             }
-            Ok(Err(e)) => return Err(WarpError::Io(e)),
+            Ok(Err(e)) => return Err(e),
             Err(_) => {}
         }
     }
@@ -226,43 +362,46 @@ fn normalize_endpoint(endpoint: &str) -> String {
             if &endpoint[idx + 2..] == "0" {
                 return format!("{}]:2408", &endpoint[..idx]);
             }
+        } else if endpoint.ends_with(']') {
+            return format!("{endpoint}:2408");
         }
     } else if let Some((host, port)) = endpoint.rsplit_once(':') {
         if port == "0" {
             return format!("{host}:2408");
         }
+    } else if !endpoint.is_empty() {
+        return format!("{endpoint}:2408");
     }
     endpoint.to_string()
 }
 
-async fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr> {
-    let endpoint = endpoint.trim();
-    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    // `lookup_host` accepts `host:port` including bracketed IPv6.
-    let mut addrs = tokio::net::lookup_host(endpoint)
-        .await
-        .map_err(|e| WarpError::Endpoint(format!("resolve {endpoint}: {e}")))?;
-    // Prefer IPv4 for the anycast endpoint; either family reaches the same
-    // WARP front and the registration's v4 endpoint is the canonical path.
-    let mut fallback = None;
-    for addr in addrs.by_ref() {
-        if addr.is_ipv4() {
-            return Ok(addr);
+async fn resolve_direct(target: &EndpointTarget) -> Result<SocketAddr> {
+    match target {
+        EndpointTarget::Ip(addr) => Ok(*addr),
+        EndpointTarget::Host { host, port } => {
+            let mut addrs = tokio::net::lookup_host((host.as_str(), *port))
+                .await
+                .map_err(|e| WarpError::Endpoint(format!("resolve {host}:{port}: {e}")))?;
+            // Prefer IPv4 for the anycast endpoint; either family reaches the
+            // same WARP front and the registration's v4 endpoint is canonical.
+            let mut fallback = None;
+            for addr in addrs.by_ref() {
+                if addr.is_ipv4() {
+                    return Ok(addr);
+                }
+                fallback.get_or_insert(addr);
+            }
+            fallback.ok_or_else(|| WarpError::Endpoint(format!("no address for {host}:{port}")))
         }
-        fallback.get_or_insert(addr);
     }
-    fallback.ok_or_else(|| WarpError::Endpoint(format!("no address for {endpoint}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn candidates_include_peer_and_defaults() {
-        let identity = Identity {
+    fn test_identity(v4: &str, v6: Option<&str>) -> Identity {
+        Identity {
             id: "x".into(),
             token: "t".into(),
             private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
@@ -272,8 +411,8 @@ mod tests {
                 peers: vec![crate::account::Peer {
                     public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
                     endpoint: Some(crate::account::PeerEndpoint {
-                        v4: Some("162.159.192.10:0".into()),
-                        v6: None,
+                        v4: Some(v4.into()),
+                        v6: v6.map(|value| value.to_string()),
                         host: None,
                         ports: vec![],
                     }),
@@ -287,11 +426,16 @@ mod tests {
                 services: None,
                 extra: Default::default(),
             },
-        };
-        let candidates = endpoint_candidates(&identity, None, &[]);
+        }
+    }
+
+    #[test]
+    fn candidates_include_peer_and_defaults() {
+        let identity = test_identity("162.159.192.10:0", None);
+        let candidates = endpoint_candidates(&identity, None, &[], false);
         assert_eq!(candidates[0], "162.159.192.10:2408");
         assert!(candidates.len() >= 2);
-        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"), &[]);
+        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"), &[], false);
         assert_eq!(only, vec!["188.114.96.2:908".to_string()]);
 
         let configured = vec![
@@ -299,11 +443,10 @@ mod tests {
             "162.159.192.10:0".to_string(),
             "198.51.100.2:908".to_string(),
         ];
-        let candidates = endpoint_candidates(&identity, None, &configured);
+        let candidates = endpoint_candidates(&identity, None, &configured, false);
         assert_eq!(candidates[0], "162.159.192.10:2408");
         assert_eq!(candidates[1], "198.51.100.1:2408");
         assert_eq!(candidates[2], "198.51.100.2:908");
-        // Configured entries are deduped against the peer and defaults.
         assert_eq!(
             candidates
                 .iter()
@@ -311,5 +454,58 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn proxied_candidates_prefer_registration_ipv6() {
+        let identity = test_identity("162.159.192.10:0", Some("[2606:4700:110::1]:0"));
+        let direct = endpoint_candidates(&identity, None, &[], false);
+        assert_eq!(direct[0], "162.159.192.10:2408");
+        let proxied = endpoint_candidates(&identity, None, &[], true);
+        assert_eq!(proxied[0], "[2606:4700:110::1]:2408");
+        assert_eq!(proxied[1], "162.159.192.10:2408");
+        // An operator pin wins over the family preference.
+        let pinned = endpoint_candidates(&identity, Some("1.2.3.4:2408"), &[], true);
+        assert_eq!(pinned, vec!["1.2.3.4:2408".to_string()]);
+    }
+
+    #[test]
+    fn normalize_endpoint_adds_the_default_port() {
+        assert_eq!(
+            normalize_endpoint("engage.example.com"),
+            "engage.example.com:2408"
+        );
+        assert_eq!(normalize_endpoint("[2606:4700::1]"), "[2606:4700::1]:2408");
+        assert_eq!(
+            normalize_endpoint("162.159.192.10:0"),
+            "162.159.192.10:2408"
+        );
+        assert_eq!(normalize_endpoint("188.114.96.2:908"), "188.114.96.2:908");
+    }
+
+    #[tokio::test]
+    async fn direct_transport_round_trips_a_datagram() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&buf[..n], from).await.unwrap();
+        });
+        let target = EndpointTarget::Ip(addr);
+        let mut transport =
+            PacketTransport::open(&TransportPath::Direct, &target, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(transport.is_direct());
+        transport.send(b"direct-udp").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(1), transport.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"direct-udp");
+        assert_eq!(transport.last_source(), Some(addr.ip()));
+        echo.await.unwrap();
     }
 }
