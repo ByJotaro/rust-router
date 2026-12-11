@@ -329,6 +329,7 @@ impl Store {
             });
         }
         self.conn.execute_batch(SCHEMA)?;
+        self.conn.execute_batch(crate::schema::CONTROL_SCHEMA)?;
         if version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;

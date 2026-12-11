@@ -148,6 +148,17 @@ pub struct ProviderView {
     pub requests: u64,
     pub errors: u64,
     pub latency_ms: u64,
+    /// Circuit state from the control-plane breaker (`closed`/`open`/
+    /// `half_open`/`unknown`).
+    pub breaker: String,
+    /// Unix seconds until an open breaker admits a probe; 0 when closed.
+    pub breaker_until_s: i64,
+    /// Consecutive failures recorded by the breaker.
+    pub breaker_failures: u32,
+    /// Last error reported by the breaker or the newest failed request.
+    pub last_err: String,
+    /// Models disabled for this provider in the live config.
+    pub disabled_models: Vec<String>,
     pub keys: Vec<ProviderKeyView>,
 }
 
@@ -509,6 +520,24 @@ pub enum UiAction {
         reqs: i64,
         budget_cents: i64,
     },
+    CreateKey {
+        name: String,
+        models: Vec<String>,
+        tokens_per_day: i64,
+        requests_per_day: i64,
+        no_log: bool,
+    },
+    UpsertProvider {
+        name: String,
+        base_url: String,
+        models: Vec<String>,
+        api_keys: Vec<String>,
+        transport: String,
+        proxy: Option<String>,
+    },
+    DeleteProvider {
+        name: String,
+    },
     ClearLogs,
 }
 
@@ -521,6 +550,9 @@ impl UiAction {
             Self::TestProvider { .. } => "test_provider",
             Self::RevokeKey { .. } => "revoke_key",
             Self::SetKeyQuota { .. } => "set_key_quota",
+            Self::CreateKey { .. } => "create_key",
+            Self::UpsertProvider { .. } => "upsert_provider",
+            Self::DeleteProvider { .. } => "delete_provider",
             Self::ClearLogs => "clear_logs",
         }
     }
@@ -531,6 +563,12 @@ impl UiAction {
 pub struct ActionResult {
     pub ok: bool,
     pub message: String,
+    /// Plaintext secret, returned once by `create_key`. Empty otherwise.
+    #[serde(default)]
+    pub secret: String,
+    /// Id of the key created by `create_key`. Empty otherwise.
+    #[serde(default)]
+    pub key_id: String,
     /// Optional action-discovery fields. The gateway currently reports these
     /// only on a malformed action; rendering them when present keeps the
     /// supported/unsupported surface honest.
@@ -545,6 +583,8 @@ impl ActionResult {
         Self {
             ok: true,
             message: message.into(),
+            secret: String::new(),
+            key_id: String::new(),
             supported: Vec::new(),
             unavailable: Vec::new(),
         }
@@ -554,6 +594,8 @@ impl ActionResult {
         Self {
             ok: false,
             message: message.into(),
+            secret: String::new(),
+            key_id: String::new(),
             supported: Vec::new(),
             unavailable: Vec::new(),
         }
@@ -575,6 +617,282 @@ impl ActionResult {
         } else {
             format!("supported: {}", self.supported.join(", "))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wrouter pool API v1 wire model (docs/CONTRACTS.md section 1)
+// ---------------------------------------------------------------------------
+
+pub const POOL_STATUS_PATH: &str = "/api/v1/status";
+pub const POOL_ACCOUNTS_PATH: &str = "/api/v1/accounts";
+pub const POOL_ACCOUNTS_ACTIVE_PATH: &str = "/api/v1/accounts/active";
+pub const POOL_ACCOUNTS_ROTATE_PATH: &str = "/api/v1/accounts/rotate";
+pub const POOL_SERVERS_PATH: &str = "/api/v1/servers";
+pub const POOL_SERVERS_SCAN_PATH: &str = "/api/v1/servers/scan";
+pub const POOL_JOBS_PATH: &str = "/api/v1/jobs";
+pub const POOL_PATH: &str = "/api/v1/pool";
+pub const POOL_ROTATE_PATH: &str = "/api/v1/pool/rotate";
+pub const POOL_CONNECT_PATH: &str = "/api/v1/connect";
+pub const POOL_DISCONNECT_PATH: &str = "/api/v1/disconnect";
+
+/// One registered WARP account (`AccountView`, contract 1.3).
+///
+/// `healthy` is not part of the frozen v1 object. Some daemons expose it in
+/// their richer view; it is parsed when present and stays `None` otherwise so
+/// the panel never invents a health verdict.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolAccount {
+    pub id: String,
+    pub created_at: String,
+    pub virtual_ip: String,
+    pub active: bool,
+    pub healthy: Option<bool>,
+}
+
+/// `GET /api/v1/accounts`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolAccounts {
+    pub accounts: Vec<PoolAccount>,
+    pub active: String,
+}
+
+/// One discovered WARP endpoint (`Endpoint`, contract 1.3).
+///
+/// `name`/`status` are lenient extras used by the deterministic demo and by
+/// daemons that label endpoints; the frozen v1 object is `addr` + probe data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolEndpoint {
+    pub addr: String,
+    pub rtt_ms: i64,
+    pub scanned_at: String,
+    pub colo: String,
+    pub country: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub dead: bool,
+    pub fail_count: i64,
+    pub last_probe: String,
+    pub last_ok: String,
+    pub name: Option<String>,
+    pub status: Option<String>,
+}
+
+impl PoolEndpoint {
+    pub fn label(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.addr)
+    }
+
+    /// Effective state: an explicit `status` when the daemon reports one,
+    /// otherwise `down` for a dead endpoint and `up` for a live one.
+    pub fn state_label(&self) -> &str {
+        self.status
+            .as_deref()
+            .filter(|status| !status.is_empty())
+            .unwrap_or(if self.dead { "down" } else { "up" })
+    }
+
+    pub fn up(&self) -> bool {
+        matches!(
+            self.state_label().trim().to_ascii_lowercase().as_str(),
+            "up" | "ok" | "ready"
+        )
+    }
+}
+
+/// `GET /api/v1/servers`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolServers {
+    pub servers: Vec<PoolEndpoint>,
+}
+
+/// `Job` (contract 1.3).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolJob {
+    pub id: String,
+    pub kind: String,
+    pub state: String,
+    pub message: String,
+    pub progress: i64,
+    pub created: String,
+}
+
+impl PoolJob {
+    pub fn running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("running")
+    }
+}
+
+/// One pool backend (`Backend`, contract 1.2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolBackend {
+    pub id: String,
+    pub socks_addr: String,
+    pub http_addr: String,
+    pub public_ip: String,
+    pub colo: String,
+    pub country: String,
+    pub state: String,
+    pub endpoint: String,
+    pub err: String,
+    pub anycast: bool,
+}
+
+impl PoolBackend {
+    pub fn up(&self) -> bool {
+        self.state.eq_ignore_ascii_case("up")
+    }
+}
+
+/// `PoolStatus` (contract 1.4). The frozen v1 object carries exactly four
+/// keys; `epoch` is parsed leniently when a daemon/UI alias adds it and is
+/// rendered as `—` when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolStatusView {
+    pub enabled: bool,
+    pub state: String,
+    pub size: usize,
+    pub backends: Vec<PoolBackend>,
+    pub epoch: Option<u64>,
+}
+
+impl PoolStatusView {
+    pub fn up(&self) -> usize {
+        self.backends.iter().filter(|b| b.up()).count()
+    }
+}
+
+/// `Status` (contract 1.2). Only the fields the panel displays are typed;
+/// unknown keys are ignored by serde.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WrouterStatus {
+    pub connected: bool,
+    pub active_account_id: String,
+    pub public_ip: String,
+    pub warp_on: bool,
+    pub latency_ms: i64,
+    pub socks_addr: String,
+    pub http_addr: String,
+    pub server: String,
+    pub colo: String,
+    pub rotate_mode: String,
+    pub rotate_interval_s: i64,
+    pub mode: String,
+    pub tun_up: bool,
+    pub tun_adapter: String,
+    pub connecting: bool,
+    pub connect_step: String,
+    pub last_error: String,
+    pub version: String,
+    pub pool_enabled: bool,
+    pub pool_active: usize,
+    pub pool_size: usize,
+    pub pool_unique: usize,
+    pub pool_anycast: usize,
+    pub proxy_auth_mode: String,
+    pub pool_rotation: String,
+}
+
+/// A failed pool-API request with the HTTP status when one was received.
+/// `501`/`503` mean "this daemon/endpoint is unavailable", never "zero data".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolSectionError {
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl PoolSectionError {
+    pub fn unavailable(&self) -> bool {
+        matches!(self.status, Some(501 | 503))
+    }
+
+    pub fn render(&self) -> String {
+        match self.status {
+            Some(status) => format!("HTTP {status}: {}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
+/// Everything the Network tab knows about wrouter for one refresh. Each
+/// section keeps its own error so one dead endpoint cannot blank the screen
+/// and an empty successful list stays distinguishable from an unavailable one.
+#[derive(Clone, Debug, Default)]
+pub struct PoolSnapshot {
+    pub fetched_at_ms: i64,
+    pub status: Option<WrouterStatus>,
+    pub status_error: Option<PoolSectionError>,
+    pub accounts: Vec<PoolAccount>,
+    pub active_account: String,
+    pub accounts_error: Option<PoolSectionError>,
+    pub servers: Vec<PoolEndpoint>,
+    pub servers_error: Option<PoolSectionError>,
+    pub pool: Option<PoolStatusView>,
+    pub pool_error: Option<PoolSectionError>,
+    pub job: Option<PoolJob>,
+    pub job_id: Option<String>,
+    pub job_error: Option<PoolSectionError>,
+}
+
+impl PoolSnapshot {
+    pub fn section_errors(&self) -> Vec<(&'static str, &PoolSectionError)> {
+        let mut errors = Vec::with_capacity(5);
+        if let Some(err) = &self.status_error {
+            errors.push(("status", err));
+        }
+        if let Some(err) = &self.accounts_error {
+            errors.push(("accounts", err));
+        }
+        if let Some(err) = &self.servers_error {
+            errors.push(("servers", err));
+        }
+        if let Some(err) = &self.pool_error {
+            errors.push(("pool", err));
+        }
+        if let Some(err) = &self.job_error {
+            errors.push(("job", err));
+        }
+        errors
+    }
+
+    pub fn loaded_sections(&self) -> usize {
+        usize::from(self.status.is_some())
+            + usize::from(self.accounts_error.is_none())
+            + usize::from(self.servers_error.is_none())
+            + usize::from(self.pool.is_some())
+    }
+
+    /// A refresh where every independent GET failed: the daemon is down or
+    /// unreachable, not reporting an empty pool.
+    pub fn all_failed(&self) -> bool {
+        self.status_error.is_some()
+            && self.accounts_error.is_some()
+            && self.servers_error.is_some()
+            && self.pool_error.is_some()
+    }
+
+    pub fn first_error(&self) -> Option<&PoolSectionError> {
+        self.status_error
+            .as_ref()
+            .or(self.accounts_error.as_ref())
+            .or(self.servers_error.as_ref())
+            .or(self.pool_error.as_ref())
+            .or(self.job_error.as_ref())
+    }
+
+    pub fn pool_up(&self) -> Option<usize> {
+        self.pool.as_ref().map(PoolStatusView::up)
     }
 }
 
@@ -660,5 +978,94 @@ mod tests {
         assert_eq!(k.state(), KeyState::Exhausted);
         k.revoked = true;
         assert_eq!(k.state(), KeyState::Revoked);
+    }
+
+    #[test]
+    fn pool_accounts_parse_frozen_shape_and_ignore_unknown_fields() {
+        let json = r#"{
+            "accounts": [
+                {"id":"acct-1","created_at":"2026-12-11T10:00:00Z",
+                 "virtual_ip":"172.16.0.2","active":true,"healthy":true,
+                 "daemon_extra":{"ignored":1}},
+                {"id":"acct-2","created_at":"2026-12-11T10:01:00Z",
+                 "virtual_ip":"172.16.0.3","active":false,"note":"future field"}
+            ],
+            "active":"acct-1",
+            "limit":1000
+        }"#;
+        let parsed: PoolAccounts = serde_json::from_str(json).expect("accounts parse");
+        assert_eq!(parsed.active, "acct-1");
+        assert_eq!(parsed.accounts.len(), 2);
+        assert_eq!(parsed.accounts[0].virtual_ip, "172.16.0.2");
+        assert_eq!(parsed.accounts[0].healthy, Some(true));
+        assert!(parsed.accounts[0].active);
+        assert_eq!(parsed.accounts[1].healthy, None);
+    }
+
+    #[test]
+    fn pool_servers_parse_contract_and_minimal_rows() {
+        let json = r#"{
+            "servers": [
+                {"addr":"162.159.192.1:2408","rtt_ms":12,
+                 "scanned_at":"2026-12-11T10:00:00Z","colo":"DME",
+                 "country":"RU","lat":55.75,"lon":37.61,"dead":false,
+                 "fail_count":0,"last_probe":"2026-12-11T10:00:00Z",
+                 "last_ok":"2026-12-11T10:00:00Z","unknown":true},
+                {"addr":"162.159.192.2:2408","dead":true,"fail_count":4,
+                 "name":"eu-1","status":"scanning"}
+            ]
+        }"#;
+        let parsed: crate::model::PoolServers = serde_json::from_str(json).expect("servers parse");
+        assert_eq!(parsed.servers.len(), 2);
+        assert_eq!(parsed.servers[0].colo, "DME");
+        assert_eq!(parsed.servers[0].state_label(), "up");
+        assert!(parsed.servers[0].up());
+        assert_eq!(parsed.servers[1].label(), "eu-1");
+        assert_eq!(parsed.servers[1].state_label(), "scanning");
+        assert!(!parsed.servers[1].up());
+    }
+
+    #[test]
+    fn pool_job_and_status_parse_leniently() {
+        let job: PoolJob = serde_json::from_str(
+            r#"{"id":"job-1","kind":"scan","state":"running","message":"probing",
+                "progress":42,"created":"2026-12-11T10:00:00Z","future":1}"#,
+        )
+        .expect("job parse");
+        assert_eq!(job.progress, 42);
+        assert!(job.running());
+
+        let pool: PoolStatusView = serde_json::from_str(
+            r#"{"enabled":true,"state":"ready","size":4,
+                "backends":[{"id":"b0","state":"up","public_ip":"104.28.1.2"},
+                            {"id":"b1","state":"down"}],
+                "epoch":9,"unknown":"ignored"}"#,
+        )
+        .expect("pool parse");
+        assert_eq!(pool.up(), 1);
+        assert_eq!(pool.epoch, Some(9));
+        assert_eq!(pool.backends[0].public_ip, "104.28.1.2");
+    }
+
+    #[test]
+    fn pool_snapshot_separates_empty_from_unavailable() {
+        let mut snap = PoolSnapshot::default();
+        snap.accounts_error = Some(PoolSectionError {
+            message: "connection refused".to_owned(),
+            status: None,
+        });
+        snap.pool = Some(PoolStatusView::default());
+        snap.status = Some(WrouterStatus::default());
+        snap.servers_error = Some(PoolSectionError {
+            message: "not implemented".to_owned(),
+            status: Some(501),
+        });
+        assert!(!snap.all_failed());
+        assert_eq!(snap.loaded_sections(), 2);
+        assert!(snap.section_errors()[1].1.unavailable());
+        assert_eq!(
+            snap.section_errors()[1].1.render(),
+            "HTTP 501: not implemented"
+        );
     }
 }

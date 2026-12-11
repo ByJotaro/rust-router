@@ -7,6 +7,12 @@
 //! * input messages become chat messages, `function_call` items become
 //!   assistant `tool_calls` (consecutive calls share one assistant message),
 //!   `function_call_output` items become `tool` messages;
+//! * every other item type (including `item_reference`) is read as a message,
+//!   the same default branch Go uses; an item with no content is skipped;
+//! * `input_file` content parts flatten to prompt text (`file_data`, else
+//!   `file_url`) instead of a chat `type:"file"` part upstreams reject;
+//! * `previous_response_id` and `store` are echoed on the Response envelope
+//!   but never resolved to stored items (stateless, Go semantics);
 //! * flat Responses tools become nested chat tools; non-function tools pass
 //!   through untouched;
 //! * `max_output_tokens` becomes `max_completion_tokens` (or `max_tokens`
@@ -154,18 +160,15 @@ fn push_input_item(
     };
     let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
     match typ {
-        "" | "message" => push_message_item(messages, state, obj, index),
         "function_call" => push_function_call_item(messages, state, obj, index),
-        "function_call_output" => {
-            push_function_call_output_item(messages, state, obj, index)
-        }
+        "function_call_output" => push_function_call_output_item(messages, state, obj, index),
         "reasoning" => Ok(()),
-        "item_reference" => Err(AdapterError::unsupported(format!(
-            "input[{index}]: item_reference requires server-side storage, which this gateway does not have"
-        ))),
-        other => Err(AdapterError::unsupported(format!(
-            "input[{index}]: unsupported input item type '{other}'"
-        ))),
+        // Everything else is read as a message, exactly like Go's default
+        // branch: `message`, the easy-input shape, `item_reference` and
+        // forward-compatible item types. An `item_reference` carries no
+        // content on a stateless gateway, so the empty-content guard in
+        // `push_message_item` skips it instead of failing the turn.
+        _ => push_message_item(messages, state, obj, index),
     }
 }
 
@@ -484,27 +487,20 @@ fn chat_content(raw: Option<&Value>) -> Option<Value> {
                         }
                     }
                     "input_file" => {
-                        let mut file = serde_json::Map::new();
-                        if let Some(data) = obj.get("file_data").and_then(Value::as_str) {
-                            file.insert("file_data".into(), Value::String(data.into()));
-                        }
-                        if let Some(id) = obj.get("file_id").and_then(Value::as_str) {
-                            file.insert("file_id".into(), Value::String(id.into()));
-                        }
-                        if let Some(name) = obj.get("filename").and_then(Value::as_str) {
-                            file.insert("filename".into(), Value::String(name.into()));
-                        }
-                        if file.is_empty() {
-                            if let Some(url) = obj.get("file_url").and_then(Value::as_str) {
-                                if !url.is_empty() {
-                                    text.push_str(url);
-                                }
-                            }
-                        } else {
-                            non_text.push(json!({
-                                "type": "file",
-                                "file": Value::Object(file),
-                            }));
+                        // Go flattens a file attachment into prompt text
+                        // (`responsesItemContent`): inline `file_data`, else
+                        // `file_url`. `file_id`/`filename` alone carry no
+                        // content and are dropped. Chat `type:"file"` parts
+                        // are rejected by upstreams, so never emit one.
+                        let inline = obj.get("file_data").and_then(Value::as_str).unwrap_or("");
+                        if !inline.is_empty() {
+                            text.push_str(inline);
+                        } else if let Some(url) = obj
+                            .get("file_url")
+                            .and_then(Value::as_str)
+                            .filter(|u| !u.is_empty())
+                        {
+                            text.push_str(url);
                         }
                     }
                     _ => {

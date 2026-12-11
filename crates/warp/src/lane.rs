@@ -26,8 +26,12 @@ pub struct LaneConfig {
     pub socks_addr: SocketAddr,
     pub http_addr: SocketAddr,
     /// Override WARP endpoint (`host:port`). Empty/None uses the registration
-    /// endpoint followed by the built-in anycast candidates.
+    /// endpoint, then [`LaneConfig::endpoints`], then the built-in anycast
+    /// candidates.
     pub endpoint: Option<String>,
+    /// Extra candidate endpoints from config/scan results, tried before the
+    /// built-in anycast list.
+    pub endpoints: Vec<String>,
     pub mtu: usize,
     /// Per-direction smoltcp TCP window. Two buffers are allocated per
     /// *active* connection; idle lanes allocate none.
@@ -57,6 +61,7 @@ impl LaneConfig {
             socks_addr,
             http_addr,
             endpoint: None,
+            endpoints: Vec::new(),
             mtu: 1280,
             tcp_buffer: 64 * 1024,
             max_connections: 256,
@@ -282,8 +287,13 @@ impl Drop for WarpLane {
 }
 
 async fn start_runtime(cfg: &LaneConfig, identity: &Identity) -> Result<LaneRuntime> {
-    let connected =
-        crate::transport::connect(identity, cfg.endpoint.as_deref(), cfg.handshake_timeout).await?;
+    let connected = crate::transport::connect_with(
+        identity,
+        cfg.endpoint.as_deref(),
+        &cfg.endpoints,
+        cfg.handshake_timeout,
+    )
+    .await?;
     debug!(
         endpoint = %connected.endpoint,
         handshake_ms = connected.handshake.as_millis() as u64,

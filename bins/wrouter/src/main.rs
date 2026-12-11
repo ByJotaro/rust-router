@@ -5,15 +5,19 @@
 //! externally managed fronts, and `warp` in-process WARP tunnels from
 //! `rr-warp` (no child processes).
 
+mod accounts;
 mod config;
+mod scanner;
 mod warp_driver;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use rr_pool::api::{AccountRegistry, ServerScanner, Services};
 use rr_pool::driver::{LaneDriver, MockDriver, StaticDriver};
 use rr_pool::{
     Control, DirectConnector, LaneConnector, PoolManager, ProxyFront, UpstreamConnector,
@@ -22,11 +26,13 @@ use rr_pool::{
 use rr_warp::list_accounts;
 use tracing_subscriber::EnvFilter;
 
+use crate::accounts::WarpAccountRegistry;
 use crate::config::{
     build_pool_options, build_proxy, ensure_loopback, ensure_test_port, listen_overlaps_lane,
-    parse_listen, resolve_accounts_dir, resolve_driver, resolve_token, DriverKind, FileConfig,
-    ProxySettings,
+    live_ports_opt_in, parse_listen, resolve_accounts_dir, resolve_driver, resolve_proxy_token,
+    resolve_token, DriverKind, FileConfig, ProxySettings,
 };
+use crate::scanner::{EndpointScanner, WarpEndpointProbe};
 use crate::warp_driver::WarpPoolDriver;
 
 #[derive(Debug, Parser)]
@@ -41,6 +47,10 @@ struct Cli {
     /// Data root for the bearer token and future state
     #[arg(long, default_value = ".run/wrouter")]
     data_root: PathBuf,
+    /// Explicit opt-in for the live stack port block (8787/1080/8118/8120…).
+    /// The same opt-in is available as WROUTER_ALLOW_LIVE_PORTS=1.
+    #[arg(long)]
+    allow_live_ports: bool,
 }
 
 #[tokio::main]
@@ -53,16 +63,24 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    let (file_config, config_dir) = match &cli.config {
-        Some(path) => match FileConfig::load(path) {
-            Ok(config) => (config, path.parent().map(|parent| parent.to_path_buf())),
+    let (mut file_config, config_dir, warnings) = match &cli.config {
+        Some(path) => match FileConfig::load_with_warnings(path) {
+            Ok((config, warnings)) => (
+                config,
+                path.parent().map(|parent| parent.to_path_buf()),
+                warnings,
+            ),
             Err(err) => {
                 eprintln!("wrouter: {err}");
                 return ExitCode::from(2);
             }
         },
-        None => (FileConfig::default(), None),
+        None => (FileConfig::default(), None, Vec::new()),
     };
+    file_config.allow_live_ports = live_ports_opt_in(cli.allow_live_ports);
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
 
     if let Err(err) = std::fs::create_dir_all(&cli.data_root) {
         eprintln!(
@@ -79,7 +97,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(err) = ensure_test_port(&listen) {
+    if let Err(err) = ensure_test_port(&listen, file_config.allow_live_ports) {
         eprintln!("wrouter: {err}");
         return ExitCode::from(2);
     }
@@ -109,6 +127,30 @@ async fn main() -> ExitCode {
     // `pool/stats.api` mirrors the Go shape: the URL clients used to reach
     // this control API.
     options.api_url = Some(format!("http://{listen}"));
+    let auth_mode = if file_config.proxy.auth_mode.is_empty() {
+        if file_config.go_config {
+            "token".to_string()
+        } else {
+            "loopback".to_string()
+        }
+    } else {
+        file_config.proxy.auth_mode.clone()
+    };
+    if auth_mode == "token" {
+        match resolve_proxy_token(&file_config.proxy.auth_token, &cli.data_root) {
+            Ok(token) => {
+                file_config.proxy.auth_token = token;
+                tracing::info!(
+                    token_file = %cli.data_root.join("proxy.token").display(),
+                    "proxy auth: token mode (credential persisted under data root, not logged)"
+                );
+            }
+            Err(err) => {
+                eprintln!("wrouter: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let proxy_settings = match build_proxy(&file_config) {
         Ok(settings) => settings,
         Err(err) => {
@@ -157,11 +199,10 @@ async fn main() -> ExitCode {
                 resolve_accounts_dir(&file_config, &cli.data_root, config_dir.as_deref());
             match list_accounts(&accounts) {
                 Ok(found) if found.is_empty() => {
-                    eprintln!(
-                        "wrouter: driver=warp has no complete accounts under {}",
-                        accounts.display()
+                    tracing::warn!(
+                        dir = %accounts.display(),
+                        "driver=warp has no complete accounts yet; register via POST /api/v1/accounts"
                     );
-                    return ExitCode::from(2);
                 }
                 Ok(found) => {
                     tracing::info!(
@@ -175,7 +216,34 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-            match WarpPoolDriver::new(accounts) {
+            let mut endpoints = file_config.pool.endpoints.clone();
+            if let Ok(raw) = std::fs::read(cli.data_root.join("endpoints.json")) {
+                if let Ok(rows) = serde_json::from_slice::<Vec<rr_pool::api::ServerEndpoint>>(&raw)
+                {
+                    for row in rows {
+                        let addr = row.addr.trim();
+                        if !addr.is_empty() && !endpoints.iter().any(|e| e == addr) {
+                            endpoints.push(addr.to_string());
+                        }
+                    }
+                }
+            }
+            let persisted_selected =
+                std::fs::read_to_string(cli.data_root.join("selected_endpoint"))
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+            let preferred = if file_config.server.selected_endpoint.trim().is_empty() {
+                persisted_selected
+            } else {
+                Some(file_config.server.selected_endpoint.trim().to_string())
+            };
+            if let Some(endpoint) = &preferred {
+                if !endpoints.iter().any(|e| e == endpoint) {
+                    endpoints.insert(0, endpoint.clone());
+                }
+            }
+            match WarpPoolDriver::with_endpoints(accounts, endpoints, preferred) {
                 Ok(driver) => Arc::new(driver),
                 Err(err) => {
                     eprintln!("wrouter: warp driver: {err}");
@@ -203,17 +271,45 @@ async fn main() -> ExitCode {
         cli.data_root.join("api.token").display().to_string()
     };
 
+    let accounts_dir = resolve_accounts_dir(&file_config, &cli.data_root, config_dir.as_deref());
     let control = Arc::new(Control::new());
+    let registry: Arc<dyn AccountRegistry> = Arc::new(WarpAccountRegistry::new_runtime(
+        accounts_dir.clone(),
+        cli.data_root.join("identity"),
+        cli.data_root.join("state.json"),
+        &file_config.accounts.rotate_mode,
+        file_config.accounts.rotate_interval_s as i64,
+        control.clone(),
+    ));
+    let probe = Arc::new(WarpEndpointProbe::new(accounts_dir)).as_fn();
+    let scanner: Arc<dyn ServerScanner> = Arc::new(EndpointScanner::new(
+        cli.data_root.join("endpoints.json"),
+        cli.data_root.join("selected_endpoint"),
+        file_config.pool.endpoints.clone(),
+        file_config.server.scan_max_rtt_ms,
+        probe,
+    ));
     let manager = PoolManager::new(options, driver);
-    let lanes = manager.start();
+    let lanes = manager.lane_count();
+    // Bind and serve the control API immediately: a full static fleet probes
+    // hundreds of fronts and must not hold the listener down while it starts.
+    // The pool reports `starting` lanes until each start lands.
+    let pool_ready = Arc::new(AtomicBool::new(false));
+    let start_manager = manager.clone();
+    let start_ready = pool_ready.clone();
+    std::thread::spawn(move || {
+        let started = start_manager.start();
+        start_ready.store(true, Ordering::Release);
+        tracing::info!(lanes = started, "pool started");
+    });
     control.record_activity(
         "pool.start",
-        format!("driver={} lanes={lanes}", manager.driver_name()),
+        format!("driver={} lanes={lanes} starting", manager.driver_name()),
         true,
         "",
     );
     control.log_line(format!(
-        "wrouter {} started driver={} lanes={lanes}",
+        "wrouter {} starting driver={} lanes={lanes}",
         env!("CARGO_PKG_VERSION"),
         manager.driver_name()
     ));
@@ -259,11 +355,15 @@ async fn main() -> ExitCode {
 
     let health_ms = file_config.pool.health_interval_ms.max(100);
     let health_manager = manager.clone();
+    let health_ready = pool_ready.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(health_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            if !health_ready.load(Ordering::Acquire) {
+                continue;
+            }
             health_manager.health_tick();
         }
     });
@@ -279,7 +379,17 @@ async fn main() -> ExitCode {
         }
     });
 
-    let app = rr_pool::api::router_with(manager.clone(), token, control.clone(), metrics);
+    let app = rr_pool::api::router_services(
+        manager.clone(),
+        token,
+        control.clone(),
+        metrics,
+        Services {
+            accounts: Some(registry),
+            scanner: Some(scanner),
+            proxy_auth_mode: auth_mode,
+        },
+    );
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -330,14 +440,13 @@ mod tests {
     use crate::config::{ensure_loopback, ensure_test_port};
 
     #[test]
-    fn live_ports_are_refused() {
-        for port in [8787, 9001, 8750, 8769, 8250, 8269, 17890, 1080, 8118] {
-            assert!(
-                ensure_test_port(&format!("127.0.0.1:{port}")).is_err(),
-                "{port}"
-            );
+    fn live_ports_are_refused_unless_opted_in() {
+        for port in [8787, 9001, 8750, 8769, 8250, 8269, 17890, 1080, 8118, 8120] {
+            let addr = format!("127.0.0.1:{port}");
+            assert!(ensure_test_port(&addr, false).is_err(), "{port}");
+            assert!(ensure_test_port(&addr, true).is_ok(), "{port}");
         }
-        assert!(ensure_test_port("127.0.0.1:18787").is_ok());
+        assert!(ensure_test_port("127.0.0.1:18787", false).is_ok());
     }
 
     #[test]

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 rr-common = { path = "../../crates/common" }
 rr-pool = { path = "../../crates/pool" }
+rr-store = { path = "../../crates/store" }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
@@ -17,3 +18,4 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rr-warp = { path = "../../crates/warp" }
+rand = "0.8"

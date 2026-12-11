@@ -74,12 +74,14 @@ async fn stand() -> Stand {
             api_keys: Vec::new(),
             transport: "direct".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }],
         mock: false,
         mock_listen: None,
         ledger: String::new(),
         pool_url: None,
         pool_token: None,
+        prices: Default::default(),
         pool_static: Vec::new(),
     };
     let ledger = Arc::new(MemoryLedger::new());
@@ -186,12 +188,14 @@ async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64)
             api_keys: Vec::new(),
             transport: "direct".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }],
         mock: false,
         mock_listen: None,
         ledger: String::new(),
         pool_url: None,
         pool_token: None,
+        prices: Default::default(),
         pool_static: Vec::new(),
     };
     let gateway = Gateway::new(cfg, Arc::new(MemoryLedger::new()));

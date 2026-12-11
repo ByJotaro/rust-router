@@ -144,42 +144,86 @@ fn request_options_force_stream_and_legacy_max_tokens() {
 }
 
 #[test]
-fn unsupported_features_are_explicit() {
+fn chain_fields_are_echoed_and_unknown_items_map_as_messages() {
     let base = fixture("request_text.json");
+
+    // previous_response_id with full input: accepted and echoed; the chat
+    // body must not carry it (Go never resolves it to stored items).
     let mut previous: Value = json(&base);
     previous["previous_response_id"] = json!("resp_prev");
-    let err = parse_request(&serde_json::to_vec(&previous).unwrap()).unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Unsupported);
-    assert!(err.message.contains("previous_response_id"));
+    let parsed = parse_request(&serde_json::to_vec(&previous).unwrap()).unwrap();
+    let ctx = ResponseContext::from_request(&parsed);
+    assert_eq!(ctx.previous_response_id, json!("resp_prev"));
+    let chat = json(
+        &translate_request(
+            &serde_json::to_vec(&previous).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert!(chat.get("previous_response_id").is_none());
 
+    // previous_response_id alone has nothing to append to: Go answers the
+    // stateless-chaining 400, not an unsupported-feature error.
+    let chain_only = json!({"model": "m", "previous_response_id": "resp_prev"});
+    let err = parse_request(&serde_json::to_vec(&chain_only).unwrap()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("stateless"), "{}", err.message);
+
+    // store:true is accepted and echoed; an absent store echoes as true.
     let mut stored: Value = json(&base);
     stored["store"] = json!(true);
-    let err = parse_request(&serde_json::to_vec(&stored).unwrap()).unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Unsupported);
-    assert!(err.message.contains("store"));
+    let parsed = parse_request(&serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(ResponseContext::from_request(&parsed).store);
+    let parsed = parse_request(&fixture("request_text.json")).unwrap();
+    assert!(ResponseContext::from_request(&parsed).store);
 
+    // item_reference carries no content on a stateless gateway: skipped when
+    // other input exists, and only rejected when nothing usable is left.
     let reference = json!({
+        "model": "m",
+        "input": [
+            {"type": "item_reference", "id": "item_1"},
+            {"role": "user", "content": "hello"}
+        ]
+    });
+    let chat = json(
+        &translate_request(
+            &serde_json::to_vec(&reference).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap(),
+    );
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["content"], "hello");
+
+    let reference_only = json!({
         "model": "m",
         "input": [{"type": "item_reference", "id": "item_1"}]
     });
     let err = translate_request(
-        &serde_json::to_vec(&reference).unwrap(),
+        &serde_json::to_vec(&reference_only).unwrap(),
         &ChatRequestOptions::default(),
     )
     .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("non-empty message"), "{}", err.message);
 
+    // Unknown item types are messages, not errors (Go's default branch).
     let unknown_item = json!({
         "model": "m",
-        "input": [{"type": "computer_call", "call_id": "c"}]
+        "input": [{"type": "computer_call", "content": "clicked"}]
     });
-    let err = translate_request(
-        &serde_json::to_vec(&unknown_item).unwrap(),
-        &ChatRequestOptions::default(),
-    )
-    .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Unsupported);
-    assert!(err.message.contains("computer_call"));
+    let chat = json(
+        &translate_request(
+            &serde_json::to_vec(&unknown_item).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(chat["messages"][0]["role"], "user");
+    assert_eq!(chat["messages"][0]["content"], "clicked");
 
     let bad_input = json!({"model": "m", "input": 42});
     let err = translate_request(
@@ -202,6 +246,50 @@ fn unsupported_features_are_explicit() {
 }
 
 #[test]
+fn input_file_parts_flatten_to_prompt_text() {
+    let request = json!({
+        "model": "m",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "summarize:"},
+                {"type": "input_file", "file_data": "data:text/plain;base64,QQ=="},
+                {"type": "input_file", "file_url": "https://example.test/f.txt"},
+                {"type": "input_file", "file_id": "file_1"}
+            ]
+        }]
+    });
+    let chat = json(
+        &translate_request(
+            &serde_json::to_vec(&request).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap(),
+    );
+    let content = &chat["messages"][0]["content"];
+    assert_eq!(
+        content,
+        "summarize:data:text/plain;base64,QQ==https://example.test/f.txt"
+    );
+
+    // A file part with only an id contributes nothing and is dropped.
+    let id_only = json!({
+        "model": "m",
+        "input": [{
+            "role": "user",
+            "content": [{"type": "input_file", "file_id": "file_1"}]
+        }]
+    });
+    let err = translate_request(
+        &serde_json::to_vec(&id_only).unwrap(),
+        &ChatRequestOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("non-empty message"), "{}", err.message);
+}
+
+#[test]
 fn non_stream_text_maps_to_response_object() {
     let request = fixture("request_text.json");
     let response = json(&translate_response(&request, &fixture("chat_text.json")).unwrap());
@@ -212,7 +300,7 @@ fn non_stream_text_maps_to_response_object() {
     assert_eq!(response["instructions"], "You are terse.");
     assert_eq!(response["max_output_tokens"], 64);
     assert_eq!(response["temperature"], 0.2);
-    assert_eq!(response["store"], false);
+    assert_eq!(response["store"], true);
     assert_eq!(response["metadata"]["trace"], "req-text");
     assert_eq!(response["output"][0]["type"], "message");
     assert_eq!(response["output"][0]["role"], "assistant");
@@ -550,7 +638,7 @@ fn inverse_responses_sse_tool_arguments_are_joined() {
 fn context_echo_defaults_are_spec_shaped() {
     let request = parse_request(&fixture("request_text.json")).unwrap();
     let ctx = ResponseContext::from_request(&request);
-    assert!(!ctx.store);
+    assert!(ctx.store);
     assert_eq!(ctx.tool_choice, "auto");
     assert!(ctx.parallel_tool_calls);
     assert_eq!(ctx.reasoning["effort"], Value::Null);

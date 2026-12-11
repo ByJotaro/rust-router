@@ -251,7 +251,7 @@ pub fn parse_static_entries(entries: &[String]) -> Vec<LaneSeed> {
             continue;
         }
         let parts: Vec<&str> = entry.split('|').map(str::trim).collect();
-        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        if parts.is_empty() {
             continue;
         }
         if parts.len() == 1 {
@@ -264,6 +264,12 @@ pub fn parse_static_entries(entries: &[String]) -> Vec<LaneSeed> {
                 None,
                 None,
             ));
+            continue;
+        }
+        // Go writes `id|socks|http|` with an empty trailing country on every
+        // live static line. Empty optional fields are normal; only the
+        // address/id columns are required.
+        if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
             continue;
         }
         let first_is_addr = parts[0].contains(':') && !parts[0].contains('/');
@@ -379,9 +385,10 @@ mod tests {
             "lane-a|127.0.0.1:8120|127.0.0.1:8620|MD".to_string(),
             "lane-b|127.0.0.1:8121".to_string(),
             "127.0.0.1:22000".to_string(),
+            "lane-c|127.0.0.1:8130|127.0.0.1:8630|".to_string(),
         ];
         let seeds = parse_static_entries(&entries);
-        assert_eq!(seeds.len(), 4);
+        assert_eq!(seeds.len(), 5);
         assert_eq!(seeds[0].id, "static-0");
         assert_eq!(seeds[0].http, "127.0.0.1:21000");
         assert_eq!(seeds[0].socks, "127.0.0.1:16000");
@@ -391,6 +398,9 @@ mod tests {
         assert_eq!(seeds[2].http, "127.0.0.1:8121");
         assert_eq!(seeds[3].http, "127.0.0.1:22000");
         assert_eq!(seeds[3].socks, "127.0.0.1:22000");
+        assert_eq!(seeds[4].id, "static-lane-c");
+        assert_eq!(seeds[4].http, "127.0.0.1:8630");
+        assert_eq!(seeds[4].country, None);
     }
 
     #[test]

@@ -5,7 +5,79 @@
 //! are RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`); money is integer USD cents; token
 //! counts are raw integers.
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Control-plane tables. Applied by both [`crate::Store::open`] and
+/// [`crate::SqliteControlStore::open`] so a control-only process can create
+/// its own schema.
+pub const CONTROL_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS control_keys (
+    id          TEXT PRIMARY KEY,
+    key_hash    TEXT NOT NULL DEFAULT '',
+    record_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_keys_hash
+    ON control_keys(key_hash) WHERE key_hash <> '';
+
+CREATE TABLE IF NOT EXISTS control_quota (
+    key_id          TEXT    NOT NULL,
+    day             TEXT    NOT NULL,
+    requests        INTEGER NOT NULL DEFAULT 0,
+    tokens_used     INTEGER NOT NULL DEFAULT 0,
+    tokens_reserved INTEGER NOT NULL DEFAULT 0,
+    inflight        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (key_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS control_global (
+    day             TEXT PRIMARY KEY,
+    requests        INTEGER NOT NULL DEFAULT 0,
+    tokens_used     INTEGER NOT NULL DEFAULT 0,
+    tokens_reserved INTEGER NOT NULL DEFAULT 0,
+    inflight        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS control_reservations (
+    grant_id        TEXT PRIMARY KEY,
+    key_id          TEXT    NOT NULL,
+    day             TEXT    NOT NULL,
+    requests        INTEGER NOT NULL,
+    tokens_reserved INTEGER NOT NULL,
+    created_ms      INTEGER NOT NULL,
+    expires_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_control_reservations_expires
+    ON control_reservations(expires_ms);
+
+CREATE TABLE IF NOT EXISTS control_seq (
+    name  TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS control_idempotency (
+    scope        TEXT    NOT NULL,
+    idem_key     TEXT    NOT NULL,
+    request_hash TEXT    NOT NULL,
+    status       INTEGER NOT NULL,
+    content_type TEXT    NOT NULL,
+    response     BLOB    NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    expires_ms   INTEGER NOT NULL,
+    PRIMARY KEY (scope, idem_key)
+);
+CREATE INDEX IF NOT EXISTS idx_control_idempotency_expires
+    ON control_idempotency(expires_ms);
+
+CREATE TABLE IF NOT EXISTS control_breakers (
+    provider   TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS control_lockouts (
+    model      TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL
+);
+"#;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (

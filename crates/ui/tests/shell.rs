@@ -100,6 +100,21 @@ fn language_toggle_switches_both_ways() {
 }
 
 #[test]
+fn network_tab_renders_accounts_servers_and_pool() {
+    let mut h = harness();
+    h.get_by_label_contains("06  Сеть").click();
+    h.run();
+    assert!(h.query_by_label("Сеть").is_some(), "network heading");
+    assert!(h.query_by_label("acct-demo-1").is_some(), "account row");
+    assert!(h.query_by_label("us-1").is_some(), "server row");
+    assert!(h.query_by_label("b0").is_some(), "pool lane row");
+    let snap = h.state().pool_snapshot().expect("demo pool snapshot");
+    assert_eq!(snap.accounts.len(), 2);
+    assert_eq!(snap.servers.len(), 3);
+    assert_eq!(snap.pool.as_ref().expect("pool").backends.len(), 4);
+}
+
+#[test]
 fn rotate_action_updates_demo_snapshot() {
     let mut h = harness();
     h.get_by_label_contains("03  Пул / Egress").click();

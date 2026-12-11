@@ -219,6 +219,31 @@ pub fn retry_body_after_empty(body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Raise the output cap for the opencode free gate and never ship both
+/// `max_tokens` and `max_completion_tokens`: the gate answers 422 when both
+/// are present. Mirrors the Go gateway policy (compaction calls with a small
+/// cap were finishing with zero output once reasoning consumed it).
+pub fn normalize_gate_output_cap(body: &[u8], floor: u64) -> Vec<u8> {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(obj) = doc.as_object_mut() else {
+        return body.to_vec();
+    };
+    if let Some(cap) = obj.get("max_completion_tokens").and_then(Value::as_u64) {
+        if cap < floor {
+            obj.insert("max_completion_tokens".into(), Value::from(floor));
+        }
+        obj.remove("max_tokens");
+        return serde_json::to_vec(&doc).unwrap_or_else(|_| body.to_vec());
+    }
+    let cap = obj.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+    if cap < floor {
+        obj.insert("max_tokens".into(), Value::from(floor));
+    }
+    serde_json::to_vec(&doc).unwrap_or_else(|_| body.to_vec())
+}
+
 fn forced_answer_body(body: &[u8]) -> Vec<u8> {
     let Ok(mut doc) = serde_json::from_slice::<Value>(body) else {
         return body.to_vec();
@@ -366,5 +391,24 @@ mod tests {
         let call = br#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"1","function":{"name":"x","arguments":"{}"}}],"reasoning_content":"plan"},"finish_reason":"tool_calls"}]}"#;
         let v: Value = serde_json::from_slice(&fill_reasoning_as_answer(call)).unwrap();
         assert!(v["choices"][0]["message"]["content"].is_null());
+    }
+
+    #[test]
+    fn gate_output_cap_never_ships_both_fields() {
+        let both = br#"{"model":"m","max_tokens":100,"max_completion_tokens":200}"#;
+        let v: Value = serde_json::from_slice(&normalize_gate_output_cap(both, 32_000)).unwrap();
+        assert!(v.get("max_tokens").is_none());
+        assert_eq!(v["max_completion_tokens"], 32_000);
+        let small = br#"{"model":"m","max_tokens":16}"#;
+        let v: Value = serde_json::from_slice(&normalize_gate_output_cap(small, 32_000)).unwrap();
+        assert_eq!(v["max_tokens"], 32_000);
+        let absent = br#"{"model":"m","messages":[]}"#;
+        let v: Value = serde_json::from_slice(&normalize_gate_output_cap(absent, 32_000)).unwrap();
+        assert_eq!(v["max_tokens"], 32_000);
+        let big = br#"{"model":"m","max_completion_tokens":40000}"#;
+        let v: Value = serde_json::from_slice(&normalize_gate_output_cap(big, 32_000)).unwrap();
+        assert_eq!(v["max_completion_tokens"], 40_000);
+        let invalid = b"not json";
+        assert_eq!(normalize_gate_output_cap(invalid, 32_000), invalid);
     }
 }

@@ -9,7 +9,11 @@
 //!
 //! The live mihomo child driver plugs into the same trait later.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Everything a driver needs to start/probe one lane.
 #[derive(Clone, Debug)]
@@ -99,30 +103,51 @@ impl LaneDriver for MockDriver {
     }
 }
 
-/// Externally managed fronts. The front is assumed to be running when the
-/// process starts; the configured `public_ip` is the egress truth. Without a
-/// configured address the lane cannot be admitted (the Go pool also drops
-/// backends whose `public_ip` is empty), and it stays down with a clear error.
-#[derive(Debug, Default)]
-pub struct StaticDriver;
+/// Blocking egress probe run through a lane's own proxy front. Used by
+/// [`StaticDriver`]; tests inject their own function so the suite never
+/// touches the network.
+pub type StaticProbeFn = Arc<dyn Fn(&LaneRuntime) -> Result<ProbeInfo, String> + Send + Sync>;
+
+/// Externally managed fronts (mihomo listeners, VPN tunnels, static relay
+/// lines). Health is measured THROUGH the configured front, never inferred
+/// from a configured address: a front that is not serving must not stay `up`.
+/// A missing `public_ip` is not fatal — a successful probe discovers it.
+#[derive(Clone)]
+pub struct StaticDriver {
+    probe: StaticProbeFn,
+}
+
+impl std::fmt::Debug for StaticDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticDriver").finish_non_exhaustive()
+    }
+}
+
+impl Default for StaticDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl StaticDriver {
     pub fn new() -> Self {
-        Self
+        Self {
+            probe: Arc::new(probe_through_front),
+        }
+    }
+
+    /// Test seam: replace the network probe with a deterministic function.
+    pub fn with_probe(probe: StaticProbeFn) -> Self {
+        Self { probe }
     }
 
     fn info_for(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
-        match lane.public_ip.as_deref() {
-            Some(ip) if !ip.is_empty() => Ok(ProbeInfo {
-                public_ip: Some(ip.to_string()),
-                colo: None,
-                country: lane.country.clone(),
-                endpoint: None,
-            }),
-            _ => {
-                Err("static lane has no public_ip (probe not implemented in this milestone)".into())
-            }
-        }
+        (self.probe)(lane).map_err(|err| {
+            format!(
+                "static lane {} front {} probe failed: {err}",
+                lane.slot, lane.proxy
+            )
+        })
     }
 }
 
@@ -138,6 +163,197 @@ impl LaneDriver for StaticDriver {
     fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
         self.info_for(lane)
     }
+}
+
+/// Real egress probe: HTTP forward-proxy request when the lane has a distinct
+/// HTTP front, otherwise a SOCKS5 CONNECT through the lane's SOCKS front.
+/// Both paths go through the front the pool hands clients, so a dead or
+/// bypassing front cannot masquerade as a healthy egress.
+fn probe_through_front(lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+    let timeout = Duration::from_secs(5);
+    let http_addr = proxy_addr(&lane.proxy);
+    let socks_addr = lane.socks.trim();
+    let raw = if !http_addr.is_empty() && http_addr != socks_addr {
+        http_proxy_get(&http_addr, timeout)?
+    } else if !socks_addr.is_empty() {
+        socks_http_get(socks_addr, timeout)?
+    } else {
+        return Err("lane has neither an HTTP nor a SOCKS front".into());
+    };
+    parse_trace(&raw)
+}
+
+fn proxy_addr(proxy: &str) -> String {
+    let value = proxy.trim();
+    let value = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .unwrap_or(value);
+    value.trim_end_matches('/').to_string()
+}
+
+fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr}: {e}"))?
+        .collect();
+    let mut last = None;
+    for socket in addrs {
+        match TcpStream::connect_timeout(&socket, timeout) {
+            Ok(stream) => {
+                stream
+                    .set_read_timeout(Some(timeout))
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_write_timeout(Some(timeout))
+                    .map_err(|e| e.to_string())?;
+                stream.set_nodelay(true).ok();
+                return Ok(stream);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(format!(
+        "connect {addr}: {}",
+        last.map(|e| e.to_string())
+            .unwrap_or_else(|| "no address".into())
+    ))
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > 256 * 1024 {
+                    return Err("probe response too large".into());
+                }
+                if let Some(split) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&out[..split]);
+                    let mut lines = head.lines();
+                    let status = lines
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|code| code.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    if status != 200 {
+                        return Err(format!("front returned HTTP {status}"));
+                    }
+                    // Content-Length framing is what both CF trace and proxies
+                    // use; if absent, the read timeout terminates the body.
+                    let length = lines
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+                    if let Some(length) = length {
+                        while out.len() < split + 4 + length {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => out.extend_from_slice(&buf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        out.truncate((split + 4 + length).min(out.len()));
+                    }
+                    return Ok(out);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break
+            }
+            Err(e) => return Err(format!("read probe response: {e}")),
+        }
+    }
+    if out.is_empty() {
+        return Err("front returned no response".into());
+    }
+    Ok(out)
+}
+
+fn http_proxy_get(proxy: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut stream = connect_with_timeout(proxy, timeout)?;
+    let request = "GET http://www.cloudflare.com/cdn-cgi/trace HTTP/1.1\r\n\
+                   Host: www.cloudflare.com\r\n\
+                   User-Agent: wrouter-probe\r\n\
+                   Accept: */*\r\nConnection: close\r\n\r\n";
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("write probe request: {e}"))?;
+    read_http_response(&mut stream)
+}
+
+fn socks_http_get(proxy: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut stream = connect_with_timeout(proxy, timeout)?;
+    stream
+        .write_all(&[5, 1, 0])
+        .map_err(|e| format!("socks greeting: {e}"))?;
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|e| format!("socks greeting reply: {e}"))?;
+    if greeting != [5, 0] {
+        return Err(format!("socks front refused no-auth ({greeting:?})"));
+    }
+    let host = b"www.cloudflare.com";
+    let mut request = vec![5u8, 1, 0, 3, host.len() as u8];
+    request.extend_from_slice(host);
+    request.extend_from_slice(&80u16.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|e| format!("socks connect: {e}"))?;
+    let mut reply = [0u8; 10];
+    stream
+        .read_exact(&mut reply)
+        .map_err(|e| format!("socks connect reply: {e}"))?;
+    if reply[0] != 5 || reply[1] != 0 {
+        return Err(format!("socks front CONNECT failed: {}", reply[1]));
+    }
+    let get = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\n\
+               User-Agent: wrouter-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    stream
+        .write_all(get.as_bytes())
+        .map_err(|e| format!("write probe request: {e}"))?;
+    read_http_response(&mut stream)
+}
+
+fn parse_trace(raw: &[u8]) -> Result<ProbeInfo, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "incomplete HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("trace HTTP status {status}"));
+    }
+    let body = String::from_utf8_lossy(&raw[split + 4..]);
+    let mut info = ProbeInfo::default();
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "ip" => info.public_ip = Some(value.trim().to_string()),
+            "colo" => info.colo = Some(value.trim().to_string()),
+            "loc" => info.country = Some(value.trim().to_string()),
+            _ => {}
+        }
+    }
+    if info.public_ip.as_deref().unwrap_or("").is_empty() {
+        return Err("trace had no ip field".into());
+    }
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -169,10 +385,33 @@ mod tests {
     }
 
     #[test]
-    fn static_requires_public_ip() {
-        let driver = StaticDriver::new();
-        assert!(driver.start(&rt(None)).is_err());
-        let info = driver.start(&rt(Some("203.0.113.9"))).unwrap();
-        assert_eq!(info.public_ip.as_deref(), Some("203.0.113.9"));
+    fn static_probes_the_front_and_discovers_a_missing_ip() {
+        let driver = StaticDriver::with_probe(Arc::new(|_lane| {
+            Ok(ProbeInfo {
+                public_ip: Some("198.51.100.7".into()),
+                colo: Some("KIV".into()),
+                ..ProbeInfo::default()
+            })
+        }));
+        let info = driver.start(&rt(None)).unwrap();
+        assert_eq!(info.public_ip.as_deref(), Some("198.51.100.7"));
+    }
+
+    #[test]
+    fn static_probe_failure_marks_the_lane_down_with_reason() {
+        let driver = StaticDriver::with_probe(Arc::new(|_lane| Err("front refused".into())));
+        let err = driver.start(&rt(Some("203.0.113.9"))).unwrap_err();
+        assert!(err.contains("front refused"), "{err}");
+        assert!(err.contains("static lane 3"), "{err}");
+    }
+
+    #[test]
+    fn trace_body_parser_is_shared_by_http_and_socks_probes() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\nip=2a09:bac5:48f5:682::a6:f\ncolo=KIV\nloc=MD\n";
+        let info = parse_trace(raw).unwrap();
+        assert_eq!(info.public_ip.as_deref(), Some("2a09:bac5:48f5:682::a6:f"));
+        assert_eq!(info.colo.as_deref(), Some("KIV"));
+        assert_eq!(info.country.as_deref(), Some("MD"));
+        assert!(parse_trace(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").is_err());
     }
 }

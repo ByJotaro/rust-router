@@ -10,11 +10,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use rr_pool::driver::{LaneDriver, LaneRuntime, ProbeInfo};
+use rr_pool::driver::{LaneDriver, LaneRuntime, ProbeInfo, StaticDriver};
 use rr_warp::{EgressInfo, WarpDriver, WarpDriverConfig};
 
 pub struct WarpPoolDriver {
     inner: WarpDriver,
+    /// Go `pool.static` fronts are probed through the same proxy-front
+    /// contract, not mistaken for WARP lanes.
+    static_driver: StaticDriver,
     /// Last account bound to each slot. A redraw is stop+start in the pool
     /// manager, so without this the first free account is usually the old
     /// one and the same `/64` is handed straight back.
@@ -22,16 +25,50 @@ pub struct WarpPoolDriver {
 }
 
 impl WarpPoolDriver {
+    #[allow(dead_code)]
     pub fn new(accounts_dir: PathBuf) -> Result<Self, String> {
+        Self::with_endpoints(accounts_dir, Vec::new(), None)
+    }
+
+    /// Build the adapter with the configured endpoint selection. `preferred`
+    /// pins one endpoint; otherwise `endpoints` is used round-robin per slot
+    /// and as ordered fallbacks.
+    pub fn with_endpoints(
+        accounts_dir: PathBuf,
+        endpoints: Vec<String>,
+        preferred: Option<String>,
+    ) -> Result<Self, String> {
         let cfg = WarpDriverConfig {
             accounts_dir,
+            endpoint: preferred.filter(|value| !value.trim().is_empty()),
+            endpoints,
             ..WarpDriverConfig::default()
         };
         let inner = WarpDriver::new(cfg)?;
         Ok(Self {
             inner,
+            static_driver: StaticDriver::new(),
             last: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Resolve a pool lane's `account` field. The pool may carry either an
+    /// account id (`acct-…`) or an absolute identity directory; an id is
+    /// resolved under `accounts_dir`, and only a complete identity counts.
+    fn lane_account(&self, lane: &LaneRuntime) -> Option<PathBuf> {
+        let raw = lane.account.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return path.join("reg.json").is_file().then_some(path);
+        }
+        let joined = self.inner.config().accounts_dir.join(raw);
+        if joined.join("reg.json").is_file() {
+            return Some(joined);
+        }
+        path.join("reg.json").is_file().then_some(path)
     }
 }
 
@@ -78,6 +115,9 @@ impl LaneDriver for WarpPoolDriver {
     }
 
     fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+        if !lane.managed {
+            return self.static_driver.start(lane);
+        }
         let socks = parse_addr(&lane.socks, "lane SOCKS")?;
         let http = http_addr(lane)?;
         let avoid = self
@@ -85,11 +125,19 @@ impl LaneDriver for WarpPoolDriver {
             .lock()
             .ok()
             .and_then(|last| last.get(&lane.slot).cloned());
+        let pinned_account = self.lane_account(lane);
         let egress = driver_call(|| {
-            self.inner
-                .start_avoiding(lane.slot, socks, http, avoid.as_deref())
-                .map(info)
-                .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+            if let Some(account) = pinned_account {
+                self.inner
+                    .start_with_account(lane.slot, socks, http, account)
+                    .map(info)
+                    .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+            } else {
+                self.inner
+                    .start_avoiding(lane.slot, socks, http, avoid.as_deref())
+                    .map(info)
+                    .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+            }
         })?;
         if let Some(status) = self.inner.status(lane.slot) {
             if let Ok(mut last) = self.last.lock() {
@@ -100,6 +148,9 @@ impl LaneDriver for WarpPoolDriver {
     }
 
     fn probe(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
+        if !lane.managed {
+            return self.static_driver.probe(lane);
+        }
         driver_call(|| {
             self.inner
                 .probe(lane.slot)
@@ -109,6 +160,10 @@ impl LaneDriver for WarpPoolDriver {
     }
 
     fn stop(&self, lane: &LaneRuntime) {
+        if !lane.managed {
+            self.static_driver.stop(lane);
+            return;
+        }
         driver_call(|| self.inner.stop(lane.slot));
     }
 }
@@ -124,6 +179,41 @@ impl Drop for WarpPoolDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_account_pins_the_named_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "rr-wrouter-account-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let account = root.join("acct-7");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(account.join("reg.json"), "{}").unwrap();
+        let driver = WarpPoolDriver::new(root.clone()).unwrap();
+        let lane = LaneRuntime {
+            slot: 0,
+            id: "lane-0".into(),
+            socks: "127.0.0.1:29000".into(),
+            proxy: "http://127.0.0.1:29001".into(),
+            account: Some("acct-7".into()),
+            country: None,
+            public_ip: None,
+            generation: 1,
+            managed: true,
+        };
+        let pinned = driver.lane_account(&lane).expect("pinned account");
+        assert_eq!(pinned, account);
+        let missing = LaneRuntime {
+            account: Some("missing".into()),
+            ..lane
+        };
+        assert!(driver.lane_account(&missing).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn start_without_accounts_is_a_clear_error() {

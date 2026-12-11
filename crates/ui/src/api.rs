@@ -321,6 +321,8 @@ fn parse_action_body(status: u16, text: &str, action_name: &str) -> ApiResult<Ac
             return Ok(ActionResult {
                 ok: false,
                 message,
+                secret: String::new(),
+                key_id: String::new(),
                 supported: error.supported,
                 unavailable: Vec::new(),
             });
@@ -589,6 +591,15 @@ mod tests {
                 reqs: 2,
                 budget_cents: 3,
             },
+            UiAction::UpsertProvider {
+                name: "p".into(),
+                base_url: "https://example.test/v1".into(),
+                models: vec!["m".into()],
+                api_keys: vec![],
+                transport: "gate".into(),
+                proxy: None,
+            },
+            UiAction::DeleteProvider { name: "p".into() },
             UiAction::ClearLogs,
         ];
         let values = actions
@@ -601,7 +612,9 @@ mod tests {
         assert_eq!(values[3]["action"], "test_provider");
         assert_eq!(values[4]["action"], "revoke_key");
         assert_eq!(values[5]["action"], "set_key_quota");
-        assert_eq!(values[6]["action"], "clear_logs");
+        assert_eq!(values[6]["action"], "upsert_provider");
+        assert_eq!(values[7]["action"], "delete_provider");
+        assert_eq!(values[8]["action"], "clear_logs");
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod app;
 pub mod demo;
 pub mod i18n;
 pub mod model;
+pub mod pool_api;
 pub mod session;
 pub mod sparkline;
 pub mod theme;

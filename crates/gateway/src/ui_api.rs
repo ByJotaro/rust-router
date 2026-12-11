@@ -10,7 +10,7 @@
 //! * `GET  /api/v1/ui/events`  (SSE: `UiEvent` JSON in `data:` frames)
 //! * `POST /api/v1/ui/actions` (`UiAction` JSON -> `ActionResult` JSON)
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,15 +29,21 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
 use rr_common::LaneState;
+use rr_control::{BreakerState, NewKey, QuotaLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
 
+use crate::router::ProviderConfig;
 use crate::server::Gateway;
 
 pub const SNAPSHOT_PATH: &str = "/api/v1/ui/snapshot";
 pub const EVENTS_PATH: &str = "/api/v1/ui/events";
 pub const ACTIONS_PATH: &str = "/api/v1/ui/actions";
+
+/// Newest request-journal rows included in a snapshot. The panel renders the
+/// tail; the SSE stream carries live turns.
+const REQUEST_HISTORY_LIMIT: u32 = 200;
 
 // ---------------------------------------------------------------------------
 // Wire model (mirror of rr-ui::model; keep in sync)
@@ -52,6 +58,7 @@ pub struct PanelSnapshot {
     pub pool: PoolView,
     pub providers: Vec<ProviderView>,
     pub keys: Vec<KeyView>,
+    pub requests: Vec<RequestRow>,
     pub logs: Vec<LogEntry>,
     pub series: Vec<SeriesPoint>,
     pub settings: SettingsView,
@@ -140,6 +147,11 @@ pub struct ProviderView {
     pub requests: u64,
     pub errors: u64,
     pub latency_ms: u64,
+    pub breaker: String,
+    pub breaker_until_s: i64,
+    pub breaker_failures: u32,
+    pub last_err: String,
+    pub disabled_models: Vec<String>,
     pub keys: Vec<ProviderKeyView>,
 }
 
@@ -202,6 +214,81 @@ pub struct SeriesPoint {
     pub tokens: u64,
 }
 
+/// One gateway request as the panel's request log sees it (contract 3.2
+/// `request`, mirror of `rr_ui::model::RequestRow`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestRow {
+    pub id: i64,
+    /// ISO-8601 when the source has it; live frames carry `ts_ms` instead.
+    pub ts: String,
+    pub ts_ms: i64,
+    pub rid: String,
+    pub model: String,
+    pub requested_model: String,
+    pub provider: String,
+    pub lane_id: String,
+    pub public_ip: String,
+    pub duration_ms: u64,
+    pub prompt: u64,
+    pub completion: u64,
+    pub status: String,
+    pub http_status: u16,
+    pub error: String,
+    pub method: String,
+    pub path: String,
+}
+
+/// Daemon status frame (contract 3.3, mirror of `rr_ui::model::UiStatus`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiStatus {
+    pub daemon: String,
+    pub version: String,
+    pub uptime_s: u64,
+    pub gateway: String,
+    pub config: String,
+    pub hub_configured: bool,
+    pub hub_online: bool,
+    pub admin_configured: bool,
+    pub providers: usize,
+    pub models: usize,
+    pub keys: usize,
+    pub pool: Option<StatusPool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusPool {
+    pub enabled: bool,
+    pub backend: String,
+    pub api_url: String,
+    pub state: String,
+    pub epoch: u64,
+    pub up: usize,
+    pub total: usize,
+    pub unique_groups: usize,
+}
+
+/// Daily usage row changed (contract 3.2 `usage`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageEvent {
+    pub day: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_cents: u64,
+}
+
+/// Replay ring overflow (contract 0.6 `gap`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gap {
+    pub dropped_before: u64,
+    pub oldest: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsView {
@@ -220,7 +307,11 @@ pub enum UiEvent {
     Gateway(GatewayStats),
     Pool(PoolView),
     Provider(ProviderView),
+    Request(RequestRow),
     Log(LogEntry),
+    Status(UiStatus),
+    Usage(UsageEvent),
+    Gap(Gap),
     Notice(Notice),
 }
 
@@ -231,10 +322,175 @@ impl UiEvent {
             Self::Gateway(_) => "gateway",
             Self::Pool(_) => "pool",
             Self::Provider(_) => "provider",
+            Self::Request(_) => "request",
             Self::Log(_) => "log",
+            Self::Status(_) => "status",
+            Self::Usage(_) => "usage",
+            Self::Gap(_) => "gap",
             Self::Notice(_) => "notice",
         }
     }
+
+    /// The `data:` payload. Contract 3.2 names the bare wire object for the
+    /// status/request/usage/gap frames; the older frames keep the tagged
+    /// envelope the panel has always consumed.
+    fn payload(&self) -> String {
+        match self {
+            Self::Status(value) => serde_json::to_string(value),
+            Self::Request(value) => serde_json::to_string(value),
+            Self::Usage(value) => serde_json::to_string(value),
+            Self::Gap(value) => serde_json::to_string(value),
+            _ => serde_json::to_string(self),
+        }
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Replay ring capacity (contract 0.6: bounded, no unbounded memory).
+pub const EVENT_RING_CAP: usize = 512;
+
+/// One encoded SSE frame with its durable cursor.
+#[derive(Clone, Debug)]
+pub struct EventFrame {
+    pub id: u64,
+    pub name: &'static str,
+    pub data: String,
+}
+
+impl EventFrame {
+    fn new(id: u64, name: &'static str, data: String) -> Self {
+        Self { id, name, data }
+    }
+
+    fn from_event(id: u64, event: &UiEvent) -> Self {
+        Self::new(id, event.name(), event.payload())
+    }
+
+    /// `id` is the durable cursor; `data` is exactly one JSON object.
+    pub fn encode(&self) -> Bytes {
+        Bytes::from(format!(
+            "id: {}\nevent: {}\ndata: {}\n\n",
+            self.id, self.name, self.data
+        ))
+    }
+}
+
+struct EventRing {
+    next_id: u64,
+    ring: VecDeque<EventFrame>,
+}
+
+/// Monotonic SSE cursor + bounded replay ring + live fan-out.
+///
+/// Allocation, retention and `subscribe` all happen under one mutex, so a
+/// reconnecting client cannot miss a frame between the replay window and the
+/// live receiver.
+pub struct EventHub {
+    state: Mutex<EventRing>,
+    tx: broadcast::Sender<EventFrame>,
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(EVENT_RING_CAP);
+        Self {
+            state: Mutex::new(EventRing {
+                next_id: 0,
+                ring: VecDeque::with_capacity(EVENT_RING_CAP),
+            }),
+            tx,
+        }
+    }
+
+    /// Allocate the next id, retain the frame and fan it out live.
+    pub fn publish(&self, event: UiEvent) {
+        let mut state = lock(&self.state);
+        let frame = Self::append(&mut state, &event);
+        let _ = self.tx.send(frame);
+    }
+
+    fn append(state: &mut EventRing, event: &UiEvent) -> EventFrame {
+        state.next_id = state.next_id.saturating_add(1);
+        let frame = EventFrame::from_event(state.next_id, event);
+        if state.ring.len() >= EVENT_RING_CAP {
+            state.ring.pop_front();
+        }
+        state.ring.push_back(frame.clone());
+        frame
+    }
+
+    /// Frames to send on connect, in order: optional gap, replay after
+    /// `cursor`, then the per-connection initial frames. The live receiver is
+    /// subscribed inside the same lock, so ordering stays monotonic.
+    ///
+    /// A fresh connection (no cursor) starts with the current snapshot/status
+    /// and skips the retained backlog: the panel already loaded the snapshot
+    /// over HTTP, and replaying 512 old frames before it would delay every
+    /// first paint. Reconnects carry a cursor and get the missed frames.
+    pub fn connect(
+        &self,
+        cursor: u64,
+        initial: &[UiEvent],
+    ) -> (Vec<EventFrame>, broadcast::Receiver<EventFrame>) {
+        let mut state = lock(&self.state);
+        let mut out = Vec::new();
+        if cursor > 0 {
+            match state.ring.front().map(|frame| frame.id) {
+                Some(oldest) if cursor.saturating_add(1) < oldest => {
+                    // The gap frame's id is the newest evicted cursor: the
+                    // next replayed frame is `oldest`, so ids stay strictly
+                    // increasing and reconnecting with this id resumes cleanly.
+                    out.push(EventFrame::new(
+                        oldest.saturating_sub(1),
+                        "gap",
+                        serde_json::to_string(&Gap {
+                            dropped_before: cursor,
+                            oldest,
+                        })
+                        .unwrap_or_default(),
+                    ));
+                }
+                None if cursor < state.next_id => out.push(EventFrame::new(
+                    state.next_id,
+                    "gap",
+                    serde_json::to_string(&Gap {
+                        dropped_before: cursor,
+                        oldest: state.next_id.saturating_add(1),
+                    })
+                    .unwrap_or_default(),
+                )),
+                _ => {}
+            }
+            out.extend(state.ring.iter().filter(|frame| frame.id > cursor).cloned());
+        }
+        for event in initial {
+            out.push(Self::append(&mut state, event));
+        }
+        let rx = self.tx.subscribe();
+        (out, rx)
+    }
+
+    /// Oldest retained cursor (or the next id when the ring is empty).
+    pub fn oldest_id(&self) -> u64 {
+        let state = lock(&self.state);
+        state
+            .ring
+            .front()
+            .map(|frame| frame.id)
+            .unwrap_or_else(|| state.next_id.saturating_add(1))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatusGate {
+    last: Option<UiStatus>,
+    at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -262,6 +518,28 @@ pub enum UiAction {
         reqs: i64,
         budget_cents: i64,
     },
+    CreateKey {
+        name: String,
+        models: Vec<String>,
+        tokens_per_day: i64,
+        requests_per_day: i64,
+        no_log: bool,
+    },
+    UpsertProvider {
+        name: String,
+        base_url: String,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        api_keys: Vec<String>,
+        #[serde(default)]
+        transport: String,
+        #[serde(default)]
+        proxy: Option<String>,
+    },
+    DeleteProvider {
+        name: String,
+    },
     ClearLogs,
 }
 
@@ -274,6 +552,9 @@ impl UiAction {
             Self::TestProvider { .. } => "test_provider",
             Self::RevokeKey { .. } => "revoke_key",
             Self::SetKeyQuota { .. } => "set_key_quota",
+            Self::CreateKey { .. } => "create_key",
+            Self::UpsertProvider { .. } => "upsert_provider",
+            Self::DeleteProvider { .. } => "delete_provider",
             Self::ClearLogs => "clear_logs",
         }
     }
@@ -284,6 +565,10 @@ impl UiAction {
 pub struct ActionResult {
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub key_id: String,
 }
 
 impl ActionResult {
@@ -291,6 +576,8 @@ impl ActionResult {
         Self {
             ok: true,
             message: message.into(),
+            secret: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -298,6 +585,8 @@ impl ActionResult {
         Self {
             ok: false,
             message: message.into(),
+            secret: String::new(),
+            key_id: String::new(),
         }
     }
 }
@@ -540,38 +829,93 @@ async fn events(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(resp) = authorize(&gw, req.headers()) {
         return resp;
     }
-    let rx = gw.subscribe_events();
-    let initial = UiEvent::Snapshot(Box::new(gw.snapshot()));
+    let cursor = event_cursor(req.headers(), req.uri().query());
+    let status = gw.status();
+    gw.note_status(&status);
+    let initial = [
+        UiEvent::Snapshot(Box::new(gw.snapshot())),
+        UiEvent::Status(status),
+    ];
+    let (pending, rx) = gw.events.connect(cursor, &initial);
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(15),
         Duration::from_secs(15),
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let body = stream::unfold(
-        (rx, Some(initial), ticker),
-        |(mut rx, mut initial, mut ticker)| async move {
-            if let Some(event) = initial.take() {
-                return Some((
-                    Ok::<Bytes, std::io::Error>(sse_frame(&event)),
-                    (rx, initial, ticker),
-                ));
-            }
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        return Some((Ok(Bytes::from_static(b": keepalive\n\n")), (rx, initial, ticker)));
-                    }
-                    received = rx.recv() => match received {
-                        Ok(event) => {
-                            return Some((Ok(sse_frame(&event)), (rx, initial, ticker)));
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    },
-                }
-            }
-        },
+    let mut status_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
     );
+    status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let state = SseState {
+        gw: gw.clone(),
+        rx,
+        pending: pending.into(),
+        last_sent: 0,
+        closed: false,
+        ticker,
+        status_ticker,
+    };
+    let body = stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(frame) = st.pending.pop_front() {
+                st.last_sent = frame.id;
+                return Some((Ok::<Bytes, std::io::Error>(frame.encode()), st));
+            }
+            if st.closed {
+                return None;
+            }
+            tokio::select! {
+                _ = st.status_ticker.tick() => {
+                    // Coalesced status refresh: at most one status frame per
+                    // second, and none at all when nothing but uptime moved.
+                    st.gw.emit_status_if_changed();
+                }
+                _ = st.ticker.tick() => {
+                    // Proxy keepalive; it deliberately carries no cursor.
+                    return Some((Ok(Bytes::from_static(b": keepalive\n\n")), st));
+                }
+                received = st.rx.recv() => match received {
+                    Ok(frame) => {
+                        st.last_sent = frame.id;
+                        return Some((Ok(frame.encode()), st));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Drain what is still buffered so the gap cursor sits
+                        // below every frame we are about to send.
+                        let mut drained: VecDeque<EventFrame> = VecDeque::new();
+                        loop {
+                            match st.rx.try_recv() {
+                                Ok(frame) => drained.push_back(frame),
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    st.closed = true;
+                                    break;
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            }
+                        }
+                        let oldest = st.gw.events.oldest_id();
+                        let next = drained
+                            .front()
+                            .map(|frame| frame.id)
+                            .unwrap_or(oldest)
+                            .max(st.last_sent);
+                        let gap = Gap {
+                            dropped_before: st.last_sent,
+                            oldest,
+                        };
+                        st.pending = drained;
+                        st.last_sent = next.saturating_sub(1).max(st.last_sent);
+                        let data = serde_json::to_string(&gap).unwrap_or_default();
+                        let frame = EventFrame::new(st.last_sent, "gap", data);
+                        return Some((Ok(frame.encode()), st));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+            }
+        }
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/event-stream")
@@ -582,16 +926,46 @@ async fn events(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+struct SseState {
+    gw: Arc<Gateway>,
+    rx: broadcast::Receiver<EventFrame>,
+    pending: VecDeque<EventFrame>,
+    last_sent: u64,
+    closed: bool,
+    ticker: tokio::time::Interval,
+    status_ticker: tokio::time::Interval,
+}
+
+/// `since` query or `Last-Event-ID` header; the header wins when both parse
+/// (contract 0.6). Invalid/missing cursors start at the oldest retained event.
+fn event_cursor(headers: &HeaderMap, query: Option<&str>) -> u64 {
+    let header = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_cursor);
+    let query = query
+        .into_iter()
+        .flat_map(|raw| raw.split('&'))
+        .find_map(|pair| pair.strip_prefix("since="))
+        .and_then(parse_cursor);
+    header.or(query).unwrap_or(0)
+}
+
+fn parse_cursor(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
+}
+
 async fn actions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(resp) = authorize(&gw, req.headers()) {
         return resp;
     }
-    let body = match to_bytes(req.into_body(), usize::MAX).await {
+    const MAX_ACTION_BODY: usize = 1024 * 1024;
+    let body = match to_bytes(req.into_body(), MAX_ACTION_BODY).await {
         Ok(body) => body,
         Err(e) => {
             return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({"error": format!("failed to read action body: {e}")}),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({"error": format!("action body exceeds 1 MiB or could not be read: {e}")}),
             )
         }
     };
@@ -604,7 +978,8 @@ async fn actions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
                     "error": format!("invalid action: {e}"),
                     "supported": [
                         "rotate_pool", "redraw_pool", "reload_book", "test_provider",
-                        "revoke_key", "set_key_quota", "clear_logs"
+                        "revoke_key", "set_key_quota", "create_key", "upsert_provider",
+                        "delete_provider", "clear_logs"
                     ],
                 }),
             )
@@ -619,6 +994,7 @@ async fn actions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     } else if result.message.starts_with("unknown ")
         || result.message.contains(" unavailable:")
         || result.message.contains("not applied:")
+        || result.message.contains("not deleted:")
     {
         StatusCode::BAD_REQUEST
     } else {
@@ -671,11 +1047,6 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-fn sse_frame(event: &UiEvent) -> Bytes {
-    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
-    Bytes::from(format!("event: {}\ndata: {data}\n\n", event.name()))
-}
-
 // ---------------------------------------------------------------------------
 // Snapshot + actions (Gateway methods live here to keep server.rs focused)
 // ---------------------------------------------------------------------------
@@ -706,7 +1077,7 @@ impl Gateway {
             });
         }
         self.logs.push(entry.clone());
-        let _ = self.events.send(UiEvent::Log(entry));
+        self.events.publish(UiEvent::Log(entry));
     }
 
     /// Store-backed totals for the panel: persisted requests/tokens/cost,
@@ -725,7 +1096,150 @@ impl Gateway {
     }
 
     pub fn emit_stats(&self) {
-        let _ = self.events.send(UiEvent::Gateway(self.gateway_stats()));
+        self.events.publish(UiEvent::Gateway(self.gateway_stats()));
+    }
+
+    /// Contract 3.3 status. `pool` is `None` when the daemon has no pool
+    /// transport; nothing is invented for subsystems this build lacks.
+    pub fn status(&self) -> UiStatus {
+        let config = self.router.config();
+        let pool_state = lock(&self.pool_state);
+        let has_pool = self.pool.is_some() || !config.pool_static.is_empty();
+        let pool = has_pool.then(|| StatusPool {
+            enabled: true,
+            backend: if config.pool_url.is_some() {
+                "warp"
+            } else {
+                "static"
+            }
+            .to_string(),
+            api_url: config.pool_url.clone().unwrap_or_default(),
+            state: if pool_state.warning.is_some() {
+                "degraded"
+            } else if pool_state.view.total > 0 {
+                "ready"
+            } else {
+                "starting"
+            }
+            .to_string(),
+            epoch: 0,
+            up: pool_state.view.up,
+            total: pool_state.view.total,
+            unique_groups: pool_state.view.unique_groups,
+        });
+        UiStatus {
+            daemon: "arouter".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            uptime_s: self.started.elapsed().as_secs(),
+            gateway: config.listen.clone().unwrap_or_default(),
+            config: format!(
+                "{}/config.yaml",
+                self.data_root.trim_end_matches('/').trim_end_matches('\\')
+            ),
+            hub_configured: false,
+            hub_online: false,
+            admin_configured: self.admin_token.is_some(),
+            providers: self.router.provider_snapshots().len(),
+            models: self.router.models().len(),
+            keys: self.control.as_ref().map(|c| c.virtual_keys).unwrap_or(0) + self.api_keys.len(),
+            pool,
+        }
+    }
+
+    /// Status changes only: `uptime_s` ticks every second by definition and
+    /// must not churn the replay ring with a frame per second. Coalesced to at
+    /// most one status frame per second (contract 3.2).
+    pub fn emit_status_if_changed(&self) {
+        let status = self.status();
+        let mut signature = status.clone();
+        signature.uptime_s = 0;
+        let now = Instant::now();
+        {
+            let mut gate = lock(&self.status_gate);
+            if gate.last.as_ref() == Some(&signature) {
+                return;
+            }
+            if gate
+                .at
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+            {
+                return;
+            }
+            gate.last = Some(signature);
+            gate.at = Some(now);
+        }
+        self.events.publish(UiEvent::Status(status));
+    }
+
+    /// The per-connection status frame is the freshest thing the client has;
+    /// use it as the baseline only before anything has been announced. If a
+    /// change is already pending, the tickers must still publish it to the
+    /// other connected clients.
+    pub fn note_status(&self, status: &UiStatus) {
+        let mut signature = status.clone();
+        signature.uptime_s = 0;
+        let mut gate = lock(&self.status_gate);
+        if gate.last.is_none() {
+            gate.last = Some(signature);
+            gate.at = Some(Instant::now());
+        }
+    }
+
+    /// One completed gateway request: the `request` frame, then the daily
+    /// `usage` row the same write updated (only when a SQLite ledger is
+    /// configured -- a process-only ledger has no durable usage row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_turn_event(
+        &self,
+        id: &str,
+        requested_model: &str,
+        model: &str,
+        provider: &str,
+        path: &str,
+        http_status: u16,
+        duration: Duration,
+        usage: &crate::stream::Usage,
+        error: &str,
+    ) {
+        let ok = (200..300).contains(&http_status);
+        self.events.publish(UiEvent::Request(RequestRow {
+            // The durable row id is assigned inside the SQLite ledger and is
+            // not exposed here; the frame is emitted after the insert commits,
+            // before the panel's next snapshot read. 0 is not a fabricated id.
+            id: 0,
+            ts: String::new(),
+            ts_ms: now_ms(),
+            rid: id.to_string(),
+            model: if model.is_empty() {
+                requested_model.to_string()
+            } else {
+                model.to_string()
+            },
+            requested_model: requested_model.to_string(),
+            provider: provider.to_string(),
+            lane_id: String::new(),
+            public_ip: String::new(),
+            duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
+            prompt: usage.prompt_tokens.max(0) as u64,
+            completion: usage.completion_tokens.max(0) as u64,
+            status: if ok { "ok".into() } else { "error".into() },
+            http_status,
+            error: error.to_string(),
+            method: "POST".into(),
+            path: path.to_string(),
+        }));
+        if let Some(store) = &self.store {
+            if let Some(day) = store.usage_days(1).pop() {
+                self.events.publish(UiEvent::Usage(UsageEvent {
+                    day: day.day,
+                    requests: day.requests.max(0) as u64,
+                    prompt_tokens: day.prompt_tokens.max(0) as u64,
+                    completion_tokens: day.completion_tokens.max(0) as u64,
+                    cost_cents: day.cost_cents.max(0) as u64,
+                }));
+            }
+        }
+        self.emit_status_if_changed();
     }
 
     /// Refresh the cached pool snapshot and persist the lane rows. A failed
@@ -752,10 +1266,30 @@ impl Gateway {
                 state.configured = true;
             }
         }
+        self.emit_status_if_changed();
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
-        self.events.subscribe()
+    fn breaker_view(&self, provider: &str) -> (String, i64, u32, String) {
+        let Some(control) = &self.control else {
+            return ("closed".into(), 0, 0, String::new());
+        };
+        match control.store.breaker_load(provider) {
+            Ok(Some(state)) => {
+                let label = match state.state {
+                    BreakerState::Closed => "closed",
+                    BreakerState::Open => "open",
+                    BreakerState::HalfOpen => "half_open",
+                };
+                (
+                    label.into(),
+                    state.opened_until_ms.map(|ms| ms / 1000).unwrap_or(0),
+                    state.consecutive_failures,
+                    state.last_error,
+                )
+            }
+            Ok(None) => ("closed".into(), 0, 0, String::new()),
+            Err(e) => ("unknown".into(), 0, 0, e.to_string()),
+        }
     }
 
     pub fn snapshot(&self) -> PanelSnapshot {
@@ -771,6 +1305,24 @@ impl Gateway {
                     .collect()
             })
             .unwrap_or_default();
+        let mut request_history: Vec<RequestRow> = Vec::new();
+        let mut request_error: Option<String> = None;
+        if let Some(store) = &self.store {
+            match store.request_logs(REQUEST_HISTORY_LIMIT) {
+                Ok(rows) => request_history = rows.into_iter().map(request_row).collect(),
+                Err(e) => request_error = Some(e.to_string()),
+            }
+        } else {
+            request_error = Some("SQLite ledger is not configured".into());
+        }
+        let mut latest_error_by_provider: HashMap<String, String> = HashMap::new();
+        for row in &request_history {
+            if !row.error.is_empty() {
+                latest_error_by_provider
+                    .entry(row.provider.clone())
+                    .or_insert_with(|| row.error.clone());
+            }
+        }
         let providers = self
             .router
             .provider_snapshots()
@@ -794,11 +1346,25 @@ impl Gateway {
                 } else {
                     ProviderState::Ok
                 };
-                let cfg = config.providers.iter().find(|c| c.name == p.name);
-                let egress = match cfg {
+                let cfg = self.router.provider(&p.name);
+                let egress = match &cfg {
                     Some(c) if c.uses_gate() && c.proxy.is_some() => "gate:proxy",
                     Some(c) if c.uses_gate() => "gate:pool",
                     _ => "direct",
+                };
+                let disabled_models = cfg
+                    .as_ref()
+                    .map(|c| c.disabled_models.clone())
+                    .unwrap_or_default();
+                let (breaker, breaker_until_s, breaker_failures, breaker_last_err) =
+                    self.breaker_view(&p.name);
+                let last_err = if breaker_last_err.is_empty() {
+                    latest_error_by_provider
+                        .get(&p.name)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    breaker_last_err
                 };
                 ProviderView {
                     name: p.name,
@@ -812,6 +1378,11 @@ impl Gateway {
                     requests,
                     errors,
                     latency_ms: p.latency_ms,
+                    breaker,
+                    breaker_until_s,
+                    breaker_failures,
+                    last_err,
+                    disabled_models,
                     keys: p
                         .keys
                         .into_iter()
@@ -819,40 +1390,78 @@ impl Gateway {
                             id: k.id,
                             masked: k.masked,
                             enabled: k.enabled,
-                            requests: 0,
-                            errors: 0,
-                            last_used_ms: None,
+                            requests: k.requests,
+                            errors: k.errors,
+                            last_used_ms: k.last_used_ms,
                         })
                         .collect(),
                 }
             })
             .collect();
-        let revoked = lock(&self.revoked_keys);
-        let keys = self
-            .api_keys
-            .iter()
-            .enumerate()
-            .map(|(i, token)| KeyView {
-                name: format!("key-{}", i + 1),
-                masked: mask(token),
-                models: Vec::new(),
-                revoked: revoked.contains(token),
-                no_log: false,
-                quota_tokens: 0,
-                quota_reqs: 0,
-                budget_cents: 0,
-                usage_tokens: 0,
-                usage_reqs: 0,
-                usage_cents: 0,
-            })
-            .collect();
-        drop(revoked);
+        // The Keys screen shows virtual keys only. Static `admin_token`s are
+        // process configuration, have no quota/usage/revoke lifecycle, and
+        // must not masquerade as unlimited virtual keys in the panel.
+        let mut keys: Vec<KeyView> = Vec::new();
+        let mut keys_unavailable = self.control.is_none();
+        if let Some(control) = &self.control {
+            match control.store.key_list() {
+                Ok(records) => {
+                    for record in records {
+                        let snap = control.quota.snapshot(&record).ok();
+                        let hash = record.key_hash.as_str();
+                        let masked = if hash.len() >= 8 {
+                            format!("sk-rr-{}…{}", &hash[..4], &hash[hash.len() - 4..])
+                        } else {
+                            format!("sk-rr-{hash}")
+                        };
+                        keys.push(KeyView {
+                            name: record.name,
+                            masked,
+                            models: record.models,
+                            revoked: record.disabled,
+                            no_log: record.no_log,
+                            quota_tokens: record
+                                .quota
+                                .tokens_per_day
+                                .and_then(|v| i64::try_from(v).ok())
+                                .unwrap_or(0),
+                            quota_reqs: record
+                                .quota
+                                .requests_per_day
+                                .and_then(|v| i64::try_from(v).ok())
+                                .unwrap_or(0),
+                            budget_cents: 0,
+                            usage_tokens: snap
+                                .as_ref()
+                                .map(|s| s.tokens_used.saturating_add(s.tokens_reserved))
+                                .and_then(|v| i64::try_from(v).ok())
+                                .unwrap_or(0),
+                            usage_reqs: snap
+                                .as_ref()
+                                .and_then(|s| i64::try_from(s.requests).ok())
+                                .unwrap_or(0),
+                            usage_cents: 0,
+                        });
+                    }
+                }
+                Err(e) => {
+                    keys_unavailable = true;
+                    tracing::warn!(error = %e, "ui snapshot: virtual key list failed");
+                }
+            }
+        }
         let pool_state = lock(&self.pool_state);
         let pool = pool_state.view.clone();
         let mut unavailable = Vec::new();
         if self.store.is_none() {
             unavailable
                 .push("store: SQLite ledger is not configured; totals are process-only".into());
+        }
+        if keys_unavailable {
+            unavailable.push("keys: virtual-key control plane is not configured".into());
+        }
+        if let Some(error) = request_error {
+            unavailable.push(format!("requests: {error}"));
         }
         if !pool_state.configured {
             unavailable.push("pool: no pool API or static lanes configured".into());
@@ -861,9 +1470,12 @@ impl Gateway {
         }
         drop(pool_state);
         unavailable.push("book: no reloadable book store in this build".into());
-        unavailable.push("key_usage: per-key request/token accounting is not tracked".into());
-        unavailable.push("quota_enforcement: set_key_quota values are not enforced".into());
-        unavailable.push("cost: no price table configured".into());
+        if config.prices.is_empty() {
+            unavailable.push("cost: no price table configured".into());
+        }
+        if let Some(warning) = self.router.provider_warning() {
+            unavailable.push(warning);
+        }
         let mut series = self.metrics.series();
         if let Some(store) = &self.store {
             let days = store.usage_days(7);
@@ -890,6 +1502,7 @@ impl Gateway {
             pool,
             providers,
             keys,
+            requests: request_history,
             logs: self.logs.snapshot(200),
             series,
             settings: SettingsView {
@@ -941,13 +1554,49 @@ impl Gateway {
             }
             UiAction::TestProvider { name } => self.test_provider(&name).await,
             UiAction::RevokeKey { name } => self.revoke_key(&name),
-            UiAction::SetKeyQuota { name, .. } => ActionResult::err(format!(
-                "quota for {name} not applied: quota enforcement is not implemented in this build"
-            )),
+            UiAction::SetKeyQuota {
+                name,
+                tokens,
+                reqs,
+                budget_cents,
+            } => self.set_key_quota(&name, tokens, reqs, budget_cents),
+            UiAction::CreateKey {
+                name,
+                models,
+                tokens_per_day,
+                requests_per_day,
+                no_log,
+            } => self.create_key(&name, models, tokens_per_day, requests_per_day, no_log),
             UiAction::ClearLogs => {
                 self.logs.clear();
                 ActionResult::ok("log ring cleared")
             }
+            UiAction::UpsertProvider {
+                name,
+                base_url,
+                models,
+                api_keys,
+                transport,
+                proxy,
+            } => {
+                let provider = ProviderConfig {
+                    name,
+                    base_url,
+                    models,
+                    api_keys,
+                    transport,
+                    proxy,
+                    ..ProviderConfig::default()
+                };
+                match self.router.upsert_provider(provider) {
+                    Ok(()) => ActionResult::ok("provider saved and applied"),
+                    Err(e) => ActionResult::err(format!("provider not applied: {e}")),
+                }
+            }
+            UiAction::DeleteProvider { name } => match self.router.delete_provider(&name) {
+                Ok(()) => ActionResult::ok("provider deleted and applied"),
+                Err(e) => ActionResult::err(format!("provider not deleted: {e}")),
+            },
         };
         self.log(
             if result.ok {
@@ -959,32 +1608,101 @@ impl Gateway {
             format!("action result: {}", result.message),
         );
         self.emit_stats();
+        // Provider/key/pool actions are the status-changing surface: check the
+        // status once here instead of on every completed request.
+        self.emit_status_if_changed();
         result
     }
 
     fn revoke_key(&self, name: &str) -> ActionResult {
-        let index = name
-            .strip_prefix("key-")
-            .and_then(|s| s.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1));
-        let Some(index) = index else {
-            return ActionResult::err(format!("unknown key {name:?}; keys are named key-1..key-N"));
+        if let Some(control) = &self.control {
+            if let Ok(records) = control.store.key_list() {
+                if let Some(mut record) = records.into_iter().find(|r| r.name == name) {
+                    record.disabled = true;
+                    return match control.store.key_put(record) {
+                        Ok(()) => ActionResult::ok(format!("{name} revoked")),
+                        Err(e) => ActionResult::err(format!("{name} revoke failed: {e}")),
+                    };
+                }
+            }
+        }
+        ActionResult::err(format!(
+            "unknown virtual key {name:?}; static admin tokens have no revoke lifecycle"
+        ))
+    }
+
+    fn set_key_quota(&self, name: &str, tokens: i64, reqs: i64, budget_cents: i64) -> ActionResult {
+        if budget_cents > 0 {
+            return ActionResult::err(
+                "cost budget is not enforced by this gateway; omit budget_cents",
+            );
+        }
+        let Some(control) = &self.control else {
+            return ActionResult::err("quota unavailable: control plane is disabled");
         };
-        let Some(token) = self.api_keys.get(index) else {
-            return ActionResult::err(format!("unknown key {name:?}"));
+        let records = match control.store.key_list() {
+            Ok(records) => records,
+            Err(e) => return ActionResult::err(format!("key list failed: {e}")),
         };
-        lock(&self.revoked_keys).insert(token.clone());
-        ActionResult::ok(format!("{name} revoked"))
+        let Some(mut record) = records.into_iter().find(|r| r.name == name) else {
+            return ActionResult::err(format!("unknown virtual key {name:?}"));
+        };
+        record.quota = QuotaLimits {
+            requests_per_day: (reqs > 0).then_some(reqs as u64),
+            tokens_per_day: (tokens > 0).then_some(tokens as u64),
+            max_concurrency: record.quota.max_concurrency,
+        };
+        match control.store.key_put(record) {
+            Ok(()) => ActionResult::ok(format!("quota for {name} applied")),
+            Err(e) => ActionResult::err(format!("quota for {name} not applied: {e}")),
+        }
+    }
+
+    fn create_key(
+        &self,
+        name: &str,
+        models: Vec<String>,
+        tokens_per_day: i64,
+        requests_per_day: i64,
+        no_log: bool,
+    ) -> ActionResult {
+        let Some(control) = &self.control else {
+            return ActionResult::err("key creation unavailable: control plane is disabled");
+        };
+        if name.trim().is_empty() {
+            return ActionResult::err("key name is required");
+        }
+        let spec = NewKey {
+            name: name.trim().to_owned(),
+            models: models
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect(),
+            quota: QuotaLimits {
+                requests_per_day: (requests_per_day > 0).then_some(requests_per_day as u64),
+                tokens_per_day: (tokens_per_day > 0).then_some(tokens_per_day as u64),
+                max_concurrency: None,
+            },
+            no_log,
+            ..NewKey::default()
+        };
+        match control.keys.issue(spec) {
+            Ok(issued) => ActionResult {
+                ok: true,
+                message: format!(
+                    "key {} created; copy the secret now, it is not stored",
+                    issued.record.id
+                ),
+                secret: issued.secret,
+                key_id: issued.record.id.as_str().to_owned(),
+            },
+            Err(e) => ActionResult::err(format!("key creation failed: {e}")),
+        }
     }
 
     async fn test_provider(&self, name: &str) -> ActionResult {
-        let Some(provider) = self
-            .router
-            .config()
-            .providers
-            .iter()
-            .find(|p| p.name == name)
-        else {
+        let Some(provider) = self.router.provider(name) else {
             return ActionResult::err(format!("unknown provider {name:?}"));
         };
         let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
@@ -1013,6 +1731,28 @@ impl Gateway {
             Ok(Err(e)) => ActionResult::err(format!("{name}: transport error: {e}")),
             Err(_) => ActionResult::err(format!("{name}: probe timed out after 10s")),
         }
+    }
+}
+
+fn request_row(row: rr_store::RequestRow) -> RequestRow {
+    RequestRow {
+        id: row.id,
+        ts_ms: rr_store::clock::unix_ms_from_ts(&row.ts).unwrap_or(0),
+        ts: row.ts,
+        rid: row.rid,
+        model: row.model,
+        requested_model: row.requested_model,
+        provider: row.provider,
+        lane_id: row.lane_id,
+        public_ip: row.public_ip,
+        duration_ms: row.duration_ms.max(0) as u64,
+        prompt: row.prompt_tokens.max(0) as u64,
+        completion: row.completion_tokens.max(0) as u64,
+        status: row.status,
+        http_status: u16::try_from(row.http_status).unwrap_or(0),
+        error: row.error,
+        method: row.method,
+        path: row.path,
     }
 }
 
@@ -1097,5 +1837,91 @@ mod tests {
         assert!(err.contains("unknown variant"), "{err}");
         assert!(err.contains("rotate_pool"), "{err}");
         assert!(err.contains("clear_logs"), "{err}");
+    }
+    #[test]
+    fn snapshot_lists_only_virtual_keys_and_static_tokens_are_not_revocable() {
+        use crate::router::{Config, VirtualKeyConfig};
+
+        let cfg = Config {
+            api_keys: vec!["static-admin-secret".into()],
+            virtual_keys: vec![VirtualKeyConfig {
+                name: "client-a".into(),
+                secret: "sk-rr-virtual-secret".into(),
+                models: Vec::new(),
+                requests_per_day: Some(100),
+                tokens_per_day: Some(10_000),
+                max_concurrency: None,
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let snapshot = gateway.snapshot();
+        assert_eq!(snapshot.keys.len(), 1, "{:?}", snapshot.keys);
+        assert_eq!(snapshot.keys[0].name, "client-a");
+        assert!(
+            !snapshot.keys.iter().any(|key| key.name.starts_with("key-")),
+            "static admin tokens must not masquerade as virtual keys"
+        );
+
+        let refused = gateway.revoke_key("key-1");
+        assert!(!refused.ok);
+        assert!(refused.message.contains("unknown virtual key"));
+
+        let budget = gateway.set_key_quota("client-a", 10, 10, 1);
+        assert!(
+            !budget.ok,
+            "an unenforced budget must be rejected, not ignored"
+        );
+        assert!(budget.message.contains("not enforced"));
+        let quota = gateway.set_key_quota("client-a", 20, 3, 0);
+        assert!(quota.ok, "{quota:?}");
+        let snapshot = gateway.snapshot();
+        assert_eq!(snapshot.keys[0].quota_tokens, 20);
+        assert_eq!(snapshot.keys[0].quota_reqs, 3);
+    }
+    #[test]
+    fn provider_snapshot_reports_the_live_breaker_and_disabled_models() {
+        use crate::router::{Config, ProviderConfig};
+
+        let cfg = Config {
+            providers: vec![ProviderConfig {
+                name: "p".into(),
+                base_url: "https://example.com/v1".into(),
+                models: vec!["m".into()],
+                disabled_models: vec!["hidden".into()],
+                ..ProviderConfig::default()
+            }],
+            virtual_keys: vec![crate::router::VirtualKeyConfig {
+                name: "client".into(),
+                secret: "sk-rr-control".into(),
+                models: Vec::new(),
+                requests_per_day: None,
+                tokens_per_day: None,
+                max_concurrency: None,
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let control = gateway.control.as_ref().expect("control plane");
+        control
+            .store
+            .breaker_save(&rr_control::BreakerSnapshot {
+                provider: "p".into(),
+                state: BreakerState::Open,
+                failures: 5,
+                successes: 0,
+                consecutive_failures: 4,
+                opened_until_ms: Some(1_800_000_000_000),
+                last_error: "upstream 503".into(),
+                updated_ms: 0,
+            })
+            .unwrap();
+        let snapshot = gateway.snapshot();
+        let provider = &snapshot.providers[0];
+        assert_eq!(provider.breaker, "open");
+        assert_eq!(provider.breaker_until_s, 1_800_000_000);
+        assert_eq!(provider.breaker_failures, 4);
+        assert_eq!(provider.last_err, "upstream 503");
+        assert_eq!(provider.disabled_models, vec!["hidden".to_owned()]);
     }
 }

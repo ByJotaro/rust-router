@@ -15,13 +15,14 @@ use eframe::egui::{
 use rr_common::LaneState;
 
 use crate::api::{ApiError, ApiMode, EventStream, UiApi};
-use crate::demo::DemoApi;
+use crate::demo::{DemoApi, DemoPoolApi};
 use crate::i18n::{tr, Lang};
 use crate::model::{
     compact_int, format_age, format_clock_ms, money, ActionResult, KeyState, KeyView, LevelFilter,
-    LogEntry, LogLevel, PanelSnapshot, ProviderState, ProviderView, RequestRow, UiAction, UiEvent,
-    UiStatus, UsageEvent,
+    LogEntry, LogLevel, PanelSnapshot, PoolSectionError, PoolSnapshot, ProviderState, ProviderView,
+    RequestRow, UiAction, UiEvent, UiStatus, UsageEvent,
 };
+use crate::pool_api::{PoolAction, PoolApi, PoolConnectionState, PoolMsg, PoolSession};
 use crate::session::{ConnectionState, LiveMsg, RemoteSession};
 use crate::sparkline::Sparkline;
 use crate::theme::{self, Palette, CORNER, PALETTE};
@@ -35,15 +36,17 @@ pub enum Screen {
     Pool,
     Logs,
     Settings,
+    Network,
     ProviderDetail,
 }
 
-const TABS: [(Screen, &str, &str, &str); 5] = [
+const TABS: [(Screen, &str, &str, &str); 6] = [
     (Screen::Home, "01", "Главная", "Home"),
     (Screen::Keys, "02", "Ключи", "Keys"),
     (Screen::Pool, "03", "Пул / Egress", "Pool / Egress"),
     (Screen::Logs, "04", "Журналы", "Logs"),
     (Screen::Settings, "05", "Настройки", "Settings"),
+    (Screen::Network, "06", "Сеть", "Network"),
 ];
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,147 @@ struct StatusMsg {
     ok: bool,
 }
 
+enum PoolBackend {
+    /// In-process deterministic double (`--demo`, tests).
+    Local(Arc<dyn PoolApi>),
+    /// Real wrouter v1 HTTP API on a background thread.
+    Remote(PoolSession),
+    /// No pool API attached yet; the screen explains the missing flag.
+    None,
+}
+
+/// Network-tab state. All HTTP work happens in [`PoolSession`]; this struct
+/// only holds the last snapshot, form fields and arm/confirm state.
+struct PoolUi {
+    backend: PoolBackend,
+    snap: Option<PoolSnapshot>,
+    conn: PoolConnectionState,
+    conn_detail: String,
+    error: Option<String>,
+    action_status: Option<StatusMsg>,
+    busy: Option<&'static str>,
+    last_refresh: Instant,
+    create_count: u32,
+    create_delay_s: u32,
+    rotate_mode: String,
+    rotate_interval_s: u32,
+    rotate_touched: bool,
+    scan_timeout_ms: u32,
+    scan_ipv4: bool,
+    connect_server: String,
+    armed_delete: Option<String>,
+    armed_rotate: bool,
+}
+
+impl Default for PoolUi {
+    fn default() -> Self {
+        Self {
+            backend: PoolBackend::None,
+            snap: None,
+            conn: PoolConnectionState::Stopped,
+            conn_detail: String::new(),
+            error: None,
+            action_status: None,
+            busy: None,
+            last_refresh: Instant::now(),
+            create_count: 1,
+            create_delay_s: 0,
+            rotate_mode: "manual".to_owned(),
+            rotate_interval_s: 300,
+            rotate_touched: false,
+            scan_timeout_ms: 3_000,
+            scan_ipv4: true,
+            connect_server: String::new(),
+            armed_delete: None,
+            armed_rotate: false,
+        }
+    }
+}
+
+impl PoolUi {
+    fn local(api: Arc<dyn PoolApi>) -> Self {
+        let snapshot = api.snapshot();
+        let mut ui = Self {
+            backend: PoolBackend::Local(api),
+            ..Self::default()
+        };
+        ui.apply_snapshot(snapshot);
+        ui
+    }
+
+    fn remote(session: PoolSession) -> Self {
+        Self {
+            backend: PoolBackend::Remote(session),
+            conn: PoolConnectionState::Connecting,
+            busy: Some("pool snapshot"),
+            ..Self::default()
+        }
+    }
+
+    fn mode(&self) -> ApiMode {
+        match &self.backend {
+            PoolBackend::Local(api) => api.mode(),
+            PoolBackend::Remote(_) => ApiMode::Live,
+            PoolBackend::None => ApiMode::Live,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        match &self.backend {
+            PoolBackend::Local(api) => api.endpoint(),
+            PoolBackend::Remote(session) => session.endpoint(),
+            PoolBackend::None => String::new(),
+        }
+    }
+
+    fn token_configured(&self) -> bool {
+        match &self.backend {
+            PoolBackend::Local(api) => api.token_configured(),
+            PoolBackend::Remote(session) => session.token_configured(),
+            PoolBackend::None => false,
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: PoolSnapshot) {
+        self.conn = if snapshot.all_failed() {
+            PoolConnectionState::Unavailable
+        } else if snapshot.section_errors().is_empty() {
+            PoolConnectionState::Connected
+        } else {
+            PoolConnectionState::Partial
+        };
+        self.conn_detail = snapshot
+            .first_error()
+            .map(PoolSectionError::render)
+            .unwrap_or_default();
+        if self.conn.connected() {
+            self.error = None;
+        }
+        if !self.rotate_touched {
+            if let Some(status) = &snapshot.status {
+                if !status.rotate_mode.is_empty() {
+                    self.rotate_mode = status.rotate_mode.clone();
+                }
+                if status.rotate_interval_s > 0 {
+                    self.rotate_interval_s = status.rotate_interval_s as u32;
+                }
+            }
+        }
+        if self.connect_server.is_empty() {
+            if let Some(server) = snapshot
+                .servers
+                .iter()
+                .find(|endpoint| endpoint.up())
+                .or_else(|| snapshot.servers.first())
+            {
+                self.connect_server = server.addr.clone();
+            }
+        }
+        self.snap = Some(snapshot);
+        self.last_refresh = Instant::now();
+    }
+}
+
 enum Backend {
     /// Deterministic in-process mock, only via `--mock`/tests.
     Local(Arc<dyn UiApi>),
@@ -79,7 +223,26 @@ struct QuotaEdit {
     name: String,
     tokens: i64,
     reqs: i64,
-    budget_cents: i64,
+}
+
+struct KeyCreate {
+    name: String,
+    models: String,
+    tokens_per_day: i64,
+    requests_per_day: i64,
+    no_log: bool,
+}
+
+/// Inline editor for an existing provider. Keys are never sent: the gateway
+/// keeps the stored key set when `api_keys` is empty (see router upsert).
+#[derive(Clone)]
+struct ProviderEdit {
+    name: String,
+    base_url: String,
+    models: String,
+    transport: String,
+    proxy: String,
+    confirm_delete: bool,
 }
 
 struct SparkCache {
@@ -189,6 +352,10 @@ pub struct PanelApp {
     status_view: Option<UiStatus>,
     last_usage: Option<UsageEvent>,
     quota_edit: Option<QuotaEdit>,
+    key_create: Option<KeyCreate>,
+    provider_edit: Option<ProviderEdit>,
+    created_secret: Option<(String, String)>,
+    pool: PoolUi,
 }
 
 impl PanelApp {
@@ -286,12 +453,41 @@ impl PanelApp {
             status_view: None,
             last_usage: None,
             quota_edit: None,
+            key_create: None,
+            provider_edit: None,
+            created_secret: None,
+            pool: PoolUi::default(),
         }
     }
 
     /// Deterministic mock-backed shell for `panel --mock`, tests and screenshots.
+    /// The Network tab uses the deterministic wrouter double.
     pub fn demo() -> Self {
-        Self::with_api(Arc::new(DemoApi::new(7)))
+        let mut app = Self::with_api(Arc::new(DemoApi::new(7)));
+        app.attach_pool_api(Arc::new(DemoPoolApi::new()));
+        app
+    }
+
+    /// Attach an in-process pool API (demo/tests). Real use goes through
+    /// [`Self::attach_live_pool`].
+    pub fn attach_pool_api(&mut self, api: Arc<dyn PoolApi>) {
+        self.pool = PoolUi::local(api);
+    }
+
+    /// Attach the real wrouter v1 API. All HTTP calls run on `rr-ui-pool`.
+    pub fn attach_live_pool(&mut self, base: impl Into<String>, token: impl Into<String>) {
+        let base = base.into();
+        let token = token.into();
+        match PoolSession::spawn(base.clone(), token) {
+            Ok(session) => self.pool = PoolUi::remote(session),
+            Err(err) => {
+                let mut pool = PoolUi::default();
+                pool.conn = PoolConnectionState::Stopped;
+                pool.conn_detail = err.clone();
+                pool.error = Some(format!("pool IO thread: {err} ({base})"));
+                self.pool = pool;
+            }
+        }
     }
 
     fn local_api(&self) -> Option<Arc<dyn UiApi>> {
@@ -343,6 +539,37 @@ impl PanelApp {
 
     pub fn connection(&self) -> Option<ConnectionState> {
         self.conn
+    }
+
+    pub fn pool_connection(&self) -> PoolConnectionState {
+        self.pool.conn
+    }
+
+    pub fn pool_mode(&self) -> ApiMode {
+        self.pool.mode()
+    }
+
+    pub fn pool_endpoint(&self) -> String {
+        self.pool.endpoint()
+    }
+
+    pub fn pool_token_configured(&self) -> bool {
+        self.pool.token_configured()
+    }
+
+    pub fn pool_snapshot(&self) -> Option<&PoolSnapshot> {
+        self.pool.snap.as_ref()
+    }
+
+    pub fn pool_error(&self) -> Option<&str> {
+        self.pool.error.as_deref()
+    }
+
+    /// Drain background pool messages without drawing a frame. Used by the
+    /// headless CLI so its printed connection state reflects a completed
+    /// refresh, and by callers that own their own repaint loop.
+    pub fn poll_background(&mut self) {
+        self.poll_pool();
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -445,9 +672,10 @@ impl PanelApp {
             match result {
                 Ok(res) => {
                     self.status = Some(StatusMsg {
-                        text: res.message,
+                        text: res.message.clone(),
                         ok: res.ok,
                     });
+                    self.capture_secret(&res);
                     if res.ok {
                         self.refresh_snapshot_sync();
                     }
@@ -476,6 +704,7 @@ impl PanelApp {
                 }
                 TaskDone::Action(action, Ok(res)) => {
                     self.status = Some(self.action_status(action.name(), &res));
+                    self.capture_secret(&res);
                     if res.ok {
                         self.refresh_snapshot_sync();
                     }
@@ -528,6 +757,7 @@ impl PanelApp {
                 LiveMsg::ActionDone(action, Ok(result)) => {
                     self.busy = None;
                     self.status = Some(self.action_status(action.name(), &result));
+                    self.capture_secret(&result);
                 }
                 LiveMsg::ActionDone(action, Err(err)) => {
                     self.busy = None;
@@ -563,6 +793,118 @@ impl PanelApp {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn poll_pool(&mut self) {
+        let mut pending = Vec::new();
+        if let PoolBackend::Remote(session) = &self.pool.backend {
+            while let Some(message) = session.try_recv() {
+                pending.push(message);
+            }
+        }
+        for message in pending {
+            match message {
+                PoolMsg::Snapshot(snapshot) => {
+                    self.pool.busy = None;
+                    self.pool.apply_snapshot(*snapshot);
+                }
+                PoolMsg::ActionDone(action, Ok(text)) => {
+                    self.pool.busy = None;
+                    self.pool.action_status = Some(StatusMsg {
+                        text: format!("{}: {text}", action.name()),
+                        ok: true,
+                    });
+                    self.pool.error = None;
+                }
+                PoolMsg::ActionDone(action, Err(err)) => {
+                    self.pool.busy = None;
+                    self.pool.error = Some(err.to_string());
+                    self.pool.action_status = Some(StatusMsg {
+                        text: format!("{}: {err}", action.name()),
+                        ok: false,
+                    });
+                }
+                PoolMsg::Connection(state, detail) => {
+                    self.pool.conn = state;
+                    self.pool.conn_detail = detail;
+                }
+            }
+        }
+    }
+
+    fn refresh_pool(&mut self) {
+        if let PoolBackend::Local(api) = &self.pool.backend {
+            let api = Arc::clone(api);
+            let snapshot = api.snapshot();
+            self.pool.apply_snapshot(snapshot);
+            return;
+        }
+        let requested = if let PoolBackend::Remote(session) = &self.pool.backend {
+            session.request_refresh()
+        } else {
+            false
+        };
+        match &self.pool.backend {
+            PoolBackend::None => {
+                self.pool.error =
+                    Some("pool API is not configured: use --pool-api/RR_POOL_URL".to_owned());
+            }
+            PoolBackend::Remote(_) if requested && self.pool.busy.is_none() => {
+                self.pool.busy = Some("pool snapshot");
+            }
+            PoolBackend::Remote(_) if !requested => {
+                self.pool.error = Some("pool API session stopped".to_owned());
+                self.pool.conn = PoolConnectionState::Stopped;
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_pool(&mut self, action: PoolAction) {
+        if let PoolBackend::Local(api) = &self.pool.backend {
+            let api = Arc::clone(api);
+            match api.action(&action) {
+                Ok(text) => {
+                    self.pool.action_status = Some(StatusMsg {
+                        text: format!("{}: {text}", action.name()),
+                        ok: true,
+                    });
+                    self.pool.error = None;
+                }
+                Err(err) => {
+                    self.pool.error = Some(err.to_string());
+                    self.pool.action_status = Some(StatusMsg {
+                        text: format!("{}: {err}", action.name()),
+                        ok: false,
+                    });
+                }
+            }
+            let snapshot = api.snapshot();
+            self.pool.apply_snapshot(snapshot);
+            return;
+        }
+        let dispatched = if let PoolBackend::Remote(session) = &self.pool.backend {
+            session.dispatch(action.clone())
+        } else {
+            false
+        };
+        if dispatched {
+            self.pool.busy = Some(action.name());
+            self.pool.error = None;
+            self.pool.action_status = None;
+        } else {
+            self.pool.error = Some(if matches!(&self.pool.backend, PoolBackend::None) {
+                "pool API is not configured: use --pool-api/RR_POOL_URL".to_owned()
+            } else {
+                "pool API session stopped".to_owned()
+            });
+        }
+    }
+
+    fn capture_secret(&mut self, result: &ActionResult) {
+        if !result.secret.is_empty() {
+            self.created_secret = Some((result.key_id.clone(), result.secret.clone()));
+        }
     }
 
     fn action_status(&self, action_name: &str, result: &ActionResult) -> StatusMsg {
@@ -900,12 +1242,19 @@ impl PanelApp {
         self.poll_tasks();
         self.poll_events();
         self.poll_remote(&ctx);
+        self.poll_pool();
 
         if self.auto_refresh
             && self.busy.is_none()
             && self.last_refresh.elapsed() >= Duration::from_secs(self.prefs.refresh_s.max(1))
         {
             self.spawn(Task::Snapshot);
+        }
+        if !matches!(&self.pool.backend, PoolBackend::None)
+            && self.pool.busy.is_none()
+            && self.pool.last_refresh.elapsed() >= Duration::from_secs(3)
+        {
+            self.refresh_pool();
         }
         if matches!(self.backend, Backend::Remote(_)) {
             // Keep connection age/retry indicators live even when no events
@@ -937,6 +1286,7 @@ impl PanelApp {
                             Screen::Pool => self.pool(ui),
                             Screen::Logs => {}
                             Screen::Settings => self.settings(ui),
+                            Screen::Network => self.network(ui),
                             Screen::ProviderDetail => self.provider_detail(ui),
                         });
                 }
@@ -1248,6 +1598,7 @@ impl PanelApp {
         let lang = self.prefs.lang;
         let mut pending: Option<UiAction> = None;
         let mut open_quota: Option<KeyView> = None;
+        let mut open_create = false;
         if self.snap.is_none() {
             self.empty_state(ui, lang);
             return;
@@ -1268,6 +1619,19 @@ impl PanelApp {
                 ),
             );
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(tr(lang, "Новый ключ", "New key"))
+                    .on_hover_text(tr(
+                        lang,
+                        "выдать виртуальный ключ с квотой",
+                        "issue a virtual key with a quota",
+                    ))
+                    .clicked()
+                {
+                    open_create = true;
+                }
+            });
             if let Some(reason) = usage_reason {
                 ui.label(
                     RichText::new(truncate_text(reason, 180))
@@ -1345,14 +1709,14 @@ impl PanelApp {
                     ui,
                     &p,
                     tr(lang, "Виртуальные ключи", "Virtual keys"),
-                    tr(lang, "квоты и лимиты бюджета", "quota and budget limits"),
+                    tr(lang, "суточные квоты ключа", "per-day key quotas"),
                 );
                 ScrollArea::horizontal()
                     .id_salt("keys-scroll")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         egui::Grid::new("keys-grid")
-                            .num_columns(8)
+                            .num_columns(7)
                             .spacing([12.0, 7.0])
                             .striped(true)
                             .show(ui, |ui| {
@@ -1365,7 +1729,6 @@ impl PanelApp {
                                         tr(lang, "Модели", "Models"),
                                         tr(lang, "Токены", "Tokens"),
                                         tr(lang, "Запросы", "Reqs"),
-                                        tr(lang, "Бюджет", "Budget"),
                                         tr(lang, "Статус", "State"),
                                         "",
                                     ],
@@ -1416,31 +1779,8 @@ impl PanelApp {
                                             );
                                             bar(ui, &p, key.req_frac(), p.info, 90.0);
                                         });
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} / {}",
-                                                    money(key.usage_cents.max(0) as u64),
-                                                    if key.budget_cents > 0 {
-                                                        money(key.budget_cents as u64)
-                                                    } else {
-                                                        "∞".to_owned()
-                                                    }
-                                                ))
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(p.text),
-                                            );
-                                            bar(
-                                                ui,
-                                                &p,
-                                                key.budget_frac(),
-                                                budget_color(&p, key),
-                                                90.0,
-                                            );
-                                        });
                                     } else {
-                                        for _ in 0..3 {
+                                        for _ in 0..2 {
                                             ui.label(
                                                 RichText::new("n/a")
                                                     .size(11.0)
@@ -1463,7 +1803,7 @@ impl PanelApp {
                                                         .size(11.0),
                                                 )
                                                 .on_hover_text(quota_reason.unwrap_or(
-                                                    "set virtual-key token/request/budget limits",
+                                                    "set virtual-key token/request quotas",
                                                 ))
                                                 .clicked()
                                             {
@@ -1493,7 +1833,6 @@ impl PanelApp {
                 name: key.name,
                 tokens: key.quota_tokens,
                 reqs: key.quota_reqs,
-                budget_cents: key.budget_cents,
             });
         }
         let mut apply_quota = false;
@@ -1518,11 +1857,6 @@ impl PanelApp {
                             ui.end_row();
                             ui.label(tr(lang, "Запросы", "Requests"));
                             ui.add(egui::DragValue::new(&mut edit.reqs).range(0..=i64::MAX));
-                            ui.end_row();
-                            ui.label(tr(lang, "Бюджет, ¢", "Budget, ¢"));
-                            ui.add(
-                                egui::DragValue::new(&mut edit.budget_cents).range(0..=i64::MAX),
-                            );
                             ui.end_row();
                         });
                     if let Some(reason) = &quota_reason {
@@ -1551,10 +1885,124 @@ impl PanelApp {
                     name: edit.name,
                     tokens: edit.tokens,
                     reqs: edit.reqs,
-                    budget_cents: edit.budget_cents,
+                    budget_cents: 0,
                 });
             } else if keep_editor {
                 self.quota_edit = Some(edit);
+            }
+        }
+        if open_create && self.key_create.is_none() {
+            self.key_create = Some(KeyCreate {
+                name: String::new(),
+                models: String::new(),
+                tokens_per_day: 0,
+                requests_per_day: 0,
+                no_log: false,
+            });
+        }
+        let mut apply_create = false;
+        let mut keep_create = true;
+        if let Some(mut edit) = self.key_create.take() {
+            egui::Window::new(tr(lang, "Новый виртуальный ключ", "New virtual key"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Grid::new("key-create-grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(tr(lang, "Имя", "Name"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut edit.name)
+                                    .desired_width(260.0)
+                                    .hint_text("client-a"),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Модели", "Models"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut edit.models)
+                                    .desired_width(260.0)
+                                    .hint_text("empty = all, comma separated"),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Токены/день", "Tokens/day"));
+                            ui.add(
+                                egui::DragValue::new(&mut edit.tokens_per_day).range(0..=i64::MAX),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Запросы/день", "Requests/day"));
+                            ui.add(
+                                egui::DragValue::new(&mut edit.requests_per_day)
+                                    .range(0..=i64::MAX),
+                            );
+                            ui.end_row();
+                            ui.label(tr(lang, "Не логировать", "No log"));
+                            ui.checkbox(&mut edit.no_log, "");
+                            ui.end_row();
+                        });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !edit.name.trim().is_empty(),
+                                Button::new(tr(lang, "Создать", "Create")),
+                            )
+                            .clicked()
+                        {
+                            apply_create = true;
+                            keep_create = false;
+                        }
+                        if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
+                            keep_create = false;
+                        }
+                    });
+                });
+            if apply_create {
+                pending = Some(UiAction::CreateKey {
+                    name: edit.name.clone(),
+                    models: edit
+                        .models
+                        .split([',', ';', ' '])
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    tokens_per_day: edit.tokens_per_day,
+                    requests_per_day: edit.requests_per_day,
+                    no_log: edit.no_log,
+                });
+            } else if keep_create {
+                self.key_create = Some(edit);
+            }
+        }
+        if let Some((key_id, secret)) = self.created_secret.clone() {
+            let mut open = true;
+            egui::Window::new(tr(lang, "Секрет ключа", "Key secret"))
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(tr(
+                        lang,
+                        "Скопируйте сейчас — в базе хранится только хеш.",
+                        "Copy it now — only the hash is stored.",
+                    ));
+                    let mut shown = secret.clone();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut shown)
+                            .desired_width(420.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(tr(lang, "Копировать", "Copy")).clicked() {
+                            ui.ctx().copy_text(secret.clone());
+                        }
+                        if !key_id.is_empty() {
+                            ui.label(mono(&key_id, 11.0, p.faint));
+                        }
+                    });
+                });
+            if !open {
+                self.created_secret = None;
             }
         }
         if let Some(action) = pending {
@@ -1867,6 +2315,868 @@ impl PanelApp {
         }
         if let Some(action) = pending {
             self.dispatch_action(action);
+        }
+    }
+
+    fn network(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        let mut pending: Option<PoolAction> = None;
+        let mut refresh = false;
+        let pool = &mut self.pool;
+
+        headline(
+            ui,
+            &p,
+            tr(lang, "Сеть", "Network"),
+            tr(
+                lang,
+                "wrouter напрямую: аккаунты, серверы и пул",
+                "wrouter directly: accounts, servers and pool",
+            ),
+        );
+        ui.add_space(6.0);
+        let mode = pool.mode();
+        let conn = pool.conn;
+        let endpoint = pool.endpoint();
+        let token_configured = pool.token_configured();
+        ui.horizontal_wrapped(|ui| {
+            badge(
+                ui,
+                &p,
+                mode.label(),
+                if mode == ApiMode::Mock {
+                    p.warn
+                } else {
+                    p.info
+                },
+            );
+            badge(ui, &p, conn.label(), pool_conn_color(&p, conn));
+            if !endpoint.is_empty() {
+                ui.label(mono(&format!("wrouter {endpoint}"), 10.5, p.faint));
+            }
+            if mode == ApiMode::Live {
+                ui.label(
+                    RichText::new(if token_configured {
+                        tr(lang, "токен задан", "token configured")
+                    } else {
+                        tr(lang, "токен не задан", "token missing")
+                    })
+                    .size(10.5)
+                    .color(if token_configured { p.dim } else { p.err }),
+                );
+            }
+            if let Some(busy) = pool.busy {
+                ui.spinner();
+                ui.label(RichText::new(busy).size(10.5).color(p.dim));
+            }
+            if ui
+                .button(RichText::new(tr(lang, "Обновить", "Refresh")).size(11.0))
+                .clicked()
+            {
+                refresh = true;
+            }
+        });
+        if let Some(status) = &pool.action_status {
+            ui.add_space(2.0);
+            ui.label(RichText::new(&status.text).size(10.5).color(if status.ok {
+                p.ok
+            } else {
+                p.err
+            }));
+        }
+        if let Some(err) = &pool.error {
+            ui.add_space(4.0);
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Ошибка wrouter", "wrouter error"),
+                    tr(lang, "запрос не выполнен", "request failed"),
+                );
+                ui.label(
+                    RichText::new(truncate_text(err, 320))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.err),
+                );
+            });
+        }
+        if pool.snap.is_none() {
+            ui.add_space(8.0);
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Нет ответа от wrouter", "No answer from wrouter"),
+                    tr(lang, "честное состояние", "honest state"),
+                );
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Панель не подставляет нули: разделы появятся после первого успешного GET.",
+                        "The panel does not substitute zeros: sections appear after the first successful GET.",
+                    ))
+                    .size(11.0)
+                    .color(p.dim),
+                );
+                if !pool.conn_detail.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(truncate_text(&pool.conn_detail, 320))
+                            .size(10.5)
+                            .monospace()
+                            .color(p.err),
+                    );
+                }
+                ui.add_space(6.0);
+                if ui.button(tr(lang, "Повторить", "Retry")).clicked() {
+                    refresh = true;
+                }
+            });
+            if refresh {
+                self.refresh_pool();
+            }
+            return;
+        }
+
+        let snapshot = pool.snap.as_ref().unwrap();
+        let errors = snapshot.section_errors();
+        if !errors.is_empty() {
+            ui.add_space(8.0);
+            pool_errors_banner(ui, &p, lang, &errors);
+        }
+
+        let accounts_value = if snapshot.accounts_error.is_some() {
+            "n/a".to_owned()
+        } else {
+            snapshot.accounts.len().to_string()
+        };
+        let accounts_sub = match &snapshot.accounts_error {
+            Some(err) => truncate_text(&err.render(), 58),
+            None => format!(
+                "{}: {}",
+                tr(lang, "активный", "active"),
+                if snapshot.active_account.is_empty() {
+                    "—"
+                } else {
+                    &snapshot.active_account
+                }
+            ),
+        };
+        let servers_value = if snapshot.servers_error.is_some() {
+            "n/a".to_owned()
+        } else {
+            snapshot.servers.len().to_string()
+        };
+        let servers_sub = match &snapshot.servers_error {
+            Some(err) => truncate_text(&err.render(), 58),
+            None => format!(
+                "{} {}",
+                snapshot.servers.iter().filter(|s| s.up()).count(),
+                tr(lang, "подняты", "up")
+            ),
+        };
+        let (pool_value, pool_sub) = match (&snapshot.pool_error, &snapshot.pool) {
+            (Some(err), _) => ("n/a".to_owned(), truncate_text(&err.render(), 58)),
+            (None, Some(pool_view)) => (
+                format!("{}/{}", pool_view.up(), pool_view.size),
+                if pool_view.state.is_empty() {
+                    tr(lang, "состояние не сообщено", "state not reported").to_owned()
+                } else {
+                    pool_view.state.clone()
+                },
+            ),
+            (None, None) => (
+                "n/a".to_owned(),
+                tr(lang, "пул не сообщён", "pool not reported").to_owned(),
+            ),
+        };
+        let epoch_value = match &snapshot.pool {
+            Some(pool_view) => pool_view
+                .epoch
+                .map(|epoch| epoch.to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            None => "n/a".to_owned(),
+        };
+        let epoch_sub = snapshot
+            .status
+            .as_ref()
+            .map(|status| {
+                format!(
+                    "{} · {}s",
+                    if status.rotate_mode.is_empty() {
+                        "?"
+                    } else {
+                        &status.rotate_mode
+                    },
+                    status.rotate_interval_s
+                )
+            })
+            .unwrap_or_else(|| {
+                tr(lang, "режим ротации неизвестен", "rotate mode unknown").to_owned()
+            });
+        ui.add_space(8.0);
+        ui.columns(4, |cols| {
+            kpi(
+                &mut cols[0],
+                &p,
+                tr(lang, "Аккаунты", "Accounts"),
+                &accounts_value,
+                &accounts_sub,
+                if snapshot.accounts_error.is_some() {
+                    p.faint
+                } else {
+                    p.accent
+                },
+            );
+            kpi(
+                &mut cols[1],
+                &p,
+                tr(lang, "Серверы", "Servers"),
+                &servers_value,
+                &servers_sub,
+                if snapshot.servers_error.is_some() {
+                    p.faint
+                } else {
+                    p.info
+                },
+            );
+            kpi(
+                &mut cols[2],
+                &p,
+                tr(lang, "Пул", "Pool"),
+                &pool_value,
+                &pool_sub,
+                if snapshot.pool_error.is_some() {
+                    p.faint
+                } else if snapshot
+                    .pool
+                    .as_ref()
+                    .is_some_and(|value| value.enabled && value.up() > 0)
+                {
+                    p.ok
+                } else {
+                    p.warn
+                },
+            );
+            kpi(
+                &mut cols[3],
+                &p,
+                tr(lang, "Эпоха", "Epoch"),
+                &epoch_value,
+                &epoch_sub,
+                if snapshot.pool.is_some() {
+                    p.accent
+                } else {
+                    p.faint
+                },
+            );
+        });
+
+        if let Some(status) = snapshot.status.as_ref() {
+            ui.add_space(8.0);
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Статус wrouter", "wrouter status"),
+                    tr(lang, "GET /api/v1/status", "GET /api/v1/status"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    badge(
+                        ui,
+                        &p,
+                        if status.connected {
+                            tr(lang, "ПОДКЛЮЧЕН", "CONNECTED")
+                        } else {
+                            tr(lang, "ОТКЛЮЧЕН", "DISCONNECTED")
+                        },
+                        if status.connected { p.ok } else { p.warn },
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, "публичный IP", "public IP"),
+                            if status.public_ip.is_empty() {
+                                "—"
+                            } else {
+                                &status.public_ip
+                            }
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, "сервер", "server"),
+                            if status.server.is_empty() {
+                                "—"
+                            } else {
+                                &status.server
+                            }
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.dim),
+                    );
+                    if !status.colo.is_empty() {
+                        badge(ui, &p, &status.colo, p.info);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {}",
+                            tr(lang, "режим", "mode"),
+                            if status.mode.is_empty() {
+                                "?"
+                            } else {
+                                &status.mode
+                            },
+                            if status.version.is_empty() {
+                                "version ?"
+                            } else {
+                                &status.version
+                            }
+                        ))
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                    if !status.last_error.is_empty() {
+                        ui.label(
+                            RichText::new(truncate_text(&status.last_error, 140))
+                                .size(10.5)
+                                .color(p.err),
+                        );
+                    }
+                });
+            });
+        }
+
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Аккаунты", "Accounts"),
+                "GET /api/v1/accounts",
+            );
+            if let Some(err) = &snapshot.accounts_error {
+                pool_error_line(ui, &p, lang, err);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let create_label = ui.label(
+                        RichText::new(tr(lang, "Создать", "Create"))
+                            .size(11.0)
+                            .color(p.dim),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut pool.create_count)
+                            .range(1..=100)
+                            .speed(1.0),
+                    )
+                    .labelled_by(create_label.id);
+                    let delay_label = ui.label(
+                        RichText::new(tr(lang, "задержка, с", "delay, s"))
+                            .size(10.5)
+                            .color(p.faint),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut pool.create_delay_s)
+                            .range(0..=3_600)
+                            .speed(1.0),
+                    )
+                    .labelled_by(delay_label.id);
+                    if ui
+                        .button(tr(lang, "Создать аккаунт", "Create account"))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::CreateAccounts {
+                            count: pool.create_count,
+                            delay_s: pool.create_delay_s,
+                        });
+                    }
+                    ui.separator();
+                    let rotation_label = ui.label(
+                        RichText::new(tr(lang, "Ротация", "Rotation"))
+                            .size(11.0)
+                            .color(p.dim),
+                    );
+                    let mut rotate_changed = false;
+                    let rotate_combo = egui::ComboBox::from_id_salt("pool-rotate-mode")
+                        .selected_text(if pool.rotate_mode.is_empty() {
+                            "manual"
+                        } else {
+                            &pool.rotate_mode
+                        })
+                        .show_ui(ui, |ui| {
+                            rotate_changed |= ui
+                                .selectable_value(
+                                    &mut pool.rotate_mode,
+                                    "manual".to_owned(),
+                                    "manual",
+                                )
+                                .clicked();
+                            rotate_changed |= ui
+                                .selectable_value(
+                                    &mut pool.rotate_mode,
+                                    "roundrobin".to_owned(),
+                                    "roundrobin",
+                                )
+                                .clicked();
+                        });
+                    rotate_combo.response.labelled_by(rotation_label.id);
+                    if rotate_changed {
+                        pool.rotate_touched = true;
+                    }
+                    let interval_label = ui.label(
+                        RichText::new(tr(lang, "интервал, с", "interval, s"))
+                            .size(10.5)
+                            .color(p.faint),
+                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pool.rotate_interval_s)
+                                .range(0..=86_400)
+                                .speed(1.0),
+                        )
+                        .labelled_by(interval_label.id)
+                        .changed()
+                    {
+                        pool.rotate_touched = true;
+                    }
+                    if ui
+                        .button(tr(lang, "Ротировать аккаунты", "Rotate accounts"))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::RotateAccounts {
+                            mode: pool.rotate_mode.clone(),
+                            interval_s: pool.rotate_interval_s,
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                if snapshot.accounts_error.is_some() {
+                    // The error line above already says why the list is
+                    // missing; never claim "no accounts" for an unknown list.
+                } else if snapshot.accounts.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "аккаунтов нет", "no accounts"))
+                            .size(11.0)
+                            .color(p.warn),
+                    );
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt("pool-accounts-scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("pool-accounts-grid")
+                                .num_columns(6)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    table_head(
+                                        ui,
+                                        &p,
+                                        &[
+                                            "ID",
+                                            "Virtual IP",
+                                            tr(lang, "Здоровье", "Healthy"),
+                                            tr(lang, "Активный", "Active"),
+                                            tr(lang, "Создан", "Created"),
+                                            tr(lang, "Действия", "Actions"),
+                                        ],
+                                    );
+                                    for account in &snapshot.accounts {
+                                        ui.label(mono(&account.id, 10.5, p.text));
+                                        ui.label(mono(
+                                            if account.virtual_ip.is_empty() {
+                                                "—"
+                                            } else {
+                                                &account.virtual_ip
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        account_health_chip(ui, &p, lang, account.healthy);
+                                        if account.active {
+                                            badge(ui, &p, tr(lang, "АКТИВЕН", "ACTIVE"), p.ok);
+                                        } else {
+                                            ui.label(RichText::new("—").size(10.5).color(p.faint));
+                                        }
+                                        ui.label(mono(&account.created_at, 10.0, p.faint));
+                                        ui.horizontal(|ui| {
+                                            let set_active = ui.add_enabled(
+                                                !account.active,
+                                                Button::new(tr(lang, "Активный", "Set active")),
+                                            );
+                                            if set_active.clicked() {
+                                                pending = Some(PoolAction::SetActive {
+                                                    id: account.id.clone(),
+                                                });
+                                            }
+                                            let armed = pool.armed_delete.as_deref()
+                                                == Some(account.id.as_str());
+                                            let label = if armed {
+                                                tr(lang, "Удалить? ещё раз", "Delete? click again")
+                                            } else {
+                                                tr(lang, "Удалить", "Delete")
+                                            };
+                                            if ui.add(Button::new(label)).clicked() {
+                                                if armed {
+                                                    pending = Some(PoolAction::DeleteAccount {
+                                                        id: account.id.clone(),
+                                                    });
+                                                    pool.armed_delete = None;
+                                                } else {
+                                                    pool.armed_delete = Some(account.id.clone());
+                                                }
+                                            }
+                                            if armed && ui.small_button("×").clicked() {
+                                                pool.armed_delete = None;
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Серверы", "Servers"),
+                "GET /api/v1/servers",
+            );
+            if let Some(err) = &snapshot.servers_error {
+                pool_error_line(ui, &p, lang, err);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let timeout_label = ui.label(
+                        RichText::new(tr(lang, "таймаут, мс", "timeout, ms"))
+                            .size(10.5)
+                            .color(p.faint),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut pool.scan_timeout_ms)
+                            .range(200..=60_000)
+                            .speed(100.0),
+                    )
+                    .labelled_by(timeout_label.id);
+                    ui.checkbox(&mut pool.scan_ipv4, "IPv4");
+                    if ui.button(tr(lang, "Сканировать", "Scan servers")).clicked() {
+                        pending = Some(PoolAction::ScanServers {
+                            timeout_ms: pool.scan_timeout_ms,
+                            ipv4: pool.scan_ipv4,
+                        });
+                    }
+                    if let Some(job) = snapshot.job.as_ref() {
+                        badge(
+                            ui,
+                            &p,
+                            &job.state.to_ascii_uppercase(),
+                            job_color(&p, &job.state),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}% · {}",
+                                job.kind,
+                                job.progress.clamp(0, 100),
+                                truncate_text(&job.message, 60)
+                            ))
+                            .size(10.5)
+                            .color(p.dim),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let server_label = ui.label(
+                        RichText::new(tr(lang, "Сервер", "Server"))
+                            .size(11.0)
+                            .color(p.dim),
+                    );
+                    let connect_combo = egui::ComboBox::from_id_salt("pool-connect-server")
+                        .selected_text(if pool.connect_server.is_empty() {
+                            tr(lang, "авто", "auto")
+                        } else {
+                            &pool.connect_server
+                        })
+                        .show_ui(ui, |ui| {
+                            for server in &snapshot.servers {
+                                ui.selectable_value(
+                                    &mut pool.connect_server,
+                                    server.addr.clone(),
+                                    format!("{} · {}", server.label(), server.state_label()),
+                                );
+                            }
+                        });
+                    connect_combo.response.labelled_by(server_label.id);
+                    if ui.button(tr(lang, "Подключить", "Connect")).clicked() {
+                        pending = Some(PoolAction::Connect {
+                            server: if pool.connect_server.is_empty() {
+                                None
+                            } else {
+                                Some(pool.connect_server.clone())
+                            },
+                        });
+                    }
+                    if ui.button(tr(lang, "Отключить", "Disconnect")).clicked() {
+                        pending = Some(PoolAction::Disconnect);
+                    }
+                });
+                ui.add_space(6.0);
+                if snapshot.servers.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "серверов нет", "no servers"))
+                            .size(11.0)
+                            .color(p.warn),
+                    );
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt("pool-servers-scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("pool-servers-grid")
+                                .num_columns(6)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    table_head(
+                                        ui,
+                                        &p,
+                                        &[
+                                            tr(lang, "Сервер", "Server"),
+                                            tr(lang, "Статус", "Status"),
+                                            "Colo",
+                                            tr(lang, "Страна", "Country"),
+                                            tr(lang, "Задержка", "Latency"),
+                                            tr(lang, "Отказы", "Fails"),
+                                        ],
+                                    );
+                                    for server in &snapshot.servers {
+                                        ui.vertical(|ui| {
+                                            ui.label(mono(server.label(), 11.0, p.text));
+                                            ui.label(mono(&server.addr, 9.5, p.faint));
+                                        });
+                                        endpoint_state_chip(ui, &p, server.state_label());
+                                        ui.label(mono(
+                                            if server.colo.is_empty() {
+                                                "—"
+                                            } else {
+                                                &server.colo
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        ui.label(mono(
+                                            if server.country.is_empty() {
+                                                "—"
+                                            } else {
+                                                &server.country
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        ui.label(mono(
+                                            &if server.rtt_ms > 0 {
+                                                format!("{} ms", server.rtt_ms)
+                                            } else {
+                                                "—".to_owned()
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        ui.label(mono(
+                                            &server.fail_count.to_string(),
+                                            10.5,
+                                            if server.fail_count > 0 {
+                                                p.warn
+                                            } else {
+                                                p.faint
+                                            },
+                                        ));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, &p, |ui| {
+            section(ui, &p, tr(lang, "Пул", "Pool"), "GET /api/v1/pool");
+            if let Some(err) = &snapshot.pool_error {
+                pool_error_line(ui, &p, lang, err);
+            } else if let Some(pool_view) = &snapshot.pool {
+                ui.horizontal_wrapped(|ui| {
+                    badge(
+                        ui,
+                        &p,
+                        &if pool_view.state.is_empty() {
+                            "?".to_owned()
+                        } else {
+                            pool_view.state.to_ascii_uppercase()
+                        },
+                        if pool_view.enabled && pool_view.up() > 0 {
+                            p.ok
+                        } else {
+                            p.warn
+                        },
+                    );
+                    badge(
+                        ui,
+                        &p,
+                        &format!("{}/{} UP", pool_view.up(), pool_view.size),
+                        if pool_view.up() == pool_view.size && pool_view.size > 0 {
+                            p.ok
+                        } else {
+                            p.warn
+                        },
+                    );
+                    badge(
+                        ui,
+                        &p,
+                        &match pool_view.epoch {
+                            Some(epoch) => format!("EPOCH {epoch}"),
+                            None => "EPOCH —".to_owned(),
+                        },
+                        p.info,
+                    );
+                    if pool_view.enabled {
+                        ui.label(
+                            RichText::new(tr(lang, "включён", "enabled"))
+                                .size(10.5)
+                                .color(p.dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(tr(lang, "выключен", "disabled"))
+                                .size(10.5)
+                                .color(p.warn),
+                        );
+                    }
+                    let label = if pool.armed_rotate {
+                        tr(lang, "Ротировать пул? ещё раз", "Rotate pool? click again")
+                    } else {
+                        tr(lang, "Ротировать пул", "Rotate pool")
+                    };
+                    if ui.add(Button::new(label)).clicked() {
+                        if pool.armed_rotate {
+                            pending = Some(PoolAction::RotatePool);
+                            pool.armed_rotate = false;
+                        } else {
+                            pool.armed_rotate = true;
+                        }
+                    }
+                    if pool.armed_rotate && ui.small_button("×").clicked() {
+                        pool.armed_rotate = false;
+                    }
+                    if pool.armed_rotate {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "нажмите ещё раз для подтверждения",
+                                "click again to confirm",
+                            ))
+                            .size(10.5)
+                            .color(p.warn),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                if pool_view.backends.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "лайнов нет", "no lanes"))
+                            .size(11.0)
+                            .color(p.warn),
+                    );
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt("pool-backends-scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("pool-backends-grid")
+                                .num_columns(7)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    table_head(
+                                        ui,
+                                        &p,
+                                        &[
+                                            "Lane",
+                                            tr(lang, "Статус", "State"),
+                                            "Exit IP",
+                                            "Colo",
+                                            "Endpoint",
+                                            "HTTP",
+                                            tr(lang, "Ошибка", "Error"),
+                                        ],
+                                    );
+                                    for backend in &pool_view.backends {
+                                        ui.label(mono(&backend.id, 10.5, p.text));
+                                        endpoint_state_chip(ui, &p, &backend.state);
+                                        ui.label(mono(
+                                            if backend.public_ip.is_empty() {
+                                                "—"
+                                            } else {
+                                                &backend.public_ip
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        ui.label(mono(
+                                            if backend.colo.is_empty() {
+                                                "—"
+                                            } else {
+                                                &backend.colo
+                                            },
+                                            10.5,
+                                            p.dim,
+                                        ));
+                                        ui.label(mono(&backend.endpoint, 10.0, p.faint));
+                                        ui.label(mono(&backend.http_addr, 10.0, p.faint));
+                                        ui.label(
+                                            RichText::new(if backend.err.is_empty() {
+                                                "—"
+                                            } else {
+                                                &backend.err
+                                            })
+                                            .size(10.0)
+                                            .color(
+                                                if backend.err.is_empty() {
+                                                    p.faint
+                                                } else {
+                                                    p.err
+                                                },
+                                            ),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            } else {
+                ui.label(
+                    RichText::new(tr(lang, "пул не сообщён", "pool was not reported"))
+                        .size(11.0)
+                        .color(p.warn),
+                );
+            }
+        });
+
+        if refresh {
+            self.refresh_pool();
+        }
+        if let Some(action) = pending {
+            self.dispatch_pool(action);
         }
     }
 
@@ -2219,6 +3529,9 @@ impl PanelApp {
         let name = self.selected_provider.clone().unwrap_or_default();
         let mut back = false;
         let mut pending: Option<UiAction> = None;
+        let mut edit = self.provider_edit.clone();
+        let mut edit_saved = false;
+        let mut edit_cancelled = false;
         if self.snap.is_none() {
             self.empty_state(ui, lang);
             return;
@@ -2260,6 +3573,128 @@ impl PanelApp {
                 .monospace()
                 .color(p.faint),
         );
+        let mut begin_edit = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button(tr(lang, "Изменить провайдера", "Edit provider"))
+                .clicked()
+            {
+                begin_edit = true;
+            }
+        });
+        if begin_edit {
+            edit = Some(ProviderEdit {
+                name: provider.name.clone(),
+                base_url: provider.base_url.clone(),
+                models: provider.models.join(", "),
+                transport: if provider.egress.starts_with("gate") {
+                    "gate".to_owned()
+                } else {
+                    "direct".to_owned()
+                },
+                proxy: String::new(),
+                confirm_delete: false,
+            });
+        }
+        if let Some(form) = edit.as_mut().filter(|form| form.name == provider.name) {
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Конфигурация", "Configuration"),
+                    tr(
+                        lang,
+                        "ключи не меняются этой формой",
+                        "keys are preserved by this form",
+                    ),
+                );
+                egui::Grid::new("provider-edit")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(tr(lang, "base_url", "base_url"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.base_url)
+                                .desired_width(360.0)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                        ui.label(tr(lang, "Модели", "Models"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.models)
+                                .desired_width(360.0)
+                                .hint_text(tr(
+                                    lang,
+                                    "через запятую; пусто = wildcard",
+                                    "comma separated; empty = wildcard",
+                                )),
+                        );
+                        ui.end_row();
+                        ui.label(tr(lang, "Транспорт", "Transport"));
+                        ui.horizontal(|ui| {
+                            for mode in ["direct", "gate"] {
+                                ui.selectable_value(&mut form.transport, mode.to_owned(), mode);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(tr(lang, "Прокси", "Proxy"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.proxy)
+                                .desired_width(360.0)
+                                .hint_text("http://127.0.0.1:port")
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(tr(lang, "Сохранить", "Save"))
+                        .on_hover_text(tr(
+                            lang,
+                            "применяется к живому роутеру и сохраняется в data_root",
+                            "applied to the live router and persisted in data_root",
+                        ))
+                        .clicked()
+                    {
+                        pending = Some(UiAction::UpsertProvider {
+                            name: form.name.clone(),
+                            base_url: form.base_url.trim().to_owned(),
+                            models: form
+                                .models
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .map(str::to_owned)
+                                .collect(),
+                            api_keys: Vec::new(),
+                            transport: form.transport.clone(),
+                            proxy: (!form.proxy.trim().is_empty())
+                                .then(|| form.proxy.trim().to_owned()),
+                        });
+                        edit_saved = true;
+                    }
+                    if ui.button(tr(lang, "Отмена", "Cancel")).clicked() {
+                        edit_cancelled = true;
+                    }
+                    let label = if form.confirm_delete {
+                        tr(lang, "Точно удалить?", "Confirm delete")
+                    } else {
+                        tr(lang, "Удалить", "Delete")
+                    };
+                    if ui.button(RichText::new(label).color(p.err)).clicked() {
+                        if form.confirm_delete {
+                            pending = Some(UiAction::DeleteProvider {
+                                name: form.name.clone(),
+                            });
+                            edit_saved = true;
+                        } else {
+                            form.confirm_delete = true;
+                        }
+                    }
+                });
+            });
+        }
         ui.add_space(8.0);
         ui.columns(4, |cols| {
             kpi(
@@ -2308,6 +3743,83 @@ impl PanelApp {
             );
         });
         ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Состояние провайдера", "Provider health"),
+                tr(
+                    lang,
+                    "breaker, последняя ошибка и выключенные модели",
+                    "breaker, last error and disabled models",
+                ),
+            );
+            egui::Grid::new("provider-health")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(tr(lang, "Breaker", "Breaker"));
+                    let (color, label) = match provider.breaker.as_str() {
+                        "closed" => (p.ok, "closed"),
+                        "half_open" => (p.warn, "half-open"),
+                        "open" => (p.err, "open"),
+                        other => (p.faint, other),
+                    };
+                    ui.horizontal(|ui| {
+                        badge(ui, &p, label, color);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                provider.breaker_failures,
+                                tr(lang, "подряд ошибок", "consecutive failures")
+                            ))
+                            .size(10.5)
+                            .color(p.dim),
+                        );
+                        if provider.breaker_until_s > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    tr(lang, "до", "until"),
+                                    format_clock_ms(provider.breaker_until_s * 1000)
+                                ))
+                                .size(10.5)
+                                .monospace()
+                                .color(p.warn),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(tr(lang, "Последняя ошибка", "Last error"));
+                    ui.label(
+                        RichText::new(if provider.last_err.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            truncate_text(&provider.last_err, 160)
+                        })
+                        .size(10.5)
+                        .color(if provider.last_err.is_empty() {
+                            p.faint
+                        } else {
+                            p.err
+                        }),
+                    )
+                    .on_hover_text(&provider.last_err);
+                    ui.end_row();
+                    ui.label(tr(lang, "Выключенные модели", "Disabled models"));
+                    ui.horizontal_wrapped(|ui| {
+                        for model in &provider.disabled_models {
+                            badge(ui, &p, model, p.err);
+                        }
+                        if provider.disabled_models.is_empty() {
+                            ui.label(RichText::new("—").size(10.5).color(p.faint));
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+        ui.add_space(10.0);
         ui.columns(2, |cols| {
             card(&mut cols[0], &p, |ui| {
                 section(
@@ -2317,8 +3829,8 @@ impl PanelApp {
                     tr(lang, "пул API-ключей", "API key pool"),
                 );
                 egui::Grid::new("provider-keys")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
+                    .num_columns(6)
+                    .spacing([10.0, 6.0])
                     .striped(true)
                     .show(ui, |ui| {
                         table_head(
@@ -2328,11 +3840,14 @@ impl PanelApp {
                                 "ID",
                                 tr(lang, "Ключ", "Key"),
                                 tr(lang, "Запросы", "Reqs"),
+                                tr(lang, "Ошибки", "Errors"),
+                                tr(lang, "Последний", "Last used"),
                                 tr(lang, "Статус", "State"),
                             ],
                         );
                         for key in &provider.keys {
-                            ui.label(mono(&key.id, 10.5, p.text));
+                            let id = truncate_text(&key.id, 12);
+                            ui.label(mono(&id, 10.5, p.text)).on_hover_text(&key.id);
                             ui.label(mono(&key.masked, 10.5, p.dim));
                             ui.label(
                                 RichText::new(compact_int(key.requests))
@@ -2340,6 +3855,17 @@ impl PanelApp {
                                     .monospace()
                                     .color(p.dim),
                             );
+                            ui.label(
+                                RichText::new(compact_int(key.errors))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if key.errors > 0 { p.err } else { p.dim }),
+                            );
+                            let last = key
+                                .last_used_ms
+                                .map(|ts| format_age(snap.generated_at_ms, ts))
+                                .unwrap_or_else(|| "—".to_owned());
+                            ui.label(mono(&last, 10.5, p.dim));
                             badge(
                                 ui,
                                 &p,
@@ -2430,6 +3956,11 @@ impl PanelApp {
         if back {
             self.screen = Screen::Home;
         }
+        self.provider_edit = if edit_saved || edit_cancelled {
+            None
+        } else {
+            edit
+        };
         if let Some(action) = pending {
             self.dispatch_action(action);
         }
@@ -2507,6 +4038,7 @@ fn screen_key(screen: Screen) -> &'static str {
         Screen::Pool => "screen-pool",
         Screen::Logs => "screen-logs",
         Screen::Settings => "screen-settings",
+        Screen::Network => "screen-network",
         Screen::ProviderDetail => "screen-provider",
     }
 }
@@ -2601,7 +4133,9 @@ fn request_table(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[RequestRow]) {
                             tr(lang, "Ошибка", "Error"),
                         ],
                     );
-                    for row in rows.iter().rev().take(10) {
+                    let mut latest: Vec<&RequestRow> = rows.iter().collect();
+                    latest.sort_by(|a, b| b.id.cmp(&a.id).then_with(|| b.ts_ms.cmp(&a.ts_ms)));
+                    for row in latest.into_iter().take(10) {
                         ui.label(mono(&row.time_label(), 10.0, p.faint));
                         ui.label(mono(&row.model, 10.5, p.text));
                         ui.label(mono(&row.provider, 10.5, p.dim));
@@ -2757,6 +4291,111 @@ fn provider_state_chip(ui: &mut Ui, p: &Palette, lang: Lang, state: ProviderStat
     badge(ui, p, text, color);
 }
 
+fn pool_conn_color(p: &Palette, state: PoolConnectionState) -> Color32 {
+    match state {
+        PoolConnectionState::Connected => p.ok,
+        PoolConnectionState::Connecting => p.info,
+        PoolConnectionState::Partial => p.warn,
+        PoolConnectionState::Unavailable | PoolConnectionState::Stopped => p.err,
+    }
+}
+
+fn pool_errors_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    errors: &[(&'static str, &PoolSectionError)],
+) {
+    card(ui, p, |ui| {
+        section(
+            ui,
+            p,
+            tr(
+                lang,
+                "wrouter: разделы недоступны",
+                "wrouter: sections unavailable",
+            ),
+            tr(lang, "честные ошибки, без нулей", "honest errors, no zeros"),
+        );
+        for (name, err) in errors.iter().take(8) {
+            ui.horizontal(|ui| {
+                dot(ui, if err.unavailable() { p.warn } else { p.err }, 3.0);
+                ui.label(mono(name, 10.5, p.dim));
+                ui.label(
+                    RichText::new(truncate_text(&err.render(), 220))
+                        .size(10.5)
+                        .monospace()
+                        .color(if err.unavailable() { p.warn } else { p.err }),
+                );
+            });
+        }
+    });
+}
+
+fn pool_error_line(ui: &mut Ui, p: &Palette, lang: Lang, err: &PoolSectionError) {
+    ui.label(
+        RichText::new(format!(
+            "{}: {}",
+            tr(lang, "недоступно", "unavailable"),
+            truncate_text(&err.render(), 240)
+        ))
+        .size(11.0)
+        .color(if err.unavailable() { p.warn } else { p.err }),
+    );
+}
+
+fn account_health_chip(ui: &mut Ui, p: &Palette, lang: Lang, healthy: Option<bool>) {
+    match healthy {
+        Some(true) => {
+            badge(ui, p, tr(lang, "OK", "OK"), p.ok);
+        }
+        Some(false) => {
+            badge(ui, p, tr(lang, "СБОЙ", "FAIL"), p.err);
+        }
+        None => {
+            ui.label(RichText::new("—").size(10.5).color(p.faint))
+                .on_hover_text(tr(
+                    lang,
+                    "daemon не сообщает health для аккаунта",
+                    "the daemon does not report account health",
+                ));
+        }
+    }
+}
+
+fn endpoint_state_chip(ui: &mut Ui, p: &Palette, state: &str) {
+    let normalized = state.trim().to_ascii_lowercase();
+    let (label, color) = match normalized.as_str() {
+        "up" | "ok" | "ready" => ("UP", p.ok),
+        "starting" => ("STARTING", p.info),
+        "scanning" => ("SCANNING", p.info),
+        "cooldown" => ("COOLDOWN", p.warn),
+        "down" | "dead" | "failed" | "error" => ("DOWN", p.err),
+        "" => ("?", p.faint),
+        other => (other, p.faint),
+    };
+    let text = if normalized.as_str() == "up" {
+        "UP".to_owned()
+    } else if matches!(
+        normalized.as_str(),
+        "starting" | "scanning" | "cooldown" | "down"
+    ) {
+        label.to_owned()
+    } else {
+        label.to_ascii_uppercase()
+    };
+    badge(ui, p, &text, color);
+}
+
+fn job_color(p: &Palette, state: &str) -> Color32 {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "done" => p.ok,
+        "failed" => p.err,
+        "running" => p.info,
+        _ => p.faint,
+    }
+}
+
 fn lane_state_chip(ui: &mut Ui, p: &Palette, lang: Lang, state: LaneState) {
     let (text, color) = match state {
         LaneState::Up => ("UP", p.ok),
@@ -2775,14 +4414,6 @@ fn key_state_chip(ui: &mut Ui, p: &Palette, lang: Lang, key: &KeyView) {
         KeyState::Revoked => (tr(lang, "ОТОЗВАН", "REVOKED"), p.faint),
     };
     badge(ui, p, text, color);
-}
-
-fn budget_color(p: &Palette, key: &KeyView) -> Color32 {
-    match key.state() {
-        KeyState::Active => p.accent,
-        KeyState::Tight => p.warn,
-        KeyState::Exhausted | KeyState::Revoked => p.err,
-    }
 }
 
 fn log_row(ui: &mut Ui, p: &Palette, entry: &LogEntry, row_h: f32) {
@@ -2973,6 +4604,110 @@ mod tests {
         assert_eq!(report.lanes, 12);
         assert_eq!(report.logs, DemoApi::demo_log_count());
         assert!(report.state_estimate_bytes > 100_000);
+    }
+
+    #[test]
+    fn provider_editor_renders_with_a_snapshot_provider() {
+        let mut app = PanelApp::demo();
+        app.screen = Screen::ProviderDetail;
+        app.selected_provider = Some("opencode".to_owned());
+        app.provider_edit = Some(ProviderEdit {
+            name: "opencode".to_owned(),
+            base_url: "https://opencode.ai".to_owned(),
+            models: "deepseek-v4.1-flash-free".to_owned(),
+            transport: "cli".to_owned(),
+            proxy: String::new(),
+            confirm_delete: false,
+        });
+        let report = render_headless(&mut app, 4);
+        assert!(report.shapes_last > 0, "provider editor should render");
+        assert_eq!(app.screen, Screen::ProviderDetail);
+        assert!(app.provider_edit.is_some());
+    }
+
+    #[test]
+    fn network_tab_renders_all_pool_sections() {
+        let mut app = PanelApp::demo();
+        app.set_screen(Screen::Network);
+        let report = render_headless(&mut app, 4);
+        assert!(report.shapes_last > 0, "network tab should emit shapes");
+        assert_eq!(app.pool_connection(), PoolConnectionState::Connected);
+        let snapshot = app.pool_snapshot().expect("demo pool snapshot");
+        assert_eq!(snapshot.accounts.len(), 2);
+        assert_eq!(snapshot.servers.len(), 3);
+        assert_eq!(
+            snapshot.servers.iter().filter(|s| s.up()).count(),
+            1,
+            "one server up"
+        );
+        assert_eq!(snapshot.pool.as_ref().expect("pool").backends.len(), 4);
+        assert!(snapshot.section_errors().is_empty());
+    }
+
+    #[test]
+    fn pool_rotate_controls_adopt_status_until_the_user_edits_them() {
+        let mut app = PanelApp::demo();
+        let mut snapshot = app.pool.snap.clone().expect("demo pool snapshot");
+        snapshot.status = Some(crate::model::WrouterStatus {
+            rotate_mode: "roundrobin".to_owned(),
+            rotate_interval_s: 120,
+            ..Default::default()
+        });
+        app.pool.rotate_touched = false;
+        app.pool.apply_snapshot(snapshot.clone());
+        assert_eq!(app.pool.rotate_mode, "roundrobin");
+        assert_eq!(app.pool.rotate_interval_s, 120);
+
+        app.pool.rotate_touched = true;
+        snapshot.status = Some(crate::model::WrouterStatus {
+            rotate_mode: "manual".to_owned(),
+            rotate_interval_s: 300,
+            ..Default::default()
+        });
+        app.pool.apply_snapshot(snapshot);
+        assert_eq!(app.pool.rotate_mode, "roundrobin");
+        assert_eq!(app.pool.rotate_interval_s, 120);
+    }
+
+    #[test]
+    fn network_tab_renders_unavailable_sections_without_panic() {
+        let mut app = PanelApp::demo();
+        let mut snapshot = app.pool.snap.clone().expect("demo pool snapshot");
+        snapshot.status = None;
+        snapshot.status_error = Some(PoolSectionError {
+            message: "not implemented".to_owned(),
+            status: Some(501),
+        });
+        snapshot.accounts.clear();
+        snapshot.accounts_error = Some(PoolSectionError {
+            message: "pool manager not ready".to_owned(),
+            status: Some(503),
+        });
+        snapshot.servers_error = Some(PoolSectionError {
+            message: "connection refused".to_owned(),
+            status: None,
+        });
+        snapshot.pool = None;
+        snapshot.pool_error = Some(PoolSectionError {
+            message: "pool manager not ready".to_owned(),
+            status: Some(503),
+        });
+        app.pool.snap = Some(snapshot);
+        app.pool.conn = PoolConnectionState::Unavailable;
+        app.pool.last_refresh = Instant::now();
+        app.set_screen(Screen::Network);
+        let report = render_headless(&mut app, 3);
+        assert!(report.shapes_last > 0, "error banner should emit shapes");
+        assert_eq!(app.pool_connection(), PoolConnectionState::Unavailable);
+        assert!(app
+            .pool
+            .snap
+            .as_ref()
+            .expect("snapshot")
+            .accounts_error
+            .as_ref()
+            .expect("accounts error")
+            .unavailable());
     }
 
     #[test]

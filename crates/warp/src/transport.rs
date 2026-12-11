@@ -42,12 +42,16 @@ pub(crate) struct ConnectedTunnel {
 /// Try the configured endpoint (or the built-in candidates) until one
 /// completes a WireGuard handshake. Each attempt uses a fresh Tunn so a
 /// silent endpoint cannot poison the next one.
-pub(crate) async fn connect(
+/// Connect using an optional preferred endpoint plus an explicit candidate
+/// list (e.g. `pool.endpoints` or a cached scan result). The configured list
+/// is tried before the built-in anycast defaults.
+pub(crate) async fn connect_with(
     identity: &Identity,
     endpoint: Option<&str>,
+    endpoints: &[String],
     timeout: Duration,
 ) -> Result<ConnectedTunnel> {
-    let candidates = endpoint_candidates(identity, endpoint);
+    let candidates = endpoint_candidates(identity, endpoint, endpoints);
     let started = Instant::now();
     let mut last_error = None;
     for candidate in candidates {
@@ -96,17 +100,28 @@ pub async fn probe_endpoint(
     }
 }
 
-fn endpoint_candidates(identity: &Identity, override_endpoint: Option<&str>) -> Vec<String> {
-    let mut out = Vec::new();
+fn endpoint_candidates(
+    identity: &Identity,
+    override_endpoint: Option<&str>,
+    configured: &[String],
+) -> Vec<String> {
     if let Some(endpoint) = override_endpoint {
+        // An explicit selection is authoritative: never silently fall back to
+        // another endpoint when the operator pinned one.
         if !endpoint.trim().is_empty() {
-            out.push(endpoint.trim().to_string());
-            return out;
+            return vec![endpoint.trim().to_string()];
         }
     }
+    let mut out: Vec<String> = Vec::new();
     if let Some(endpoint) = identity.peer_endpoint() {
         let endpoint = normalize_endpoint(&endpoint);
-        if !endpoint.is_empty() && !out.contains(&endpoint) {
+        if !endpoint.is_empty() {
+            out.push(endpoint);
+        }
+    }
+    for endpoint in configured {
+        let endpoint = normalize_endpoint(endpoint);
+        if !endpoint.is_empty() && !out.iter().any(|e| e == &endpoint) {
             out.push(endpoint);
         }
     }
@@ -273,10 +288,28 @@ mod tests {
                 extra: Default::default(),
             },
         };
-        let candidates = endpoint_candidates(&identity, None);
+        let candidates = endpoint_candidates(&identity, None, &[]);
         assert_eq!(candidates[0], "162.159.192.10:2408");
         assert!(candidates.len() >= 2);
-        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"));
+        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"), &[]);
         assert_eq!(only, vec!["188.114.96.2:908".to_string()]);
+
+        let configured = vec![
+            "198.51.100.1:2408".to_string(),
+            "162.159.192.10:0".to_string(),
+            "198.51.100.2:908".to_string(),
+        ];
+        let candidates = endpoint_candidates(&identity, None, &configured);
+        assert_eq!(candidates[0], "162.159.192.10:2408");
+        assert_eq!(candidates[1], "198.51.100.1:2408");
+        assert_eq!(candidates[2], "198.51.100.2:908");
+        // Configured entries are deduped against the peer and defaults.
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|e| e.as_str() == "162.159.192.10:2408")
+                .count(),
+            1
+        );
     }
 }

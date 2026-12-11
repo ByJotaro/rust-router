@@ -174,7 +174,7 @@ fn rejects_a_newer_schema_instead_of_ignoring_it() {
         Store::open(&path),
         Err(rr_store::StoreError::SchemaVersion {
             found: 99,
-            supported: 1
+            supported: rr_store::schema::SCHEMA_VERSION
         })
     ));
 }

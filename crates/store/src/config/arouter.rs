@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{read_to_string, save_atomic, true_bool, ConfigError};
 
@@ -84,6 +84,15 @@ impl Default for HubConfig {
     }
 }
 
+/// Go writes `null` for an empty map (live config has `model_reasoning: null`);
+/// `#[serde(default)]` alone rejects that with "invalid type: unit value".
+fn null_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<BTreeMap<String, String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConf {
@@ -123,6 +132,7 @@ pub struct ProviderConf {
     pub key_proxies: BTreeMap<String, String>,
     pub keys_file: String,
     pub default_key: String,
+    #[serde(default, deserialize_with = "null_map")]
     pub model_reasoning: BTreeMap<String, String>,
     pub canary: Option<CanaryConf>,
 }
@@ -205,7 +215,8 @@ pub struct ResilienceConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BreakerConfig {
-    pub max_failures: u32,
+    /// -1 disables the breaker (Go sentinel, live config uses it).
+    pub max_failures: i32,
     pub recovery_seconds: u32,
     pub half_open_successes: u32,
 }

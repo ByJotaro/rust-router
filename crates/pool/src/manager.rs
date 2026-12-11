@@ -6,7 +6,7 @@
 //! wire contracts (`/api/v1`, `/api/v2`) keep the Go shapes.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -350,8 +350,8 @@ impl PoolManager {
         self.driver.name()
     }
 
-    /// Start every configured lane. Idempotent while the pool is already
-    /// running (returns the lane count without respawning).
+    /// Start every configured lane with bounded parallelism. Idempotent while
+    /// the pool is already running (returns the lane count without respawning).
     pub fn start(&self) -> usize {
         let runtimes = {
             let mut inner = lock(&self.inner);
@@ -370,9 +370,29 @@ impl PoolManager {
             inner.lanes.iter().map(runtime_of).collect::<Vec<_>>()
         };
         let mut ok = 0usize;
-        for runtime in &runtimes {
-            let res = self.driver.start(runtime);
-            if self.apply_start(runtime, res) {
+        // Managed WARP lanes are serial (account selection is stateful); the
+        // unmanaged external fronts are independent and a serial 200-front
+        // probe takes minutes. Sixteen in flight keeps startup bounded.
+        let (static_lanes, warp_lanes): (Vec<_>, Vec<_>) =
+            runtimes.iter().partition(|lane| !lane.managed);
+        let ok_static = AtomicUsize::new(0);
+        for chunk in static_lanes.chunks(16) {
+            std::thread::scope(|scope| {
+                for runtime in chunk {
+                    let ok_static = &ok_static;
+                    scope.spawn(move || {
+                        let res = self.driver.start(runtime);
+                        if self.apply_start(runtime, res) {
+                            ok_static.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+        }
+        ok += ok_static.load(Ordering::Relaxed);
+        for runtime in warp_lanes {
+            let res = self.driver.start(&runtime);
+            if self.apply_start(&runtime, res) {
                 ok += 1;
             }
         }
@@ -1168,8 +1188,8 @@ impl PoolManager {
         if size == 0 {
             return Ok(lock(&self.inner).lanes.len());
         }
-        if size > 256 {
-            return Err(PoolError::bad_request("size must be <= 256"));
+        if size > 600 {
+            return Err(PoolError::bad_request("size must be <= 600"));
         }
         let mut to_start: Vec<LaneRuntime> = Vec::new();
         let mut to_stop: Vec<LaneRuntime> = Vec::new();
@@ -1179,29 +1199,44 @@ impl PoolManager {
                 inner.options.size = size;
                 return Ok(size);
             }
-            if size < inner.lanes.len() {
-                while inner.lanes.len() > size {
-                    if let Some(lane) = inner.lanes.pop() {
+            let managed_before = inner.lanes.iter().filter(|lane| lane.managed).count();
+            if size < managed_before {
+                // Remove managed lanes from the tail; static fronts are not
+                // part of `size` and stay untouched.
+                let mut removed = 0usize;
+                let mut i = inner.lanes.len();
+                while i > 0 && removed < managed_before - size {
+                    i -= 1;
+                    if inner.lanes[i].managed {
+                        let lane = inner.lanes.remove(i);
                         to_stop.push(runtime_of(&lane));
+                        removed += 1;
                     }
                 }
-            } else if size > inner.lanes.len() {
+            } else if size > managed_before {
                 let Some(template) = inner.options.template.clone() else {
                     return Err(PoolError::bad_request(
                         "size exceeds configured static lanes",
                     ));
                 };
                 let now = now_ms();
-                while inner.lanes.len() < size {
-                    let slot = inner.lanes.len();
-                    let mut seed = template.seed(slot);
+                let mut next_slot = inner
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.slot)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                for managed_index in managed_before..size {
+                    let mut seed = template.seed(managed_index);
                     seed.account = pick_account_locked(&mut inner.accounts, now);
-                    let mut lane = Lane::new(slot, seed);
+                    let mut lane = Lane::new(next_slot, seed);
                     lane.generation = 1;
                     lane.state = LaneState::Starting;
                     let runtime = runtime_of(&lane);
                     inner.lanes.push(lane);
                     to_start.push(runtime);
+                    next_slot = next_slot.saturating_add(1);
                 }
             }
             inner.options.size = size;
@@ -1411,19 +1446,39 @@ fn build_accounts(options: &PoolOptions) -> Vec<AccountSlot> {
 }
 
 fn build_initial_lanes(options: &PoolOptions, accounts: &mut [AccountSlot], now: i64) -> Vec<Lane> {
-    let mut seeds = options.seeds.clone();
-    if seeds.is_empty() {
-        if let Some(template) = &options.template {
-            let count = options.size.max(1);
-            seeds = (0..count).map(|slot| template.seed(slot)).collect();
+    // Static fronts (mihomo listeners, external tunnels) are NOT managed
+    // lanes: the pool cannot handshake or redraw them, and they must never
+    // consume `pool.size` slots. The Go daemon runs `size` managed WARP lanes
+    // PLUS every `pool.static` entry; the live config has 20 + 210. Seeding
+    // both from the same vector and truncating to `size` silently dropped the
+    // entire static supply (measured 2026-12-11: 2 static + size 1 produced a
+    // one-lane pool with no WARP lane).
+    let mut managed: Vec<LaneSeed> = options
+        .seeds
+        .iter()
+        .filter(|seed| seed.managed)
+        .cloned()
+        .collect();
+    let mut statics: Vec<LaneSeed> = options
+        .seeds
+        .iter()
+        .filter(|seed| !seed.managed)
+        .cloned()
+        .collect();
+    let mut seeds = if let Some(template) = &options.template {
+        let target = options.size.max(1);
+        while managed.len() < target {
+            managed.push(template.seed(managed.len()));
         }
-    } else if let Some(template) = &options.template {
-        while seeds.len() < options.size {
-            let slot = seeds.len();
-            seeds.push(template.seed(slot));
-        }
-    }
-    if options.size > 0 && seeds.len() > options.size {
+        managed.truncate(target);
+        managed.append(&mut statics);
+        managed
+    } else {
+        let mut all = managed;
+        all.append(&mut statics);
+        all
+    };
+    if options.template.is_none() && options.size > 0 && seeds.len() > options.size {
         seeds.truncate(options.size);
     }
     let mut lanes: Vec<Lane> = seeds
@@ -1946,6 +2001,30 @@ mod tests {
             inner.lanes[1].account.clone()
         };
         assert_eq!(after_redraw, kept);
+    }
+
+    #[test]
+    fn mixed_pool_keeps_static_fronts_outside_size() {
+        let options = PoolOptions {
+            enabled: true,
+            size: 1,
+            seeds: vec![
+                LaneSeed::static_lane("m-a", "127.0.0.1:28000", "127.0.0.1:28050", None, None),
+                LaneSeed::static_lane("m-b", "127.0.0.1:28001", "127.0.0.1:28051", None, None),
+            ],
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28010,
+                base_http: 28060,
+            }),
+            ..Default::default()
+        };
+        let mut accounts: Vec<AccountSlot> = Vec::new();
+        let lanes = build_initial_lanes(&options, &mut accounts, 0);
+        assert_eq!(lanes.len(), 3);
+        assert_eq!(lanes.iter().filter(|lane| lane.managed).count(), 1);
+        assert_eq!(lanes.iter().filter(|lane| !lane.managed).count(), 2);
+        assert_eq!(lanes.iter().find(|lane| lane.managed).unwrap().id, "lane-0");
     }
 
     #[test]

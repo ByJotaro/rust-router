@@ -15,9 +15,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rr_common::Lane;
-use rr_store::{EventRow, NewEvent, NewRequest, Store, StoreError, UsageDayRow, UsageProviderRow};
+use rr_store::{
+    EventRow, NewEvent, NewRequest, RequestRow, Store, StoreError, UsageDayRow, UsageProviderRow,
+};
 
-use crate::ledger::{redact_upstream, Ledger, RequestRecord, ResponseRecord, UpstreamRecord};
+use crate::ledger::{
+    redact_upstream, Ledger, Price, RequestRecord, ResponseRecord, UpstreamRecord,
+};
 use crate::stream::Usage;
 
 /// A pending turn older than this is dropped; it cannot be completed by a
@@ -42,6 +46,7 @@ struct Pending {
 pub struct StoreLedger {
     store: Mutex<Store>,
     pending: Mutex<HashMap<String, Pending>>,
+    prices: Mutex<HashMap<String, Price>>,
     path: PathBuf,
 }
 
@@ -52,6 +57,7 @@ impl StoreLedger {
         Ok(Self {
             store: Mutex::new(store),
             pending: Mutex::new(HashMap::new()),
+            prices: Mutex::new(HashMap::new()),
             path,
         })
     }
@@ -60,6 +66,7 @@ impl StoreLedger {
         Ok(Self {
             store: Mutex::new(Store::open_in_memory()?),
             pending: Mutex::new(HashMap::new()),
+            prices: Mutex::new(HashMap::new()),
             path: PathBuf::new(),
         })
     }
@@ -110,6 +117,12 @@ impl StoreLedger {
         self.store().recent_events(limit).unwrap_or_default()
     }
 
+    /// Request journal, newest first. The UI treats this as process history:
+    /// an empty ledger is honest, a query failure is surfaced by the caller.
+    pub fn request_logs(&self, limit: u32) -> Result<Vec<RequestRow>, StoreError> {
+        self.store().request_logs(limit)
+    }
+
     fn flush(&self, id: &str) -> Option<NewRequest> {
         let pending = {
             let mut map = self.pending();
@@ -140,6 +153,13 @@ impl StoreLedger {
         } else {
             pending.provider
         };
+        let cost_cents = self
+            .prices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&provider)
+            .map(|price| price.cents(usage.prompt_tokens, usage.completion_tokens))
+            .unwrap_or(0);
         Some(NewRequest {
             ts: None,
             rid: pending
@@ -170,7 +190,7 @@ impl StoreLedger {
             cache_write: usage.cache_write,
             reasoning: usage.reasoning,
             compressed: usage.compressed,
-            cost_cents: 0,
+            cost_cents,
             combo_name: String::new(),
             combo_step_id: String::new(),
             combo_path: Vec::new(),
@@ -187,6 +207,12 @@ impl StoreLedger {
 }
 
 impl Ledger for StoreLedger {
+    fn set_prices(&self, prices: HashMap<String, Price>) {
+        *self
+            .prices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prices;
+    }
     fn request(&self, rec: RequestRecord) {
         let id = rec.id.clone();
         {
@@ -362,6 +388,24 @@ mod tests {
         assert_eq!(totals.requests, 1);
         assert_eq!(totals.errors, 1);
         assert!(ledger.pending().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cost_is_computed_from_the_price_table() {
+        let dir = temp_dir("store-ledger-cost");
+        let ledger = StoreLedger::open(dir.join("arouter.db")).unwrap();
+        ledger.set_prices(HashMap::from([(
+            "mock".to_string(),
+            Price {
+                input_per_1m: 1_000_000.0,
+                output_per_1m: 1_000_000.0,
+            },
+        )]));
+        record(&ledger, "r3", 200);
+        let totals = ledger.usage_totals(90).unwrap();
+        // (7 + 3) tokens at $1 per token = $10 = 1000 cents.
+        assert_eq!(totals.cost_cents, 1000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -57,6 +57,45 @@ pub fn day_from_ts(ts: &str) -> Option<String> {
     Some(ts[..10].to_string())
 }
 
+/// Parse a canonical `YYYY-MM-DDTHH:MM:SSZ` timestamp into unix milliseconds.
+///
+/// Returns `None` for anything else; callers that only display a timestamp
+/// keep the raw string instead of inventing a time.
+pub fn unix_ms_from_ts(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() < 20 || b[10] != b'T' || b[19] != b'Z' {
+        return None;
+    }
+    if !b[..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> i64 { ts[from..to].parse::<i64>().ok().unwrap_or(0) };
+    let (y, m, d) = (num(0, 4), num(5, 7), num(8, 10));
+    let (hh, mm, ss) = (num(11, 13), num(14, 16), num(17, 19));
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let secs = days_from_civil(y, m, d) * DAY_SECS + hh * 3600 + mm * 60 + ss;
+    Some(secs * 1000)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Normalize a Go RFC3339 timestamp to `YYYY-MM-DDTHH:MM:SSZ` when it already
 /// carries a `Z` suffix; otherwise return it unchanged. Imports use SQLite's
 /// `strftime` for offset-bearing values, so this only needs the common case.
@@ -99,6 +138,12 @@ mod tests {
             day_from_ts("2026-12-11T23:59:59Z").as_deref(),
             Some("2026-12-11")
         );
+        assert_eq!(
+            unix_ms_from_ts("2026-12-11T00:00:00Z"),
+            Some(1_796_947_200_000)
+        );
+        assert_eq!(unix_ms_from_ts("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_ms_from_ts("2026-12-11 00:00:00"), None);
         assert_eq!(
             normalize_z("2026-12-11T01:02:03.456Z"),
             "2026-12-11T01:02:03Z"

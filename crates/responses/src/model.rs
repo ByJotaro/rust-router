@@ -60,9 +60,11 @@ impl ResponsesRequest {
 
     /// Validate the fields this gateway can honour.
     ///
-    /// `previous_response_id` chaining and `store: true` are rejected: the
-    /// gateway is stateless, so pretending to remember a response would make
-    /// a later turn silently wrong.
+    /// `previous_response_id` and `store` are accepted exactly as Go's gateway
+    /// accepts them: chaining is stateless, so the id is echoed for
+    /// correlation but never resolved to stored items, and `store` is echoed
+    /// without implying retention. Only a request with no usable input is
+    /// rejected, matching Go's two messages (`responses_in.go`).
     pub fn validate(&self) -> Result<(), AdapterError> {
         if self
             .model
@@ -73,25 +75,22 @@ impl ResponsesRequest {
         {
             return Err(AdapterError::invalid("field 'model' is required"));
         }
-        if let Some(prev) = self
-            .previous_response_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Err(AdapterError::unsupported(format!(
-                "previous_response_id chaining is not supported (got '{prev}'); send the full input each turn"
-            )));
-        }
-        if self.store == Some(true) {
-            return Err(AdapterError::unsupported(
-                "store:true is not supported by this stateless gateway; send store:false or omit it",
+        if matches!(self.input.as_ref(), None | Some(Value::Null)) {
+            let has_previous = self
+                .previous_response_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_previous {
+                return Err(AdapterError::invalid(
+                    "previous_response_id chaining is stateless: send full 'input' each turn",
+                ));
+            }
+            return Err(AdapterError::invalid(
+                "field 'input' is required (or 'previous_response_id' with appended input)",
             ));
         }
-        match &self.input {
-            None | Some(Value::Null) => Err(AdapterError::invalid("field 'input' is required")),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -167,7 +166,10 @@ impl ResponseContext {
             temperature: req.temperature.unwrap_or(1.0),
             top_p: req.top_p.unwrap_or(1.0),
             parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
-            store: false,
+            // Go echoes `store` with an absent value read as `true`
+            // (`responsesStoreEcho`), and echoes a supplied
+            // `previous_response_id` without resolving it.
+            store: req.store.unwrap_or(true),
             reasoning: echo_reasoning(req.reasoning.as_ref()),
             metadata: echo_metadata(req.metadata.as_ref()),
             text: echo_text(req.text.as_ref()),
@@ -183,7 +185,12 @@ impl ResponseContext {
                 .as_deref()
                 .map(|s| Value::String(s.to_string()))
                 .unwrap_or(Value::Null),
-            previous_response_id: Value::Null,
+            previous_response_id: req
+                .previous_response_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
         }
     }
 }

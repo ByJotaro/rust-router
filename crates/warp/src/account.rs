@@ -276,6 +276,15 @@ pub fn list_accounts(dir: impl AsRef<Path>) -> io::Result<Vec<AccountInfo>> {
 /// distinct; the Rust pool can therefore rotate accounts by directory.
 pub async fn register(accounts_dir: impl AsRef<Path>) -> Result<Identity> {
     let accounts_dir = accounts_dir.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || register_sync(accounts_dir))
+        .await
+        .map_err(|e| WarpError::Registration(format!("join: {e}")))?
+}
+
+/// Blocking registration used by background account-pool jobs. Same wire
+/// request and on-disk layout as [`register`]; callers own the thread.
+pub fn register_sync(accounts_dir: impl AsRef<Path>) -> Result<Identity> {
+    let accounts_dir = accounts_dir.as_ref().to_path_buf();
     let mut rng = rand::rngs::OsRng;
     let mut private = [0u8; 32];
     rng.fill_bytes(&mut private);
@@ -283,9 +292,7 @@ pub async fn register(accounts_dir: impl AsRef<Path>) -> Result<Identity> {
     let public = boringtun::x25519::PublicKey::from(&secret);
     let public_b64 = base64::engine::general_purpose::STANDARD.encode(public.to_bytes());
 
-    let identity = tokio::task::spawn_blocking(move || blocking_register(&public_b64))
-        .await
-        .map_err(|e| WarpError::Registration(format!("join: {e}")))??;
+    let identity = blocking_register(&public_b64)?;
     let identity = Identity {
         private_key: base64::engine::general_purpose::STANDARD.encode(private),
         ..identity

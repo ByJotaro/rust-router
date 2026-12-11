@@ -23,10 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::Serialize;
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::manager::{PoolManager, ProxyLease};
@@ -463,6 +465,16 @@ pub struct ProxyFrontConfig {
     pub http_listen: String,
     pub socks_listen: String,
     pub connect_timeout: Duration,
+    /// `token` (Go default) or `loopback` (explicit local ACL; no
+    /// credentials, listeners must be loopback). There is no open mode.
+    pub auth_mode: String,
+    /// Client-facing proxy credential; the same value is accepted as the
+    /// SOCKS5 RFC 1929 password and as HTTP Basic password / Bearer token.
+    pub auth_token: String,
+    /// Permit non-loopback listeners. Required (with token auth) for LAN use.
+    pub allow_lan: bool,
+    /// Concurrent front connection cap; 0 means no cap.
+    pub max_conns: usize,
 }
 
 impl Default for ProxyFrontConfig {
@@ -471,8 +483,126 @@ impl Default for ProxyFrontConfig {
             http_listen: "127.0.0.1:28000".to_string(),
             socks_listen: "127.0.0.1:28001".to_string(),
             connect_timeout: Duration::from_secs(15),
+            auth_mode: "loopback".to_string(),
+            auth_token: String::new(),
+            allow_lan: false,
+            max_conns: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontAuthMode {
+    Token,
+    Loopback,
+}
+
+#[derive(Clone)]
+struct FrontAuth {
+    mode: FrontAuthMode,
+    token: Arc<String>,
+}
+
+impl FrontAuth {
+    fn from_config(config: &ProxyFrontConfig) -> io::Result<Self> {
+        let mode = match config.auth_mode.as_str() {
+            "" | "token" => FrontAuthMode::Token,
+            "loopback" => FrontAuthMode::Loopback,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("proxy auth: unknown auth_mode {other:?} (want token|loopback)"),
+                ))
+            }
+        };
+        match mode {
+            FrontAuthMode::Token => {
+                if config.auth_token.len() < 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "proxy auth: token mode requires auth_token (min 8 chars); refusing an unauthenticated proxy",
+                    ));
+                }
+            }
+            FrontAuthMode::Loopback => {
+                if config.allow_lan {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "proxy auth: auth_mode=loopback cannot be combined with allow_lan (that would be an open proxy)",
+                    ));
+                }
+                for listen in [&config.http_listen, &config.socks_listen] {
+                    let addr = listen.parse::<SocketAddr>().map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("proxy auth: loopback mode needs an IP:port listener {listen:?}: {err}"),
+                        )
+                    })?;
+                    if !addr.ip().is_loopback() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("proxy auth: auth_mode=loopback requires loopback listeners, got {listen}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            mode,
+            token: Arc::new(config.auth_token.clone()),
+        })
+    }
+
+    fn http_authorized(&self, head: &[u8]) -> bool {
+        if self.mode == FrontAuthMode::Loopback {
+            return true;
+        }
+        let text = String::from_utf8_lossy(head);
+        for line in text.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("proxy-authorization") {
+                continue;
+            }
+            let value = value.trim();
+            if let Some(token) = value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+            {
+                return constant_time_eq(token.trim().as_bytes(), self.token.as_bytes());
+            }
+            if let Some(encoded) = value
+                .strip_prefix("Basic ")
+                .or_else(|| value.strip_prefix("basic "))
+            {
+                let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(encoded.trim())
+                else {
+                    return false;
+                };
+                let Ok(raw) = String::from_utf8(raw) else {
+                    return false;
+                };
+                let Some((_user, pass)) = raw.split_once(':') else {
+                    return false;
+                };
+                return constant_time_eq(pass.as_bytes(), self.token.as_bytes());
+            }
+            return false;
+        }
+        false
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub struct ProxyFront {
@@ -489,6 +619,7 @@ impl ProxyFront {
         connector: Arc<dyn LaneConnector>,
         config: ProxyFrontConfig,
     ) -> io::Result<Self> {
+        let auth = Arc::new(FrontAuth::from_config(&config)?);
         let http_listener = TcpListener::bind(&config.http_listen).await?;
         let socks_listener = TcpListener::bind(&config.socks_listen).await?;
         let http_addr = http_listener.local_addr()?;
@@ -499,12 +630,15 @@ impl ProxyFront {
         let (shutdown, rx_http) = watch::channel(false);
         let rx_socks = shutdown.subscribe();
         let timeout = config.connect_timeout;
+        let limit = (config.max_conns > 0).then(|| Arc::new(Semaphore::new(config.max_conns)));
         let http_task = tokio::spawn(serve_http(
             http_listener,
             pool.clone(),
             connector.clone(),
             metrics.clone(),
             timeout,
+            auth.clone(),
+            limit.clone(),
             rx_http,
         ));
         let socks_task = tokio::spawn(serve_socks(
@@ -513,6 +647,8 @@ impl ProxyFront {
             connector,
             metrics.clone(),
             timeout,
+            auth,
+            limit,
             rx_socks,
         ));
         Ok(Self {
@@ -552,6 +688,8 @@ async fn serve_http(
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
+    auth: Arc<FrontAuth>,
+    limit: Option<Arc<Semaphore>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -564,6 +702,16 @@ async fn serve_http(
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    let permit = match &limit {
+                        Some(sem) => match sem.clone().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                metrics.record_rejected();
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     let local = stream
                         .local_addr()
                         .map(|addr| addr.to_string())
@@ -571,8 +719,10 @@ async fn serve_http(
                     let pool = pool.clone();
                     let connector = connector.clone();
                     let metrics = metrics.clone();
+                    let auth = auth.clone();
                     tokio::spawn(async move {
-                        handle_http(stream, peer.to_string(), local, pool, connector, metrics, timeout)
+                        let _permit = permit;
+                        handle_http(stream, peer.to_string(), local, pool, connector, metrics, timeout, auth)
                             .await;
                     });
                 }
@@ -593,6 +743,7 @@ async fn handle_http(
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
+    auth: Arc<FrontAuth>,
 ) {
     let _conn = open_conn(&metrics, "TCP", local, peer);
     metrics.record_request();
@@ -607,6 +758,17 @@ async fn handle_http(
             }
         };
     let (request, leftover) = head;
+    if !auth.http_authorized(&request) {
+        metrics.record_rejected();
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                  Proxy-Authenticate: Basic realm=\"warp-router\"\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
     let target = match parse_connect(&request) {
         Ok(target) => target,
         Err(ConnectError::Method) => {
@@ -665,6 +827,8 @@ async fn serve_socks(
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
+    auth: Arc<FrontAuth>,
+    limit: Option<Arc<Semaphore>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -677,6 +841,16 @@ async fn serve_socks(
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    let permit = match &limit {
+                        Some(sem) => match sem.clone().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                metrics.record_rejected();
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     let local = stream
                         .local_addr()
                         .map(|addr| addr.to_string())
@@ -684,8 +858,10 @@ async fn serve_socks(
                     let pool = pool.clone();
                     let connector = connector.clone();
                     let metrics = metrics.clone();
+                    let auth = auth.clone();
                     tokio::spawn(async move {
-                        handle_socks(stream, peer.to_string(), local, pool, connector, metrics, timeout)
+                        let _permit = permit;
+                        handle_socks(stream, peer.to_string(), local, pool, connector, metrics, timeout, auth)
                             .await;
                     });
                 }
@@ -706,30 +882,76 @@ async fn handle_socks(
     connector: Arc<dyn LaneConnector>,
     metrics: Arc<ProxyMetrics>,
     timeout: Duration,
+    auth: Arc<FrontAuth>,
 ) {
     let _conn = open_conn(&metrics, "TCP", local, peer);
     metrics.record_request();
 
-    // Greeting: VER, NMETHODS, METHODS (no auth only).
+    // Greeting: VER, NMETHODS, METHODS. Token mode requires RFC 1929 user/
+    // pass (0x02); loopback mode is the explicit local ACL and uses no-auth.
     let greeting = tokio::time::timeout(timeout, async {
         let mut head = [0u8; 2];
         client.read_exact(&mut head).await?;
-        if head[0] != 5 || head[1] == 0 {
-            return Ok::<bool, io::Error>(false);
+        if head[0] != 5 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported SOCKS version",
+            ));
         }
         let mut methods = vec![0u8; head[1] as usize];
         client.read_exact(&mut methods).await?;
-        Ok(methods.contains(&0))
+        Ok::<Vec<u8>, io::Error>(methods)
     })
     .await;
-    let no_auth = matches!(greeting, Ok(Ok(true)));
-    if !no_auth {
-        metrics.record_rejected();
-        let _ = client.write_all(&[5, 0xff]).await;
-        return;
-    }
-    if client.write_all(&[5, 0]).await.is_err() {
-        return;
+    let methods = match greeting {
+        Ok(Ok(methods)) => methods,
+        _ => {
+            metrics.record_rejected();
+            let _ = client.write_all(&[5, 0xff]).await;
+            return;
+        }
+    };
+    match auth.mode {
+        FrontAuthMode::Token => {
+            if !methods.contains(&2) {
+                metrics.record_rejected();
+                let _ = client.write_all(&[5, 0xff]).await;
+                return;
+            }
+            if client.write_all(&[5, 2]).await.is_err() {
+                return;
+            }
+            let authenticated = tokio::time::timeout(timeout, async {
+                let mut head = [0u8; 2];
+                client.read_exact(&mut head).await?;
+                if head[0] != 1 {
+                    return Ok::<bool, io::Error>(false);
+                }
+                let mut user = vec![0u8; head[1] as usize];
+                client.read_exact(&mut user).await?;
+                let mut plen = [0u8; 1];
+                client.read_exact(&mut plen).await?;
+                let mut pass = vec![0u8; plen[0] as usize];
+                client.read_exact(&mut pass).await?;
+                Ok(constant_time_eq(&pass, auth.token.as_bytes()))
+            })
+            .await;
+            if !matches!(authenticated, Ok(Ok(true))) {
+                metrics.record_rejected();
+                let _ = client.write_all(&[1, 1]).await;
+                return;
+            }
+            if client.write_all(&[1, 0]).await.is_err() {
+                return;
+            }
+        }
+        FrontAuthMode::Loopback => {
+            // Go parity: the explicit local ACL accepts the greeting and
+            // chooses no-auth regardless of the offered methods.
+            if client.write_all(&[5, 0]).await.is_err() {
+                return;
+            }
+        }
     }
 
     // Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT.
@@ -760,7 +982,6 @@ async fn handle_socks(
         pool: pool.clone(),
         lease_id: lease.lease.lease_id.clone(),
     };
-
     let mut upstream = match connect_lane(&connector, &lease, &target, timeout).await {
         Ok(stream) => stream,
         Err(_) => {
@@ -997,18 +1218,24 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
             loop {
-                match stream.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stream.write_all(&buf[..n]).await.is_err() {
-                            break;
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => break,
-                }
+                });
             }
         });
         addr
@@ -1045,6 +1272,7 @@ mod tests {
                 http_listen: "127.0.0.1:0".into(),
                 socks_listen: "127.0.0.1:0".into(),
                 connect_timeout: Duration::from_secs(30),
+                ..ProxyFrontConfig::default()
             },
         )
         .await
@@ -1079,6 +1307,7 @@ mod tests {
                 http_listen: "127.0.0.1:0".into(),
                 socks_listen: "127.0.0.1:0".into(),
                 connect_timeout: Duration::from_secs(30),
+                ..ProxyFrontConfig::default()
             },
         )
         .await
@@ -1145,7 +1374,9 @@ mod tests {
             seeds: vec![lane],
             ..PoolOptions::default()
         };
-        let manager = PoolManager::new(options, Arc::new(crate::driver::StaticDriver::new()));
+        // The static seeding path is what this test exercises; a synthetic
+        // driver keeps the lane up without a real egress probe.
+        let manager = PoolManager::new(options, Arc::new(crate::driver::MockDriver::new()));
         manager.start();
 
         let front = ProxyFront::start(
@@ -1158,6 +1389,7 @@ mod tests {
                 http_listen: "127.0.0.1:0".into(),
                 socks_listen: "127.0.0.1:0".into(),
                 connect_timeout: Duration::from_secs(30),
+                ..ProxyFrontConfig::default()
             },
         )
         .await
@@ -1176,6 +1408,248 @@ mod tests {
             accepted.load(Ordering::SeqCst),
             "upstream proxy was bypassed"
         );
+    }
+
+    const AUTH_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn token_front(max_conns: usize) -> ProxyFront {
+        ProxyFront::start(
+            mock_pool(1),
+            Arc::new(DirectConnector::new(Duration::from_secs(30))),
+            ProxyFrontConfig {
+                http_listen: "127.0.0.1:0".into(),
+                socks_listen: "127.0.0.1:0".into(),
+                connect_timeout: Duration::from_secs(30),
+                auth_mode: "token".into(),
+                auth_token: AUTH_TOKEN.into(),
+                allow_lan: false,
+                max_conns,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_token_auth_requires_valid_basic_or_bearer() {
+        let target = echo_server().await;
+        let front = token_front(0).await;
+
+        let mut client = Client::connect(front.http_addr()).await.unwrap();
+        let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(b"HTTP/1.1 407"), "{head:?}");
+        assert!(String::from_utf8_lossy(&head).contains("Proxy-Authenticate"));
+        drop(client);
+
+        let mut client = Client::connect(front.http_addr()).await.unwrap();
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic d3Jvbmc6d3Jvbmc=\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(b"HTTP/1.1 407"), "{head:?}");
+        drop(client);
+
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{AUTH_TOKEN}"));
+        let mut client = Client::connect(front.http_addr()).await.unwrap();
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {basic}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+        client.write_all(b"authed").await.unwrap();
+        let mut echoed = [0u8; 6];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"authed");
+        drop(client);
+
+        let mut client = Client::connect(front.http_addr()).await.unwrap();
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Bearer {AUTH_TOKEN}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+    }
+
+    #[tokio::test]
+    async fn socks_token_auth_uses_rfc1929_password() {
+        let target = echo_server().await;
+        let front = token_front(0).await;
+
+        let mut client = Client::connect(front.socks_addr()).await.unwrap();
+        client.write_all(&[5, 2, 0, 2]).await.unwrap();
+        let mut choice = [0u8; 2];
+        client.read_exact(&mut choice).await.unwrap();
+        assert_eq!(choice, [5, 2]);
+        let mut auth = vec![1u8, 4];
+        auth.extend_from_slice(b"warp");
+        auth.push(AUTH_TOKEN.len() as u8);
+        auth.extend_from_slice(AUTH_TOKEN.as_bytes());
+        client.write_all(&auth).await.unwrap();
+        let mut auth_reply = [0u8; 2];
+        client.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [1, 0]);
+
+        let port = target.port();
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&port.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0);
+        client.write_all(b"socks-token").await.unwrap();
+        let mut echoed = [0u8; 11];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"socks-token");
+        drop(client);
+
+        let mut client = Client::connect(front.socks_addr()).await.unwrap();
+        client.write_all(&[5, 2, 0, 2]).await.unwrap();
+        client.read_exact(&mut choice).await.unwrap();
+        let mut auth = vec![1u8, 4];
+        auth.extend_from_slice(b"warp");
+        auth.push(5);
+        auth.extend_from_slice(b"wrong");
+        client.write_all(&auth).await.unwrap();
+        client.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn max_conns_rejects_excess_connections() {
+        let target = echo_server().await;
+        let front = token_front(1).await;
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{AUTH_TOKEN}"));
+        let connect = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {basic}\r\n\r\n"
+        );
+        let mut first = Client::connect(front.http_addr()).await.unwrap();
+        first.write_all(connect.as_bytes()).await.unwrap();
+        let head = read_head(&mut first).await;
+        assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+
+        let mut second = Client::connect(front.http_addr()).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .expect("cap must close the excess connection promptly")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        first.shutdown().await.unwrap();
+        drop(first);
+        for _ in 0..20 {
+            if front.metrics().snapshot().active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut admitted = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut client = Client::connect(front.http_addr()).await.unwrap();
+            client.write_all(connect.as_bytes()).await.unwrap();
+            let mut head = [0u8; 12];
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), client.read(&mut head)).await
+            else {
+                continue;
+            };
+            if n >= 12 && head.starts_with(b"HTTP/1.1 200") {
+                admitted = true;
+                break;
+            }
+        }
+        assert!(
+            admitted,
+            "a permit must be released after the first tunnel closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_socks_chooses_no_auth_for_any_greeting() {
+        let target = echo_server().await;
+        let front = ProxyFront::start(
+            mock_pool(1),
+            Arc::new(DirectConnector::new(Duration::from_secs(30))),
+            ProxyFrontConfig {
+                http_listen: "127.0.0.1:0".into(),
+                socks_listen: "127.0.0.1:0".into(),
+                connect_timeout: Duration::from_secs(30),
+                auth_mode: "loopback".into(),
+                auth_token: String::new(),
+                allow_lan: false,
+                max_conns: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = Client::connect(front.socks_addr()).await.unwrap();
+        // A Go-parity loopback front does not require the no-auth method to
+        // be offered; it still selects no-auth.
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        let mut choice = [0u8; 2];
+        client.read_exact(&mut choice).await.unwrap();
+        assert_eq!(choice, [5, 0]);
+
+        let port = target.port();
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&port.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0);
+        client.write_all(b"loopback").await.unwrap();
+        let mut echoed = [0u8; 8];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"loopback");
+    }
+
+    #[tokio::test]
+    async fn loopback_auth_refuses_lan_and_non_loopback_listeners() {
+        let err = ProxyFront::start(
+            mock_pool(1),
+            Arc::new(DirectConnector::new(Duration::from_secs(5))),
+            ProxyFrontConfig {
+                http_listen: "127.0.0.1:0".into(),
+                socks_listen: "127.0.0.1:0".into(),
+                connect_timeout: Duration::from_secs(5),
+                auth_mode: "loopback".into(),
+                auth_token: String::new(),
+                allow_lan: true,
+                max_conns: 0,
+            },
+        )
+        .await
+        .err()
+        .expect("loopback+allow_lan must be rejected");
+        assert!(err.to_string().contains("open proxy"), "{err}");
+
+        let err = ProxyFront::start(
+            mock_pool(1),
+            Arc::new(DirectConnector::new(Duration::from_secs(5))),
+            ProxyFrontConfig {
+                http_listen: "0.0.0.0:0".into(),
+                socks_listen: "127.0.0.1:0".into(),
+                connect_timeout: Duration::from_secs(5),
+                auth_mode: "loopback".into(),
+                auth_token: String::new(),
+                allow_lan: false,
+                max_conns: 0,
+            },
+        )
+        .await
+        .err()
+        .expect("non-loopback listener must be rejected");
+        assert!(err.to_string().contains("loopback"), "{err}");
     }
 
     #[test]

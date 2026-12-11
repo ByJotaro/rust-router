@@ -33,7 +33,7 @@ mod netstack;
 mod proxy;
 mod transport;
 
-pub use account::{list_accounts, register, AccountInfo, Identity};
+pub use account::{list_accounts, register, register_sync, AccountInfo, Identity};
 pub use driver::{loopback, DriverLaneStatus, WarpDriver, WarpDriverConfig};
 pub use error::{Result, WarpError};
 pub use lane::{group64, parse_public_ip, EgressInfo, LaneConfig, LaneStatus, WarpLane};

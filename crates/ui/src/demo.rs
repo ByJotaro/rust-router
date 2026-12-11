@@ -12,8 +12,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use crate::api::{ApiMode, ApiResult, EventStream, RemoteEvent, UiApi};
 use crate::model::{
     ActionResult, GatewayStats, KeyView, LaneView, LogEntry, LogLevel, Notice, PanelSnapshot,
+    PoolAccount, PoolAccounts, PoolBackend, PoolEndpoint, PoolJob, PoolServers, PoolStatusView,
     PoolView, ProviderKeyView, ProviderState, ProviderView, RequestRow, SeriesPoint, SettingsView,
-    UiAction, UiEvent,
+    UiAction, UiEvent, WrouterStatus,
+};
+use crate::pool_api::{
+    ActiveResult, ConnectResult, DeletedResult, DisconnectResult, JobAccepted, PoolApi, PoolError,
+    PoolRotateResult, RotateResult, ScanResult,
 };
 
 const DEMO_EPOCH_MS: i64 = 1_796_947_200_000; // 2026-12-11T00:00:00Z
@@ -203,6 +208,81 @@ impl UiApi for DemoApi {
                     ActionResult::err(format!("key {name} not found"))
                 }
             }
+            UiAction::CreateKey {
+                name,
+                models,
+                tokens_per_day,
+                requests_per_day,
+                no_log,
+            } => {
+                let key_id = format!("vk_demo{}", st.snapshot.keys.len() + 1);
+                let secret = format!("sk-rr-demo-{key_id}");
+                st.snapshot.keys.push(KeyView {
+                    name: name.clone(),
+                    masked: "sk-rr-demo…".to_owned(),
+                    models: models.clone(),
+                    revoked: false,
+                    no_log: *no_log,
+                    quota_tokens: *tokens_per_day,
+                    quota_reqs: *requests_per_day,
+                    budget_cents: 0,
+                    usage_tokens: 0,
+                    usage_reqs: 0,
+                    usage_cents: 0,
+                });
+                DemoApi::push_log(
+                    &mut st,
+                    LogLevel::Info,
+                    "keys",
+                    format!("virtual key {name} created"),
+                );
+                ActionResult {
+                    ok: true,
+                    message: format!("key {key_id} created"),
+                    secret,
+                    key_id,
+                    supported: Vec::new(),
+                    unavailable: Vec::new(),
+                }
+            }
+            UiAction::UpsertProvider {
+                name,
+                base_url,
+                models,
+                api_keys: _,
+                transport,
+                proxy: _,
+            } => {
+                if let Some(provider) = st.snapshot.providers.iter_mut().find(|p| &p.name == name) {
+                    provider.base_url = base_url.clone();
+                    provider.models = models.clone();
+                    provider.kind = transport.clone();
+                    DemoApi::push_log(
+                        &mut st,
+                        LogLevel::Info,
+                        "providers",
+                        format!("provider {name} saved"),
+                    );
+                    ActionResult::ok(format!("provider {name} saved"))
+                } else {
+                    ActionResult::err(format!("provider {name} not found"))
+                }
+            }
+            UiAction::DeleteProvider { name } => {
+                let before = st.snapshot.providers.len();
+                st.snapshot.providers.retain(|p| &p.name != name);
+                if st.snapshot.providers.len() == before {
+                    ActionResult::err(format!("provider {name} not found"))
+                } else {
+                    DemoApi::push_log(
+                        &mut st,
+                        LogLevel::Info,
+                        "providers",
+                        format!("provider {name} deleted"),
+                    );
+                    ActionResult::ok(format!("provider {name} deleted"))
+                }
+            }
             UiAction::ClearLogs => {
                 st.snapshot.logs.clear();
                 st.snapshot.generated_at_ms = DEMO_EPOCH_MS + 9 * 3_600_000;
@@ -219,6 +299,396 @@ impl UiApi for DemoApi {
         });
         DemoApi::emit(&mut st, notice);
         Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic wrouter double for `--demo`, screenshots and tests
+// ---------------------------------------------------------------------------
+
+/// In-process pool API double: two accounts, three servers (up / down /
+/// scanning) and a four-lane pool. Every action mutates this state only.
+pub struct DemoPoolApi {
+    state: Arc<Mutex<DemoPoolState>>,
+}
+
+struct DemoPoolState {
+    status: WrouterStatus,
+    accounts: Vec<PoolAccount>,
+    active: String,
+    servers: Vec<PoolEndpoint>,
+    pool: PoolStatusView,
+    job: Option<PoolJob>,
+    next_account: u32,
+}
+
+impl DemoPoolApi {
+    pub fn new() -> Self {
+        let accounts = vec![
+            PoolAccount {
+                id: "acct-demo-1".to_owned(),
+                created_at: "2026-12-11T08:00:00Z".to_owned(),
+                virtual_ip: "172.16.0.2".to_owned(),
+                active: true,
+                healthy: Some(true),
+            },
+            PoolAccount {
+                id: "acct-demo-2".to_owned(),
+                created_at: "2026-12-11T08:05:00Z".to_owned(),
+                virtual_ip: "172.16.0.3".to_owned(),
+                active: false,
+                healthy: Some(true),
+            },
+        ];
+        let servers = vec![
+            PoolEndpoint {
+                addr: "162.159.192.1:2408".to_owned(),
+                rtt_ms: 42,
+                scanned_at: "2026-12-11T09:50:00Z".to_owned(),
+                colo: "DME".to_owned(),
+                country: "US".to_owned(),
+                lat: 55.75,
+                lon: 37.61,
+                dead: false,
+                fail_count: 0,
+                last_probe: "2026-12-11T09:50:00Z".to_owned(),
+                last_ok: "2026-12-11T09:50:00Z".to_owned(),
+                name: Some("us-1".to_owned()),
+                status: Some("up".to_owned()),
+            },
+            PoolEndpoint {
+                addr: "162.159.192.2:2408".to_owned(),
+                rtt_ms: 0,
+                scanned_at: "2026-12-11T09:50:00Z".to_owned(),
+                colo: "FRA".to_owned(),
+                country: "DE".to_owned(),
+                lat: 50.11,
+                lon: 8.68,
+                dead: true,
+                fail_count: 4,
+                last_probe: "2026-12-11T09:50:00Z".to_owned(),
+                last_ok: String::new(),
+                name: Some("eu-1".to_owned()),
+                status: Some("down".to_owned()),
+            },
+            PoolEndpoint {
+                addr: "162.159.192.3:2408".to_owned(),
+                rtt_ms: 0,
+                scanned_at: "2026-12-11T09:50:00Z".to_owned(),
+                colo: "SIN".to_owned(),
+                country: "SG".to_owned(),
+                lat: 1.35,
+                lon: 103.82,
+                dead: false,
+                fail_count: 0,
+                last_probe: String::new(),
+                last_ok: String::new(),
+                name: Some("ap-1".to_owned()),
+                status: Some("scanning".to_owned()),
+            },
+        ];
+        let backends = vec![
+            PoolBackend {
+                id: "b0".to_owned(),
+                socks_addr: "127.0.0.1:8120".to_owned(),
+                http_addr: "127.0.0.1:8620".to_owned(),
+                public_ip: "104.28.1.2".to_owned(),
+                colo: "DME".to_owned(),
+                country: "US".to_owned(),
+                state: "up".to_owned(),
+                endpoint: "162.159.192.1:2408".to_owned(),
+                err: String::new(),
+                anycast: false,
+            },
+            PoolBackend {
+                id: "b1".to_owned(),
+                socks_addr: "127.0.0.1:8121".to_owned(),
+                http_addr: "127.0.0.1:8621".to_owned(),
+                public_ip: "104.28.2.3".to_owned(),
+                colo: "FRA".to_owned(),
+                country: "DE".to_owned(),
+                state: "up".to_owned(),
+                endpoint: "162.159.192.2:2408".to_owned(),
+                err: String::new(),
+                anycast: false,
+            },
+            PoolBackend {
+                id: "b2".to_owned(),
+                socks_addr: "127.0.0.1:8122".to_owned(),
+                http_addr: "127.0.0.1:8622".to_owned(),
+                public_ip: "104.28.3.4".to_owned(),
+                colo: "SIN".to_owned(),
+                country: "SG".to_owned(),
+                state: "up".to_owned(),
+                endpoint: "162.159.192.3:2408".to_owned(),
+                err: String::new(),
+                anycast: false,
+            },
+            PoolBackend {
+                id: "b3".to_owned(),
+                socks_addr: "127.0.0.1:8123".to_owned(),
+                http_addr: "127.0.0.1:8623".to_owned(),
+                public_ip: String::new(),
+                colo: String::new(),
+                country: String::new(),
+                state: "down".to_owned(),
+                endpoint: "162.159.192.4:2408".to_owned(),
+                err: "handshake timeout".to_owned(),
+                anycast: false,
+            },
+        ];
+        let job = PoolJob {
+            id: "job-demo-scan-1".to_owned(),
+            kind: "scan".to_owned(),
+            state: "running".to_owned(),
+            message: "probing 3 endpoints".to_owned(),
+            progress: 42,
+            created: "2026-12-11T09:50:00Z".to_owned(),
+        };
+        let status = WrouterStatus {
+            connected: true,
+            active_account_id: "acct-demo-1".to_owned(),
+            public_ip: "104.28.1.2".to_owned(),
+            warp_on: true,
+            latency_ms: 42,
+            socks_addr: "127.0.0.1:1080".to_owned(),
+            http_addr: "127.0.0.1:8118".to_owned(),
+            server: "162.159.192.1:2408".to_owned(),
+            colo: "DME".to_owned(),
+            rotate_mode: "manual".to_owned(),
+            rotate_interval_s: 0,
+            mode: "proxy".to_owned(),
+            version: "0.1.0-demo".to_owned(),
+            pool_enabled: true,
+            pool_active: 3,
+            pool_size: 4,
+            pool_unique: 4,
+            proxy_auth_mode: "token".to_owned(),
+            pool_rotation: "sticky_destination".to_owned(),
+            ..WrouterStatus::default()
+        };
+        let pool = PoolStatusView {
+            enabled: true,
+            state: "ready".to_owned(),
+            size: 4,
+            backends,
+            epoch: Some(7),
+        };
+        Self {
+            state: Arc::new(Mutex::new(DemoPoolState {
+                status,
+                accounts,
+                active: "acct-demo-1".to_owned(),
+                servers,
+                pool,
+                job: Some(job),
+                next_account: 3,
+            })),
+        }
+    }
+}
+
+impl Default for DemoPoolApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PoolApi for DemoPoolApi {
+    fn mode(&self) -> ApiMode {
+        ApiMode::Mock
+    }
+
+    fn endpoint(&self) -> String {
+        "demo://wrouter".to_owned()
+    }
+
+    fn status(&self) -> Result<WrouterStatus, PoolError> {
+        Ok(self.state.lock().unwrap().status.clone())
+    }
+
+    fn accounts(&self) -> Result<PoolAccounts, PoolError> {
+        let st = self.state.lock().unwrap();
+        Ok(PoolAccounts {
+            accounts: st.accounts.clone(),
+            active: st.active.clone(),
+        })
+    }
+
+    fn create_accounts(&self, count: u32, delay_s: u32) -> Result<JobAccepted, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let count = count.max(1);
+        for _ in 0..count {
+            let n = st.next_account;
+            st.next_account += 1;
+            st.accounts.push(PoolAccount {
+                id: format!("acct-demo-{n}"),
+                created_at: "2026-12-11T10:00:00Z".to_owned(),
+                virtual_ip: format!("172.16.0.{}", 1 + n.min(250)),
+                active: false,
+                healthy: Some(true),
+            });
+        }
+        let job_id = format!("job-demo-accounts-{}", st.next_account);
+        st.job = Some(PoolJob {
+            id: job_id.clone(),
+            kind: "accounts".to_owned(),
+            state: "done".to_owned(),
+            message: format!("{count} accounts registered (delay {delay_s}s, demo)"),
+            progress: 100,
+            created: "2026-12-11T10:00:00Z".to_owned(),
+        });
+        Ok(JobAccepted { job_id })
+    }
+
+    fn set_active_account(&self, id: &str) -> Result<ActiveResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        if !st.accounts.iter().any(|account| account.id == id) {
+            return Err(PoolError::new(format!("unknown account: {id}")));
+        }
+        for account in &mut st.accounts {
+            account.active = account.id == id;
+        }
+        st.active = id.to_owned();
+        st.status.active_account_id = id.to_owned();
+        Ok(ActiveResult {
+            active: id.to_owned(),
+        })
+    }
+
+    fn delete_account(&self, id: &str) -> Result<DeletedResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let before = st.accounts.len();
+        st.accounts.retain(|account| account.id != id);
+        if st.accounts.len() == before {
+            return Err(PoolError::new(format!("unknown account: {id}")));
+        }
+        if st.active == id {
+            st.active.clear();
+            st.status.active_account_id.clear();
+        }
+        Ok(DeletedResult {
+            deleted: id.to_owned(),
+        })
+    }
+
+    fn rotate_accounts(&self, mode: &str, interval_s: u32) -> Result<RotateResult, PoolError> {
+        if !matches!(mode, "manual" | "roundrobin") {
+            return Err(PoolError::new(format!("unknown rotate mode {mode:?}")));
+        }
+        let mut st = self.state.lock().unwrap();
+        st.status.rotate_mode = mode.to_owned();
+        st.status.rotate_interval_s = i64::from(interval_s);
+        Ok(RotateResult {
+            mode: mode.to_owned(),
+        })
+    }
+
+    fn servers(&self) -> Result<PoolServers, PoolError> {
+        Ok(PoolServers {
+            servers: self.state.lock().unwrap().servers.clone(),
+        })
+    }
+
+    fn scan_servers(&self, _timeout_ms: u32, _ipv4: bool) -> Result<ScanResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let scan_id = "job-demo-scan-2".to_owned();
+        if let Some(server) = st.servers.get_mut(2) {
+            server.status = Some("scanning".to_owned());
+        }
+        st.job = Some(PoolJob {
+            id: scan_id.clone(),
+            kind: "scan".to_owned(),
+            state: "running".to_owned(),
+            message: "probing 3 endpoints".to_owned(),
+            progress: 58,
+            created: "2026-12-11T10:00:00Z".to_owned(),
+        });
+        Ok(ScanResult { scan_id })
+    }
+
+    fn job(&self, id: &str) -> Result<PoolJob, PoolError> {
+        let st = self.state.lock().unwrap();
+        match &st.job {
+            Some(job) if job.id == id => Ok(job.clone()),
+            _ => Err(PoolError {
+                message: format!("unknown job: {id}"),
+                status: Some(404),
+            }),
+        }
+    }
+
+    fn pool(&self) -> Result<PoolStatusView, PoolError> {
+        Ok(self.state.lock().unwrap().pool.clone())
+    }
+
+    fn rotate_pool(&self) -> Result<PoolRotateResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let epoch = st.pool.epoch.unwrap_or(0) + 1;
+        st.pool.epoch = Some(epoch);
+        st.pool.state = "ready".to_owned();
+        for (i, backend) in st.pool.backends.iter_mut().enumerate() {
+            if backend.state == "up" {
+                backend.public_ip = format!("104.28.{}.{}", i + 1, (epoch % 250) as u8 + 1);
+            }
+        }
+        let respawned = st.pool.size as i64;
+        Ok(PoolRotateResult {
+            rotated: true,
+            respawned,
+        })
+    }
+
+    fn connect(&self, server: Option<&str>) -> Result<ConnectResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        let picked = server
+            .and_then(|wanted| {
+                st.servers
+                    .iter()
+                    .find(|endpoint| endpoint.addr == wanted || endpoint.label() == wanted)
+                    .cloned()
+            })
+            .or_else(|| st.servers.iter().find(|endpoint| endpoint.up()).cloned())
+            .ok_or_else(|| PoolError::new("no server available"))?;
+        st.status.connected = true;
+        st.status.server = picked.addr.clone();
+        st.status.colo = picked.colo.clone();
+        st.status.public_ip = st
+            .pool
+            .backends
+            .iter()
+            .find(|backend| backend.up())
+            .map(|backend| backend.public_ip.clone())
+            .unwrap_or_else(|| "104.28.1.2".to_owned());
+        st.status.warp_on = true;
+        st.status.connecting = false;
+        Ok(ConnectResult {
+            status: "connecting".to_owned(),
+        })
+    }
+
+    fn disconnect(&self) -> Result<DisconnectResult, PoolError> {
+        let mut st = self.state.lock().unwrap();
+        st.status.connected = false;
+        st.status.warp_on = false;
+        st.status.public_ip.clear();
+        st.status.latency_ms = 0;
+        Ok(DisconnectResult {
+            status: "disconnected".to_owned(),
+        })
+    }
+
+    fn last_job_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .job
+            .as_ref()
+            .map(|job| job.id.clone())
+    }
+
+    fn clear_last_job(&self) {
+        self.state.lock().unwrap().job = None;
     }
 }
 
@@ -362,6 +832,11 @@ fn build_providers() -> Vec<ProviderView> {
             requests: 184_220,
             errors: 3_114,
             latency_ms: 842,
+            breaker: "closed".to_owned(),
+            breaker_until_s: 0,
+            breaker_failures: 0,
+            last_err: String::new(),
+            disabled_models: Vec::new(),
             keys: provider_keys("oc", 10, 8, 120_000),
         },
         ProviderView {
@@ -376,6 +851,11 @@ fn build_providers() -> Vec<ProviderView> {
             requests: 91_402,
             errors: 14_903,
             latency_ms: 1_920,
+            breaker: "open".to_owned(),
+            breaker_until_s: (DEMO_EPOCH_MS / 1000) + 600,
+            breaker_failures: 7,
+            last_err: "upstream 429: daily free-tier budget exhausted".to_owned(),
+            disabled_models: vec!["qwen3.8-8b".to_owned()],
             keys: provider_keys("iw", 5, 2, 44_000),
         },
         ProviderView {
@@ -390,6 +870,11 @@ fn build_providers() -> Vec<ProviderView> {
             requests: 62_811,
             errors: 402,
             latency_ms: 611,
+            breaker: "closed".to_owned(),
+            breaker_until_s: 0,
+            breaker_failures: 0,
+            last_err: String::new(),
+            disabled_models: Vec::new(),
             keys: provider_keys("da", 3, 3, 21_000),
         },
         ProviderView {
@@ -404,6 +889,11 @@ fn build_providers() -> Vec<ProviderView> {
             requests: 21_550,
             errors: 21_104,
             latency_ms: 3_500,
+            breaker: "open".to_owned(),
+            breaker_until_s: (DEMO_EPOCH_MS / 1000) + 1_200,
+            breaker_failures: 12,
+            last_err: "upstream 503: service unavailable".to_owned(),
+            disabled_models: Vec::new(),
             keys: provider_keys("ovh", 3, 0, 8_000),
         },
         ProviderView {
@@ -418,6 +908,11 @@ fn build_providers() -> Vec<ProviderView> {
             requests: 5_331,
             errors: 0,
             latency_ms: 4,
+            breaker: "closed".to_owned(),
+            breaker_until_s: 0,
+            breaker_failures: 0,
+            last_err: String::new(),
+            disabled_models: Vec::new(),
             keys: provider_keys("mock", 1, 1, 5_331),
         },
     ]
@@ -619,6 +1114,7 @@ fn build_logs() -> Vec<LogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool_api::PoolAction;
 
     #[test]
     fn demo_is_deterministic() {
@@ -662,5 +1158,99 @@ mod tests {
         let snap = api.snapshot().unwrap();
         let key = snap.keys.iter().find(|k| k.name == "frontend").unwrap();
         assert!(key.revoked);
+    }
+
+    #[test]
+    fn demo_pool_serves_deterministic_topology() {
+        let api = DemoPoolApi::new();
+        let snap = api.snapshot();
+        assert_eq!(snap.accounts.len(), 2);
+        assert_eq!(snap.active_account, "acct-demo-1");
+        assert_eq!(snap.servers.len(), 3);
+        assert_eq!(snap.servers[0].state_label(), "up");
+        assert_eq!(snap.servers[1].state_label(), "down");
+        assert_eq!(snap.servers[2].state_label(), "scanning");
+        let pool = snap.pool.as_ref().expect("demo pool");
+        assert_eq!(pool.backends.len(), 4);
+        assert_eq!(pool.up(), 3);
+        assert_eq!(pool.epoch, Some(7));
+        assert!(snap.status.as_ref().expect("demo status").connected);
+        assert!(snap.section_errors().is_empty());
+    }
+
+    #[test]
+    fn demo_pool_actions_mutate_state_only() {
+        let api = DemoPoolApi::new();
+        let created = api
+            .action(&PoolAction::CreateAccounts {
+                count: 2,
+                delay_s: 0,
+            })
+            .unwrap();
+        assert!(created.contains("job-demo-accounts"));
+        assert_eq!(api.snapshot().accounts.len(), 4);
+
+        let set = api
+            .action(&PoolAction::SetActive {
+                id: "acct-demo-2".into(),
+            })
+            .unwrap();
+        assert!(set.contains("acct-demo-2"));
+        let accounts = api.snapshot().accounts;
+        assert!(
+            accounts
+                .iter()
+                .find(|a| a.id == "acct-demo-2")
+                .unwrap()
+                .active
+        );
+        assert!(
+            !accounts
+                .iter()
+                .find(|a| a.id == "acct-demo-1")
+                .unwrap()
+                .active
+        );
+
+        api.action(&PoolAction::RotateAccounts {
+            mode: "roundrobin".into(),
+            interval_s: 300,
+        })
+        .unwrap();
+        let status = api.status().unwrap();
+        assert_eq!(status.rotate_mode, "roundrobin");
+        assert_eq!(status.rotate_interval_s, 300);
+
+        api.action(&PoolAction::ScanServers {
+            timeout_ms: 1500,
+            ipv4: false,
+        })
+        .unwrap();
+        assert_eq!(api.snapshot().job.expect("scan job").progress, 58);
+
+        let rotated = api.action(&PoolAction::RotatePool).unwrap();
+        assert!(rotated.contains("4 respawned"));
+        assert_eq!(api.snapshot().pool.unwrap().epoch, Some(8));
+
+        api.action(&PoolAction::Disconnect).unwrap();
+        assert!(!api.status().unwrap().connected);
+        api.action(&PoolAction::Connect {
+            server: Some("us-1".into()),
+        })
+        .unwrap();
+        assert!(api.status().unwrap().connected);
+
+        let deleted = api
+            .action(&PoolAction::DeleteAccount {
+                id: "acct-demo-1".into(),
+            })
+            .unwrap();
+        assert!(deleted.contains("acct-demo-1"));
+        assert_eq!(api.snapshot().accounts.len(), 3);
+        assert!(api
+            .action(&PoolAction::DeleteAccount {
+                id: "missing".into(),
+            })
+            .is_err());
     }
 }

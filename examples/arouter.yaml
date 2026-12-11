@@ -37,3 +37,10 @@ providers:
       - mock-reasoning
       - mock-empty
       - mock-redirect
+
+# USD per one million tokens, keyed by provider name. The ledger stores whole
+# cents; a provider without a row keeps cost_cents at zero.
+prices:
+  mock:
+    cost_per_1m_in: 0.15
+    cost_per_1m_out: 0.60

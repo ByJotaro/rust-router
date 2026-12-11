@@ -308,14 +308,56 @@ a durable key rotation until the store is wired.
 
 ## 7. Live migration / two-daemon cutover protocol
 
-**Status: rehearsal only until the live dataplane is implemented.** `wrouter`
-currently supports `pool.mode: mock|static`; it cannot replace the live WARP
-daemon at `8787`. `arouter` does not yet read the Go `state.db` or the full Go
-config. Do not cut over either live listener on the strength of the mock
-stand.
+**Status: the dataplane and config import are implemented; the cutover is a
+two-daemon rehearsal, not a drop-in done.** `wrouter` runs `mock`, `static` and
+`warp` drivers in one process, reads the Go `config.yaml` subset (`api`, `pool`,
+`proxy`, `warp.size/endpoints`, `static`) and runs WARP lanes with HTTP/SOCKS
+fronts. The Go-only keys (`driver`, `accounts_dir`) are appended in the runtime
+copy; the account files are read-only. `arouter` reads the Go provider/key
+tables and the OpenAI surface, but not `state.db`; its admin revocations and
+usage counters restart with the process. MASQUE/mihomo paths, TUN/VPN mode and
+SOCKS5 UDP are not implemented.
+
+Measured stand (2026-12-11, 10 WARP lanes from copied accounts, old burned
+identities): 10 of 20 sequential gateway requests returned 200, 8 returned 429
+and 2 hit the client timeout; 49 lane redraws happened during the run. This
+proves rotation works end-to-end, not that the current identity set has
+enough fresh `/64`s for production.
 
 The safe order is separate for the two daemons, with a rollback point at every
 step.
+
+### 7.0 One-command production start (Windows)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-stack.ps1 -Restart
+```
+
+The script stops only processes started from `D:\rust-router` and the
+production data roots, copies the live Go configs, appends the WARP driver and
+accounts directory, starts `wrouter` on `8787`, `arouter` on `9001` (UI
+`9002`), waits for authenticated readiness, then opens the native panel.
+Runtime state and logs default to `D:\rust-router` (`RR_HOME` overrides);
+nothing in the start path writes to a full `C:` drive. Cutover from the Go
+daemons additionally needs `-StopLegacy`, which stops every `ai-router` and
+`warp-router` process by name, so use it only in a maintenance window.
+
+Rollback (one command):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-go-stack.ps1
+```
+
+It stops only the Rust production processes whose command line names
+`D:\rust-router`, starts the Go `warp-router -cli` and
+`ai-router serve --config <live> --minimized` daemons, and waits for both
+listeners. It leaves a listener that is already up alone and never edits either
+config. Use `-KeepRust` to skip the stop step and `-WhatIf` to preview.
+The Go autostart/watchdog ownership is not modified by this repository.
+
+A Rust daemon with `enc:v1` provider keys needs the same
+`STORAGE_ENCRYPTION_KEY` User environment variable that wrote them; both start
+scripts fail early instead of silently dropping those keys.
 
 ### 7.1 Freeze and copy (read-only)
 

@@ -8,7 +8,14 @@ rust-version.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 rr-common = { path = "../../crates/common" }
+rr-control = { path = "../../crates/control" }
 rr-gateway = { path = "../../crates/gateway" }
+rr-store = { path = "../../crates/store" }
+getrandom = "0.2"
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

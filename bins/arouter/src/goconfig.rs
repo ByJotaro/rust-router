@@ -1,0 +1,400 @@
+//! Import a Go `ai-router` `config.yaml` into the Rust runtime config.
+//!
+//! The Rust gateway deliberately has a smaller runtime surface than the Go
+//! daemon. This converter maps every field the runtime can honour and returns
+//! an explicit warning for each mapped-away field instead of silently
+//! pretending parity.
+
+use rr_gateway::{Config, PriceConfig, ProviderConfig, VirtualKeyConfig};
+use rr_store::config::{ArouterConfig, ProviderConf};
+
+#[derive(Debug)]
+pub struct Converted {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
+
+/// Load either the native Rust config or a Go `ai-router` YAML.
+///
+/// Native parsing is tried first. A Go config has `providers` as a mapping
+/// (the native shape is a list), so a type mismatch falls back to the Go
+/// schema; malformed native configs still surface their own error when the Go
+/// schema cannot parse them either.
+pub fn load(path: &std::path::Path) -> Result<Converted, String> {
+    match Config::load(path) {
+        Ok(config) => Ok(Converted {
+            config,
+            warnings: Vec::new(),
+        }),
+        Err(native_err) => match ArouterConfig::load(path) {
+            Ok(go) => Ok(convert(&go)),
+            Err(go_err) => Err(format!(
+                "config is neither native Rust nor Go ai-router:\n  native: {native_err}\n  go: {go_err}"
+            )),
+        },
+    }
+}
+
+pub fn convert(go: &ArouterConfig) -> Converted {
+    let mut warnings = Vec::new();
+    let listen = format!("{}:{}", go.server.host, go.server.port);
+    let mut providers = Vec::new();
+    let mut prices = std::collections::HashMap::new();
+    let mut pool_url = None;
+    let mut pool_token = None;
+
+    for (name, p) in &go.providers {
+        providers.push(convert_provider(name, p, &mut warnings));
+        if is_gate_mode(&p.transport.mode) {
+            if pool_url.is_none() && !p.transport.api_url.trim().is_empty() {
+                pool_url = Some(p.transport.api_url.clone());
+            }
+            if pool_token.is_none() && !p.transport.token.trim().is_empty() {
+                pool_token = Some(p.transport.token.clone());
+            }
+        }
+        if p.disabled_models.len() > 0 {
+            // Handled in convert_provider; this branch keeps the field from
+            // looking unused if the provider has no models list.
+        }
+        if !p.model_map.is_empty() {
+            warnings.push(format!(
+                "provider {name}: model_map is not supported by the Rust runtime; upstream ids stay unchanged"
+            ));
+        }
+        if p.responses_api {
+            warnings.push(format!(
+                "provider {name}: responses_api is not a separate Rust route; /v1/responses is translated to chat"
+            ));
+        }
+        if !p.fallback.is_empty() {
+            warnings.push(format!(
+                "provider {name}: fallbacks are not applied by the Rust runtime"
+            ));
+        }
+        if !p.key_proxies.is_empty() || !p.disabled_keys.is_empty() {
+            warnings.push(format!(
+                "provider {name}: per-key proxy/disabled-key policy is not applied"
+            ));
+        }
+        if p.cost_per_1m_in > 0.0 || p.cost_per_1m_out > 0.0 {
+            prices.insert(
+                name.clone(),
+                PriceConfig {
+                    cost_per_1m_in: p.cost_per_1m_in,
+                    cost_per_1m_out: p.cost_per_1m_out,
+                },
+            );
+        }
+    }
+
+    let virtual_keys = go
+        .keys
+        .iter()
+        .filter(|k| !k.key.trim().is_empty())
+        .map(|k| VirtualKeyConfig {
+            name: if k.name.trim().is_empty() {
+                "key".to_string()
+            } else {
+                k.name.clone()
+            },
+            secret: k.key.clone(),
+            models: k.models.clone(),
+            requests_per_day: (k.quota_reqs > 0).then_some(k.quota_reqs as u64),
+            tokens_per_day: (k.quota_tokens > 0).then_some(k.quota_tokens as u64),
+            max_concurrency: None,
+        })
+        .collect::<Vec<_>>();
+    if go.keys.iter().any(|k| k.budget_usd > 0) {
+        warnings.push("keys: monthly budget_usd is not enforced (no price table)".into());
+    }
+    if !go.egress.base_url.trim().is_empty() || go.egress.enabled {
+        warnings.push(
+            "egress: global egress manager is not used; set per-provider transport.proxy_url/egress"
+                .into(),
+        );
+    }
+    if !go.hub.url.trim().is_empty() && go.hub.register {
+        warnings.push("hub: module registration is not implemented".into());
+    }
+    if !go.routing.tiers.is_empty() {
+        warnings.push(format!(
+            "routing.strategy={} and tiers are not applied; provider declaration order is used",
+            go.routing.strategy
+        ));
+    }
+
+    let config = Config {
+        listen: Some(listen),
+        admin_token: (!go.admin_token.trim().is_empty()).then(|| go.admin_token.clone()),
+        ui_token: None,
+        api_keys: Vec::new(),
+        virtual_keys,
+        control: rr_gateway::ControlConfig {
+            idempotency_ttl_seconds: if go.idempotency.enabled {
+                go.idempotency.ttl_seconds as u64
+            } else {
+                0
+            },
+            ..Default::default()
+        },
+        providers,
+        prices,
+        mock: false,
+        mock_listen: None,
+        ui_listen: None,
+        data_root: String::new(),
+        ledger: String::new(),
+        pool_url,
+        pool_token,
+        pool_static: Vec::new(),
+    };
+    Converted { config, warnings }
+}
+
+fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) -> ProviderConfig {
+    let gate = is_gate_mode(&p.transport.mode);
+    let transport = if gate { "gate" } else { "direct" };
+    if !gate && !p.transport.mode.trim().is_empty() && p.transport.mode != "direct" {
+        warnings.push(format!(
+            "provider {name}: transport.mode={} is not supported; using direct HTTP",
+            p.transport.mode
+        ));
+    }
+    if gate && p.transport.pool_api == "v2" {
+        warnings.push(format!(
+            "provider {name}: pool_api=v2 leases are not implemented; using the v1 acquire API"
+        ));
+    }
+    let proxy = if !p.egress.trim().is_empty() {
+        Some(p.egress.clone())
+    } else if !p.transport.proxy_url.trim().is_empty() {
+        Some(p.transport.proxy_url.clone())
+    } else {
+        None
+    };
+    if gate && proxy.is_some() && !p.transport.api_url.trim().is_empty() {
+        warnings.push(format!(
+            "provider {name}: both a static proxy and a pool API are configured; the pool lease wins"
+        ));
+    }
+    let mut models: Vec<String> = p
+        .models
+        .iter()
+        .filter(|m| !p.disabled_models.iter().any(|d| d == *m))
+        .cloned()
+        .collect();
+    if models.is_empty() && p.models.is_empty() {
+        models.push("*".into());
+    }
+    let mut keys = decrypt_keys(name, &p.api_keys, warnings);
+    match load_keys_file(&p.keys_file) {
+        Ok(extra) => {
+            for (key, proxy) in extra {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                if proxy.is_some() {
+                    warnings.push(format!(
+                        "provider {name}: keys_file proxy column is not applied; the key still loads"
+                    ));
+                }
+            }
+        }
+        Err(e) => warnings.push(format!(
+            "provider {name}: keys_file {} not loaded: {e}",
+            p.keys_file
+        )),
+    }
+    if !p.key_proxies.is_empty() {
+        warnings.push(format!(
+            "provider {name}: key_proxies is not applied by the Rust runtime"
+        ));
+    }
+    ProviderConfig {
+        name: name.to_string(),
+        base_url: p.base_url.clone(),
+        models,
+        api_keys: keys,
+        transport: transport.to_string(),
+        proxy,
+        auth_mode: p.auth_mode.clone(),
+        headers: p.headers.clone(),
+        user_agent: p.user_agent.clone(),
+        disabled_models: p.disabled_models.clone(),
+        model_reasoning: p.model_reasoning.clone(),
+    }
+}
+
+/// Decrypt `enc:v1` values with the same scrypt/AES-GCM format as the Go
+/// daemon. Plaintext passes through; a key that cannot be decrypted is
+/// dropped with a warning rather than sent upstream as ciphertext.
+fn decrypt_keys(name: &str, keys: &[String], warnings: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        match rr_store::decrypt_secret(key) {
+            Ok(plain) => {
+                if !plain.trim().is_empty() {
+                    out.push(plain);
+                }
+            }
+            Err(e) => warnings.push(format!("provider {name}: api key dropped: {e}")),
+        }
+    }
+    out
+}
+
+/// Read the Go append-only key feed: one `key` or `key<TAB>proxy` per line.
+fn load_keys_file(path: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, proxy) = match line.split_once('\t') {
+            Some((key, proxy)) => {
+                let proxy = proxy.trim();
+                (key.trim(), (!proxy.is_empty()).then(|| proxy.to_string()))
+            }
+            None => (line, None),
+        };
+        if !key.is_empty() {
+            out.push((key.to_string(), proxy));
+        }
+    }
+    Ok(out)
+}
+
+fn is_gate_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "gate" | "pool" | "warp" | "iprotate" | "cli" | "self_rotating"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GO_YAML: &str = r#"
+server:
+  host: 127.0.0.1
+  port: 9001
+admin_token: admin-secret
+idempotency:
+  enabled: true
+  ttl_seconds: 30
+provider_defaults:
+  key_swap: round_robin
+providers:
+  opencode:
+    type: openai-compatible
+    base_url: https://opencode.ai/inference/v1
+    api_keys: [public]
+    models: [deepseek-v4.1-flash-free]
+    disabled_models: [old-model]
+    transport:
+      mode: pool
+      api_url: http://127.0.0.1:18787
+      token: pool-token
+      pool_api: v1
+  plain:
+    type: openai-compatible
+    base_url: https://api.example/v1
+    api_keys: [sk-test]
+    models: [m1, m2]
+    disabled_models: [m2]
+    auth_mode: api-key
+    user_agent: lane/1
+    headers:
+      X-Lane: deepai
+    model_reasoning:
+      m1: max
+    cost_per_1m_in: 1.5
+    cost_per_1m_out: 2.5
+keys:
+  - name: client-a
+    key: sk-client-a
+    quota_tokens: 1000
+    quota_reqs: 10
+    models: [m1]
+    no_log: true
+"#;
+
+    #[test]
+    fn keys_file_appends_plaintext_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = dir.path().join("keys.txt");
+        std::fs::write(&feed, "sk-one\nsk-two\t127.0.0.1:1080\n# comment\n").unwrap();
+        let yaml = format!(
+            r#"
+providers:
+  lane:
+    type: openai-compatible
+    base_url: https://api.example/v1
+    api_keys: [sk-base]
+    models: [m1]
+    keys_file: {}
+"#,
+            feed.display()
+        );
+        let go = ArouterConfig::from_yaml(&yaml).unwrap();
+        let out = convert(&go);
+        let lane = &out.config.providers[0];
+        assert_eq!(lane.api_keys, vec!["sk-base", "sk-one", "sk-two"]);
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| w.contains("keys_file proxy column")));
+    }
+
+    #[test]
+    fn converts_go_schema_to_runtime_fields() {
+        let go = ArouterConfig::from_yaml(GO_YAML).unwrap();
+        let out = convert(&go);
+        assert_eq!(out.config.listen.as_deref(), Some("127.0.0.1:9001"));
+        assert_eq!(out.config.admin_token.as_deref(), Some("admin-secret"));
+        assert_eq!(
+            out.config.pool_url.as_deref(),
+            Some("http://127.0.0.1:18787")
+        );
+        assert_eq!(out.config.pool_token.as_deref(), Some("pool-token"));
+        assert_eq!(out.config.control.idempotency_ttl_seconds, 30);
+        assert_eq!(out.config.providers.len(), 2);
+        let opencode = &out.config.providers[0];
+        assert_eq!(opencode.transport, "gate");
+        assert_eq!(
+            opencode.models,
+            vec!["deepseek-v4.1-flash-free".to_string()]
+        );
+        let plain = &out.config.providers[1];
+        assert_eq!(plain.transport, "direct");
+        assert_eq!(plain.models, vec!["m1".to_string()]);
+        assert_eq!(plain.auth_mode, "api-key");
+        assert_eq!(plain.user_agent, "lane/1");
+        assert_eq!(
+            plain.headers.get("X-Lane").map(String::as_str),
+            Some("deepai")
+        );
+        assert_eq!(plain.disabled_models, vec!["m2".to_string()]);
+        assert_eq!(
+            plain.model_reasoning.get("m1").map(String::as_str),
+            Some("max")
+        );
+        assert_eq!(out.config.virtual_keys.len(), 1);
+        let key = &out.config.virtual_keys[0];
+        assert_eq!(key.secret, "sk-client-a");
+        assert_eq!(key.tokens_per_day, Some(1000));
+        assert_eq!(key.requests_per_day, Some(10));
+        let price = out.config.prices.get("plain").expect("price row");
+        assert_eq!(price.cost_per_1m_in, 1.5);
+        assert_eq!(price.cost_per_1m_out, 2.5);
+        assert!(!out.warnings.iter().any(|w| w.contains("cost accounting")));
+    }
+}

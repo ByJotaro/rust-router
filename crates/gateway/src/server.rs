@@ -1,9 +1,11 @@
-//! OpenAI-compatible HTTP surface: `/v1/chat/completions` (stream and
-//! non-stream) and `/v1/models`.
+//! OpenAI-compatible HTTP surface: `/v1/chat/completions`, `/v1/responses`
+//! (plus the `/responses` alias), and `/v1/models`.
 //!
-//! The handler never parses with a size limit: the client's request is read
-//! whole and forwarded whole. Streaming responses are relayed as they arrive;
-//! only the non-stream tool filter and the think-only retry read a full body.
+//! Every data-plane request body is capped at 64 MiB, the same cap Go's
+//! gateway enforces (`io.LimitReader(r.Body, 64<<20)` plus an explicit 413),
+//! and a caller without a bearer token is refused before the body is read.
+//! Streaming responses are relayed as they arrive; only the non-stream tool
+//! filter and the think-only retry read a full upstream body.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +20,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{Full, LengthLimitError};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use rr_control::{
@@ -28,7 +30,7 @@ use rr_control::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use crate::error::GatewayError;
 use crate::ledger::{Ledger, RequestRecord, ResponseRecord};
@@ -43,7 +45,7 @@ use crate::tools::{
     declared_tool_names, fill_reasoning_as_answer, filter_declared_tool_calls,
     retry_body_after_empty, think_only_body,
 };
-use crate::ui_api::{self, ActiveGuard, GatewayMetrics, LogLevel, LogRing, UiEvent};
+use crate::ui_api::{self, ActiveGuard, EventHub, GatewayMetrics, LogLevel, LogRing, StatusGate};
 
 const THINK_ONLY_RETRIES: u32 = 2;
 
@@ -59,6 +61,7 @@ pub struct PoolState {
 /// store is deliberate for the gateway process (the SQLite store owns durable
 /// request/usage history, not live quota leases).
 pub struct ControlPlane {
+    pub store: Arc<dyn ControlStore>,
     pub keys: KeyService,
     pub quota: QuotaGate,
     pub idempotency: Option<Idempotency>,
@@ -100,7 +103,12 @@ pub struct Gateway {
     pub data_root: String,
     pub metrics: Arc<GatewayMetrics>,
     pub logs: Arc<LogRing>,
-    pub events: broadcast::Sender<UiEvent>,
+    pub events: Arc<EventHub>,
+    /// Status frames compare against the last announced snapshot; uptime is
+    /// excluded so a ticking clock does not churn the replay ring.
+    pub(crate) status_gate: Mutex<StatusGate>,
+    /// Process start, for the status frame's `uptime_s`.
+    pub started: Instant,
     pub(crate) revoked_keys: Mutex<HashSet<String>>,
     pub(crate) client: HyperClient<HttpConnector, Full<Bytes>>,
     counter: AtomicU64,
@@ -109,14 +117,20 @@ pub struct Gateway {
 fn build_control(
     cfg: &ControlConfig,
     virtual_keys: &[VirtualKeyConfig],
+    durable: Option<Arc<dyn ControlStore>>,
 ) -> Option<Arc<ControlPlane>> {
     let has_limits = cfg.global_requests_per_day.is_some()
         || cfg.global_tokens_per_day.is_some()
         || cfg.global_max_concurrency.is_some();
-    if virtual_keys.is_empty() && cfg.idempotency_ttl_seconds == 0 && !has_limits {
+    if virtual_keys.is_empty()
+        && cfg.idempotency_ttl_seconds == 0
+        && !has_limits
+        && durable.is_none()
+    {
         return None;
     }
-    let store: Arc<dyn ControlStore> = Arc::new(MemoryControlStore::new());
+    let store: Arc<dyn ControlStore> =
+        durable.unwrap_or_else(|| Arc::new(MemoryControlStore::new()));
     let clock = Arc::new(SystemClock);
     let keys = KeyService::new(store.clone(), clock.clone());
     for vk in virtual_keys {
@@ -157,7 +171,7 @@ fn build_control(
     );
     let idempotency = (cfg.idempotency_ttl_seconds > 0).then(|| {
         Idempotency::new(
-            store,
+            store.clone(),
             clock,
             Duration::from_secs(cfg.idempotency_ttl_seconds),
         )
@@ -168,6 +182,7 @@ fn build_control(
         "gateway control plane enabled"
     );
     Some(Arc::new(ControlPlane {
+        store,
         keys,
         quota,
         idempotency,
@@ -177,7 +192,7 @@ fn build_control(
 
 impl Gateway {
     pub fn new(cfg: Config, ledger: Arc<dyn Ledger>) -> Arc<Self> {
-        Self::build(cfg, ledger, None, None)
+        Self::build(cfg, ledger, None, None, None)
     }
 
     /// SQLite-backed totals in the panel, with the same router contract.
@@ -186,7 +201,18 @@ impl Gateway {
         ledger: Arc<dyn Ledger>,
         store: Option<Arc<StoreLedger>>,
     ) -> Arc<Self> {
-        Self::build(cfg, ledger, store, None)
+        Self::build(cfg, ledger, store, None, None)
+    }
+
+    /// Like [`Self::new_with_store`], but the key/quota/idempotency plane
+    /// persists through `control_store` instead of process memory.
+    pub fn new_with_control_store(
+        cfg: Config,
+        ledger: Arc<dyn Ledger>,
+        store: Option<Arc<StoreLedger>>,
+        control_store: Option<Arc<dyn ControlStore>>,
+    ) -> Arc<Self> {
+        Self::build(cfg, ledger, store, None, control_store)
     }
 
     /// Test hook: inject a router already carrying gate clients and a pool.
@@ -196,7 +222,7 @@ impl Gateway {
         store: Option<Arc<StoreLedger>>,
         router: Router,
     ) -> Arc<Self> {
-        Self::build(cfg, ledger, store, Some(router))
+        Self::build(cfg, ledger, store, Some(router), None)
     }
 
     fn build(
@@ -204,10 +230,11 @@ impl Gateway {
         ledger: Arc<dyn Ledger>,
         store: Option<Arc<StoreLedger>>,
         router: Option<Router>,
+        control_store: Option<Arc<dyn ControlStore>>,
     ) -> Arc<Self> {
         let admin_token = cfg.admin_token.clone().filter(|t| !t.trim().is_empty());
         let api_keys = cfg.api_keys.clone();
-        let control = build_control(&cfg.control, &cfg.virtual_keys);
+        let control = build_control(&cfg.control, &cfg.virtual_keys, control_store);
         let ui_token = cfg
             .ui_token
             .clone()
@@ -215,7 +242,8 @@ impl Gateway {
             .or_else(|| admin_token.clone());
         let ui_listen = cfg.ui_listen.clone();
         let data_root = cfg.data_root.clone();
-        let (events, _) = broadcast::channel(1024);
+        let started = Instant::now();
+        let events = Arc::new(EventHub::new());
         let injected_pool = router.as_ref().and_then(|r| r.pool().cloned());
         let pool = injected_pool.or_else(|| {
             cfg.pool_url
@@ -254,6 +282,8 @@ impl Gateway {
             metrics: Arc::new(GatewayMetrics::new()),
             logs: Arc::new(LogRing::default()),
             events,
+            status_gate: Mutex::new(StatusGate::default()),
+            started,
             revoked_keys: Mutex::new(HashSet::new()),
             client: ui_api::new_http_client(),
             counter: AtomicU64::new(1),
@@ -269,6 +299,8 @@ impl Gateway {
         AxumRouter::new()
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/responses", post(responses))
+            // Go serves the Responses API on both paths (gateway.go).
+            .route("/responses", post(responses))
             .route("/v1/models", get(models))
             .route("/healthz", get(|| async { "ok" }))
             .with_state(self.clone())
@@ -345,6 +377,21 @@ impl Gateway {
                 "control store failed: {e}"
             ))),
         }
+    }
+
+    /// First-phase authentication, run before the request body is read.
+    ///
+    /// Mirrors Go's early `authenticate` call in `handleChat`/`handleResponses`
+    /// (`internal/gateway/gateway.go`): it only proves a bearer token was
+    /// presented. The token is verified against the key store after parsing,
+    /// because scope and model allowlists need the requested model.
+    fn pre_authenticate(&self, headers: &HeaderMap) -> Result<(), GatewayError> {
+        if !self.auth_required() {
+            return Ok(());
+        }
+        Self::bearer(headers)
+            .map(|_| ())
+            .ok_or_else(|| GatewayError::Unauthorized("missing bearer token".into()))
     }
 
     /// Admit a keyed request, replay an idempotent non-stream result, and
@@ -498,6 +545,91 @@ struct ChatRequest {
     stream: bool,
 }
 
+/// Shared request-body cap, byte-for-byte the Go gateway's
+/// `io.LimitReader(r.Body, 64<<20)` + explicit 413
+/// (`internal/gateway/gateway.go`, `internal/gateway/responses_in.go`).
+/// A text-only 500k-character prompt is ~2-5 MB, so only oversized image
+/// payloads ever reach the cap.
+const MAX_BODY_BYTES: usize = 64 << 20;
+
+/// Go's chat 413 message (it names the image case because that is the only
+/// payload class that reaches the cap).
+const BODY_TOO_LARGE_CHAT: &str =
+    "request body exceeds 64MB cap (text-only 500k fits ~2-5MB; images excluded)";
+
+/// Go's responses 413 message.
+const BODY_TOO_LARGE_RESPONSES: &str = "request body exceeds 64MB cap";
+
+enum BodyRead {
+    Body(Bytes),
+    TooLarge,
+    Failed(String),
+}
+
+/// Read a request body under the shared cap.
+///
+/// Reads one byte past the cap so a body of exactly the cap is
+/// distinguishable from a smaller one; Go rejects `len(body) == cap` too.
+async fn read_body(body: Body) -> BodyRead {
+    match to_bytes(body, MAX_BODY_BYTES.saturating_add(1)).await {
+        Ok(bytes) if bytes.len() >= MAX_BODY_BYTES => BodyRead::TooLarge,
+        Ok(bytes) => BodyRead::Body(bytes),
+        Err(e) if is_length_limit(&e) => BodyRead::TooLarge,
+        Err(e) => BodyRead::Failed(e.to_string()),
+    }
+}
+
+/// `to_bytes` reports an over-limit body as `LengthLimitError` somewhere in
+/// the error chain; any other error is a transport failure.
+fn is_length_limit(err: &axum::Error) -> bool {
+    use std::error::Error as _;
+    let mut source: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(current) = source {
+        if current.is::<LengthLimitError>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// OpenAI-shaped 413 for an oversized chat body (Go `writeErr`).
+fn payload_too_large_response(message: &str) -> Response {
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "payload_too_large",
+        }
+    });
+    Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// `AI_ROUTER_ALLOW_ALL_TOOLS=1` is the operator escape hatch from Go's
+/// gateway: it disables the declared-tool filter on every relay path (the
+/// filter re-marshals tool-call frames, a loss surface the operator may
+/// choose to avoid). Unset or any other value keeps the filter unchanged.
+fn allow_all_tools() -> bool {
+    std::env::var("AI_ROUTER_ALLOW_ALL_TOOLS")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
+/// The declared-tool allowlist for one request, honouring the operator
+/// switch. `None` disables filtering (fail-open), `Some(set)` filters to the
+/// client's own tools.
+fn request_tool_allowlist(body: &[u8]) -> Option<HashSet<String>> {
+    if allow_all_tools() {
+        None
+    } else {
+        declared_tool_names(body)
+    }
+}
+
 async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     // Capture headers before consuming the request body: key scope and model
     // allowlists need the parsed model, while idempotency needs the headers.
@@ -506,9 +638,16 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = match to_bytes(req.into_body(), usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => {
+    // Auth FIRST (Go handleChat): an unauthenticated caller is refused before
+    // a 64 MiB body is read. The full key/scope check runs after parsing
+    // because it needs the requested model.
+    if let Err(e) = gw.pre_authenticate(&headers) {
+        return error_response(&e);
+    }
+    let body = match read_body(req.into_body()).await {
+        BodyRead::Body(b) => b,
+        BodyRead::TooLarge => return payload_too_large_response(BODY_TOO_LARGE_CHAT),
+        BodyRead::Failed(e) => {
             let err = GatewayError::BadRequest(format!("failed to read request body: {e}"));
             return error_response(&err);
         }
@@ -556,7 +695,7 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
         body: body.clone(),
     });
 
-    let declared = declared_tool_names(&body);
+    let declared = request_tool_allowlist(&body);
     let first = match gw
         .router
         .call(&id, &parsed.model, body.clone(), parsed.stream)
@@ -572,6 +711,18 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
                 format!("{id} upstream error: {}", e.message()),
             );
             record_error(&gw, &id, &e);
+            let (status, _, _) = e.http_parts();
+            gw.emit_turn_event(
+                &id,
+                &parsed.model,
+                "",
+                "",
+                "/v1/chat/completions",
+                status,
+                started.elapsed(),
+                &Default::default(),
+                &e.message(),
+            );
             if let Some(control) = &control {
                 control.release();
             }
@@ -634,6 +785,7 @@ fn stream_response(
     let ledger = gw.ledger.clone();
     let task_id = id.clone();
     let task_model = model.clone();
+    let task_upstream_model = first.model.clone();
     let provider = first.provider.clone();
     tokio::spawn(async move {
         let mut sink = ChannelSink { tx };
@@ -675,6 +827,17 @@ fn stream_response(
         // Always close the ledger turn, even without usage in the stream: the
         // SQLite row must not stay pending after the body ends.
         ledger.usage(&task_id, &usage);
+        gw.emit_turn_event(
+            &task_id,
+            &task_model,
+            &task_upstream_model,
+            &provider,
+            "/v1/chat/completions",
+            200,
+            started.elapsed(),
+            &usage,
+            "",
+        );
         gw.metrics.record(
             started.elapsed(),
             usage.prompt_tokens.max(0) as u64,
@@ -744,6 +907,18 @@ async fn non_stream_response(
                     format!("{id} response read failed: {}", err.message()),
                 );
                 record_error(&gw, &id, &err);
+                let (status, _, _) = err.http_parts();
+                gw.emit_turn_event(
+                    &id,
+                    &model,
+                    &resp.model,
+                    &resp.provider,
+                    "/v1/chat/completions",
+                    status,
+                    started.elapsed(),
+                    &Default::default(),
+                    &err.message(),
+                );
                 if let Some(control) = &control {
                     control.release();
                 }
@@ -774,6 +949,18 @@ async fn non_stream_response(
                         format!("{id} retry error: {}", e.message()),
                     );
                     record_error(&gw, &id, &e);
+                    let (status, _, _) = e.http_parts();
+                    gw.emit_turn_event(
+                        &id,
+                        &model,
+                        &resp.model,
+                        &resp.provider,
+                        "/v1/chat/completions",
+                        status,
+                        started.elapsed(),
+                        &Default::default(),
+                        &e.message(),
+                    );
                     if let Some(control) = &control {
                         control.release();
                     }
@@ -793,6 +980,22 @@ async fn non_stream_response(
         );
         let usage = usage_from_body(&data).unwrap_or_default();
         gw.ledger.usage(&id, &usage);
+        let error_text = if (200..300).contains(&resp.status) {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&data).chars().take(200).collect()
+        };
+        gw.emit_turn_event(
+            &id,
+            &model,
+            &resp.model,
+            &resp.provider,
+            "/v1/chat/completions",
+            resp.status,
+            started.elapsed(),
+            &usage,
+            &error_text,
+        );
         let (tokens_in, tokens_out) = (
             usage.prompt_tokens.max(0) as u64,
             usage.completion_tokens.max(0) as u64,
@@ -842,13 +1045,27 @@ async fn non_stream_response(
 /// get Responses envelopes and SSE events back, never a chat-shaped body.
 async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     let headers = req.headers().clone();
+    let path = req.uri().path().to_string();
     let rid = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = match to_bytes(req.into_body(), usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => {
+    // Auth FIRST (Go handleResponses): refuse an unauthenticated caller
+    // before a 64 MiB body is read. The key/scope check runs after parsing.
+    if let Err(e) = gw.pre_authenticate(&headers) {
+        let (status, code, _) = e.http_parts();
+        return responses_plain_error(status, code, &e.message());
+    }
+    let body = match read_body(req.into_body()).await {
+        BodyRead::Body(b) => b,
+        BodyRead::TooLarge => {
+            return responses_plain_error(
+                StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                "payload_too_large",
+                BODY_TOO_LARGE_RESPONSES,
+            )
+        }
+        BodyRead::Failed(e) => {
             return error_response(&GatewayError::BadRequest(format!(
                 "failed to read request body: {e}"
             )))
@@ -905,13 +1122,13 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         id: id.clone(),
         rid,
         method: "POST".into(),
-        path: "/v1/responses".into(),
+        path: path.clone(),
         model: model.clone(),
         stream,
         body: chat_body.clone(),
     });
 
-    let declared = declared_tool_names(&chat_body);
+    let declared = request_tool_allowlist(&chat_body);
     let first = match gw.router.call(&id, &model, chat_body.clone(), stream).await {
         Ok(r) => r,
         Err(e) => {
@@ -923,6 +1140,18 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
                 format!("{id} upstream error: {}", e.message()),
             );
             record_error(&gw, &id, &e);
+            let (status, _, _) = e.http_parts();
+            gw.emit_turn_event(
+                &id,
+                &model,
+                "",
+                "",
+                &path,
+                status,
+                started.elapsed(),
+                &Default::default(),
+                &e.message(),
+            );
             if let Some(control) = &control {
                 control.release();
             }
@@ -931,13 +1160,41 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     };
 
     if stream {
-        responses_stream(gw, id, ctx, first, started, active, control)
+        responses_stream(gw, id, path, ctx, first, started, active, control)
     } else {
         responses_non_stream(
-            gw, id, model, chat_body, declared, ctx, first, started, active, control,
+            gw, id, model, path, chat_body, declared, ctx, first, started, active, control,
         )
         .await
     }
+}
+
+/// Responses-path error for failures the gateway itself decides (missing
+/// bearer, oversized body), matching Go's `writeResponsesErr`:
+/// `{"error":{"code","message","type"}}` with the honest status — the
+/// Response envelope is reserved for upstream outcomes.
+fn responses_plain_error(status: u16, code: &str, message: &str) -> Response {
+    let typ = if status >= 500 {
+        "server_error"
+    } else if status == 429 {
+        "rate_limit_error"
+    } else {
+        "invalid_request_error"
+    };
+    let body = json!({
+        "error": {"code": code, "message": message, "type": typ}
+    });
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+        .header(CONTENT_TYPE, "application/json");
+    if status == 429 || status == 503 {
+        if let Some(retry_after) = crate::error::client_retry_after(status, None) {
+            builder = builder.header(RETRY_AFTER, retry_after);
+        }
+    }
+    builder
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 fn responses_error_response(ctx: &rr_responses::ResponseContext, err: &GatewayError) -> Response {
@@ -953,6 +1210,7 @@ fn responses_error_response(ctx: &rr_responses::ResponseContext, err: &GatewayEr
 fn responses_stream(
     gw: Arc<Gateway>,
     id: String,
+    path: String,
     ctx: rr_responses::ResponseContext,
     first: UpstreamResponse,
     started: Instant,
@@ -971,6 +1229,9 @@ fn responses_stream(
     let (tx, mut rx) = mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
     let ledger = gw.ledger.clone();
     let task_id = id.clone();
+    let task_path = path;
+    let task_model = ctx.model.clone();
+    let task_upstream_model = first.model.clone();
     let provider = first.provider.clone();
     tokio::spawn(async move {
         let mut sink = ChannelSink { tx };
@@ -1059,6 +1320,17 @@ fn responses_stream(
             })
             .unwrap_or_default();
         ledger.usage(&task_id, &usage);
+        gw.emit_turn_event(
+            &task_id,
+            &task_model,
+            &task_upstream_model,
+            &provider,
+            &task_path,
+            200,
+            started.elapsed(),
+            &usage,
+            "",
+        );
         gw.metrics.record(
             started.elapsed(),
             usage.prompt_tokens.max(0) as u64,
@@ -1104,6 +1376,7 @@ async fn responses_non_stream(
     gw: Arc<Gateway>,
     id: String,
     model: String,
+    path: String,
     body: Bytes,
     declared: Option<HashSet<String>>,
     ctx: rr_responses::ResponseContext,
@@ -1128,6 +1401,18 @@ async fn responses_non_stream(
                     format!("{id} response read failed: {}", err.message()),
                 );
                 record_error(&gw, &id, &err);
+                let (status, _, _) = err.http_parts();
+                gw.emit_turn_event(
+                    &id,
+                    &model,
+                    &resp.model,
+                    &resp.provider,
+                    &path,
+                    status,
+                    started.elapsed(),
+                    &Default::default(),
+                    &err.message(),
+                );
                 if let Some(control) = &control {
                     control.release();
                 }
@@ -1151,6 +1436,18 @@ async fn responses_non_stream(
                         format!("{id} retry error: {}", e.message()),
                     );
                     record_error(&gw, &id, &e);
+                    let (status, _, _) = e.http_parts();
+                    gw.emit_turn_event(
+                        &id,
+                        &model,
+                        &resp.model,
+                        &resp.provider,
+                        &path,
+                        status,
+                        started.elapsed(),
+                        &Default::default(),
+                        &e.message(),
+                    );
                     if let Some(control) = &control {
                         control.release();
                     }
@@ -1165,6 +1462,18 @@ async fn responses_non_stream(
                 gw.metrics.record(started.elapsed(), 0, 0, true);
                 gw.emit_stats();
                 record_error(&gw, &id, &err);
+                let (status, _, _) = err.http_parts();
+                gw.emit_turn_event(
+                    &id,
+                    &model,
+                    &resp.model,
+                    &resp.provider,
+                    &path,
+                    status,
+                    started.elapsed(),
+                    &Default::default(),
+                    &err.message(),
+                );
                 if let Some(control) = &control {
                     control.release();
                 }
@@ -1183,6 +1492,22 @@ async fn responses_non_stream(
         );
         let usage = usage_from_body(&data).unwrap_or_default();
         gw.ledger.usage(&id, &usage);
+        let error_text = if (200..300).contains(&resp.status) {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&data).chars().take(200).collect()
+        };
+        gw.emit_turn_event(
+            &id,
+            &model,
+            &resp.model,
+            &resp.provider,
+            &path,
+            resp.status,
+            started.elapsed(),
+            &usage,
+            &error_text,
+        );
         let (tokens_in, tokens_out) = (
             usage.prompt_tokens.max(0) as u64,
             usage.completion_tokens.max(0) as u64,
@@ -1357,4 +1682,28 @@ pub async fn serve_ui_listener(
     let addr = listener.local_addr()?;
     tracing::info!(addr = %addr, "ui api listening");
     axum::serve(listener, gateway.ui_app()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn body_cap_rejects_the_cap_and_anything_beyond_it() {
+        // Go rejects `len(body) == 64<<20` as well: the LimitReader cannot
+        // tell a complete body from a truncated one.
+        let at_cap = Body::from(vec![b'a'; MAX_BODY_BYTES]);
+        assert!(matches!(read_body(at_cap).await, BodyRead::TooLarge));
+
+        // Over the cap the read itself aborts with `LengthLimitError`; it
+        // must map to 413, never to a 400 read failure.
+        let beyond_cap = Body::from(vec![b'a'; MAX_BODY_BYTES + 4096]);
+        assert!(matches!(read_body(beyond_cap).await, BodyRead::TooLarge));
+
+        let small = Body::from(vec![b'a'; 1024]);
+        assert!(matches!(
+            read_body(small).await,
+            BodyRead::Body(bytes) if bytes.len() == 1024
+        ));
+    }
 }

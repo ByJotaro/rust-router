@@ -1,15 +1,17 @@
 //! Axum control API: Go-compatible `/api/v1/pool/*` plus the additive
-//! `/api/v2/pool/*` lease layer.
+//! `/api/v2/pool/*` lease layer and the panel aliases under `/api/v1/ui/*`.
 //!
 //! Contracts were derived from the Go daemon (`warp-router/.worktrees/impl`):
 //! `internal/server/handlers.go`, `internal/server/v2pool.go`,
 //! `internal/pool/pool.go` and `internal/pool/leases.go`, and checked against
-//! `docs/CONTRACTS.md` (sections 1 and 2).
+//! `docs/CONTRACTS.md` (sections 1, 2 and 4).
 //!
 //! Additive extension: `POST /api/v2/pool/mark` lets an operator or the gate
 //! report a lane verdict (ok / 429 / error) without binding it to a lease.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -22,16 +24,21 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::control::Control;
+use crate::control::{rfc3339_now, Control, Job};
 use crate::driver::ProbeInfo;
 use crate::error::{PoolError, PoolErrorKind};
 use crate::front::{ConnView, ProxyMetrics};
 use crate::lane::BackendView;
 use crate::manager::{PoolManager, RedrawSelector};
 
+pub mod ui;
+
+pub use ui::{LocalUiHost, UiHost, UiHostError};
+
 const EVENT_LONG_POLL: Duration = Duration::from_secs(8);
 const EVENT_POLL_SLICE: Duration = Duration::from_millis(250);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const ACCOUNT_LIMIT: usize = 1000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +46,182 @@ pub struct AppState {
     pub token: Arc<String>,
     pub control: Arc<Control>,
     pub metrics: Option<Arc<ProxyMetrics>>,
+    pub accounts: Option<Arc<dyn AccountRegistry>>,
+    pub scanner: Option<Arc<dyn ServerScanner>>,
+    pub jobs: Arc<JobStore>,
+    pub proxy_auth_mode: String,
+    pub ui: Arc<dyn UiHost>,
+}
+
+/// One registered WARP account as the control API reports it (Go
+/// `accountView`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct AccountView {
+    pub id: String,
+    pub created_at: String,
+    pub virtual_ip: String,
+    pub active: bool,
+}
+
+/// Progress callback shared by background account/scan jobs.
+pub type ProgressFn = Arc<dyn Fn(i32, &str) + Send + Sync>;
+
+/// Account registry seam. The real implementation lives in `wrouter` and owns
+/// the on-disk Go layout (`accounts/<id>/{reg,conf,meta}.json` plus the engine
+/// slot copy); tests inject a deterministic fake, so no test does network I/O.
+pub trait AccountRegistry: Send + Sync {
+    fn list(&self) -> Result<Vec<AccountView>, String>;
+    fn active(&self) -> String;
+    /// Blocking: called on a blocking worker, never on the API runtime.
+    fn register(&self, count: usize, delay_s: u64, progress: ProgressFn) -> Result<usize, String>;
+    fn activate(&self, id: &str) -> Result<(), String>;
+    fn delete(&self, id: &str) -> Result<(), String>;
+    fn rotate(&self) -> (String, i64);
+    fn set_rotate(&self, mode: &str, interval_s: u64) -> Result<(), String>;
+
+    /// Advance to the next registered account (wrapping), returning its id.
+    /// Manual "change my IP" and the auto-rotation ticker share this path.
+    fn swap_next(&self) -> Result<String, String>;
+}
+
+/// One discovered WARP endpoint (Go `scanner.Endpoint` JSON shape). Fields the
+/// Rust probe cannot measure are omitted rather than invented; in particular
+/// `colo`/`country` stay `None` unless a live tunnel trace supplied them.
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
+pub struct ServerEndpoint {
+    pub addr: String,
+    pub rtt_ms: i64,
+    pub scanned_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dead: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fail_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+/// Endpoint scanner seam. `scan` is blocking and runs on a blocking worker;
+/// the implementation measures the real WARP handshake RTT (never an invented
+/// colo) and persists the Go-shaped `endpoints.json` cache.
+pub trait ServerScanner: Send + Sync {
+    fn list(&self) -> Result<Vec<ServerEndpoint>, String>;
+    fn scan(
+        &self,
+        timeout: Duration,
+        ipv4: bool,
+        deep: bool,
+        progress: ProgressFn,
+    ) -> Result<Vec<ServerEndpoint>, String>;
+    fn select(&self, addr: &str) -> Result<(), String>;
+}
+
+/// Optional real services wired into the control API. `router_with` keeps the
+/// honest-empty stand behaviour; `wrouter` passes implementations here.
+#[derive(Clone)]
+pub struct Services {
+    pub accounts: Option<Arc<dyn AccountRegistry>>,
+    pub scanner: Option<Arc<dyn ServerScanner>>,
+    pub proxy_auth_mode: String,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        Self {
+            accounts: None,
+            scanner: None,
+            proxy_auth_mode: String::new(),
+        }
+    }
+}
+
+/// Process-local job registry for asynchronous account registration and
+/// endpoint scans. The API answers 202 with an id and reports real progress;
+/// a job only reaches `done` when the work actually succeeded.
+#[derive(Default)]
+pub struct JobStore {
+    inner: Mutex<JobInner>,
+    next: AtomicU64,
+}
+
+#[derive(Default)]
+struct JobInner {
+    jobs: HashMap<String, Job>,
+    seq: u64,
+}
+
+impl JobStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn new_job(&self, kind: &str) -> Job {
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        let job = Job {
+            id: format!("j{seq}"),
+            kind: kind.to_string(),
+            state: "running".to_string(),
+            message: String::new(),
+            progress: 0,
+            created: rfc3339_now(),
+        };
+        let mut inner = lock_jobs(&self.inner);
+        inner.seq += 1;
+        prune_jobs(&mut inner.jobs);
+        inner.jobs.insert(job.id.clone(), job.clone());
+        job
+    }
+
+    fn progress(&self, id: &str, progress: i32, message: impl Into<String>) {
+        let mut inner = lock_jobs(&self.inner);
+        if let Some(job) = inner.jobs.get_mut(id) {
+            job.progress = progress.clamp(0, 100);
+            job.message = message.into();
+        }
+    }
+
+    fn finish(&self, id: &str, state: &str, message: impl Into<String>) {
+        let mut inner = lock_jobs(&self.inner);
+        if let Some(job) = inner.jobs.get_mut(id) {
+            job.state = state.to_string();
+            job.message = message.into();
+            if state == "done" {
+                job.progress = 100;
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<Job> {
+        lock_jobs(&self.inner).jobs.get(id).cloned()
+    }
+}
+
+fn lock_jobs(inner: &Mutex<JobInner>) -> std::sync::MutexGuard<'_, JobInner> {
+    inner.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn prune_jobs(jobs: &mut HashMap<String, Job>) {
+    if jobs.len() < 128 {
+        return;
+    }
+    jobs.retain(|_, job| job.state == "running");
 }
 
 /// Build the control router with no proxy fronts and empty control stores.
@@ -56,11 +239,52 @@ pub fn router_with(
     control: Arc<Control>,
     metrics: Option<Arc<ProxyMetrics>>,
 ) -> Router {
+    router_services(pool, token, control, metrics, Services::default())
+}
+
+/// Build the full router with real account/scanner services attached. UI
+/// aliases use the local host platform (autostart registry, config folder).
+pub fn router_services(
+    pool: Arc<PoolManager>,
+    token: impl Into<String>,
+    control: Arc<Control>,
+    metrics: Option<Arc<ProxyMetrics>>,
+    services: Services,
+) -> Router {
+    router_services_with_ui(
+        pool,
+        token,
+        control,
+        metrics,
+        services,
+        Arc::new(LocalUiHost),
+    )
+}
+
+/// Same as [`router_services`] with an explicit host-platform seam. Tests use
+/// a deterministic fake so no test touches the user's registry or desktop.
+pub fn router_services_with_ui(
+    pool: Arc<PoolManager>,
+    token: impl Into<String>,
+    control: Arc<Control>,
+    metrics: Option<Arc<ProxyMetrics>>,
+    services: Services,
+    ui: Arc<dyn UiHost>,
+) -> Router {
     let state = AppState {
         pool,
         token: Arc::new(token.into()),
         control,
         metrics,
+        accounts: services.accounts,
+        scanner: services.scanner,
+        jobs: Arc::new(JobStore::new()),
+        proxy_auth_mode: if services.proxy_auth_mode.is_empty() {
+            "token".to_string()
+        } else {
+            services.proxy_auth_mode
+        },
+        ui,
     };
     Router::new()
         .route("/health", get(health))
@@ -73,6 +297,7 @@ pub fn router_with(
         )
         .route("/api/v1/accounts/active", put(v1_accounts_active))
         .route("/api/v1/accounts/rotate", put(v1_accounts_rotate))
+        .route("/api/v1/swap-ip", post(v1_swap_ip))
         .route("/api/v1/accounts/{id}", delete(v1_accounts_delete))
         .route("/api/v1/servers", get(v1_servers))
         .route("/api/v1/servers/scan", post(v1_scan))
@@ -90,6 +315,7 @@ pub fn router_with(
         .route("/api/v1/pool/retunnel", post(v1_retunnel))
         .route("/api/v1/pool/stats", get(v1_stats))
         .route("/api/v1/pool/health", get(v1_pool_health))
+        .merge(ui::routes())
         .route("/api/v2/pool/snapshot", get(v2_snapshot))
         .route("/api/v2/pool/acquire", post(v2_acquire))
         .route("/api/v2/pool/heartbeat", post(v2_heartbeat))
@@ -277,8 +503,21 @@ struct StatusBody {
 }
 
 async fn v1_status(State(state): State<AppState>) -> Response {
+    json_response(StatusCode::OK, &status_snapshot(&state))
+}
+
+/// The shared v1 `Status` object; the UI alias and the SSE `status` event
+/// serialize this exact shape.
+fn status_snapshot(state: &AppState) -> StatusBody {
     let status = state.pool.status();
     let stats = state.pool.stats();
+    let (active_account_id, rotate_mode, rotate_interval_s) = match &state.accounts {
+        Some(registry) => {
+            let (mode, interval_s) = registry.rotate();
+            (registry.active(), mode, interval_s.max(0) as u64)
+        }
+        None => (String::new(), "manual".to_string(), 0),
+    };
     let (http_addr, socks_addr, requests, failures, rejected) = match &state.metrics {
         Some(metrics) => {
             let snap = metrics.snapshot();
@@ -292,53 +531,42 @@ async fn v1_status(State(state): State<AppState>) -> Response {
         }
         None => (String::new(), String::new(), 0, 0, 0),
     };
-    json_response(
-        StatusCode::OK,
-        &StatusBody {
-            connected: false,
-            active_account_id: String::new(),
-            public_ip: String::new(),
-            warp_on: false,
-            latency_ms: 0,
-            socks_addr,
-            http_addr,
-            server: String::new(),
-            colo: String::new(),
-            rotate_mode: "manual".to_string(),
-            rotate_interval_s: 0,
-            mode: "proxy".to_string(),
-            tun_up: false,
-            tun_adapter: String::new(),
-            connecting: false,
-            connect_step: String::new(),
-            helper_ram_mb: 0,
-            helper_heap_mb: 0,
-            main_ram_mb: 0,
-            admin: false,
-            last_error: String::new(),
-            version: env!("CARGO_PKG_VERSION"),
-            pool_enabled: status.enabled,
-            pool_active: stats.up,
-            pool_backends: status.backends,
-            pool_size: status.size,
-            pool_unique: stats.unique_egresses,
-            pool_anycast: stats.anycast_egresses,
-            pool_rotation: state.pool.rotation(),
-            proxy_auth_mode: "token".to_string(),
-            proxy_requests: requests,
-            proxy_failures: failures,
-            proxy_rejected: rejected,
-            egress_semantics: EGRESS_SEMANTICS,
-        },
-    )
-}
-
-#[derive(Serialize)]
-struct AccountView {
-    id: String,
-    created_at: String,
-    virtual_ip: String,
-    active: bool,
+    StatusBody {
+        connected: !active_account_id.is_empty(),
+        active_account_id,
+        public_ip: String::new(),
+        warp_on: false,
+        latency_ms: 0,
+        socks_addr,
+        http_addr,
+        server: String::new(),
+        colo: String::new(),
+        rotate_mode,
+        rotate_interval_s,
+        mode: "proxy".to_string(),
+        tun_up: false,
+        tun_adapter: String::new(),
+        connecting: false,
+        connect_step: String::new(),
+        helper_ram_mb: 0,
+        helper_heap_mb: 0,
+        main_ram_mb: 0,
+        admin: false,
+        last_error: String::new(),
+        version: env!("CARGO_PKG_VERSION"),
+        pool_enabled: status.enabled,
+        pool_active: stats.up,
+        pool_backends: status.backends,
+        pool_size: status.size,
+        pool_unique: stats.unique_egresses,
+        pool_anycast: stats.anycast_egresses,
+        pool_rotation: state.pool.rotation(),
+        proxy_auth_mode: state.proxy_auth_mode.clone(),
+        proxy_requests: requests,
+        proxy_failures: failures,
+        proxy_rejected: rejected,
+        egress_semantics: EGRESS_SEMANTICS,
+    }
 }
 
 #[derive(Serialize)]
@@ -347,17 +575,29 @@ struct AccountsBody {
     active: String,
 }
 
-/// No WARP account registry exists in this build. Returning an empty list is
-/// honest: configuring pool account ids is not the same as a registered WARP
-/// identity with a virtual IP.
-async fn v1_accounts() -> Response {
-    json_response(
-        StatusCode::OK,
-        &AccountsBody {
-            accounts: Vec::new(),
-            active: String::new(),
-        },
+fn server_error(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal Server Error",
+        message,
     )
+}
+
+async fn v1_accounts(State(state): State<AppState>) -> Response {
+    match accounts_snapshot(&state) {
+        Ok((accounts, active)) => json_response(StatusCode::OK, &AccountsBody { accounts, active }),
+        Err(response) => response,
+    }
+}
+
+fn accounts_snapshot(state: &AppState) -> Result<(Vec<AccountView>, String), Response> {
+    let Some(registry) = &state.accounts else {
+        return Ok((Vec::new(), String::new()));
+    };
+    match registry.list() {
+        Ok(accounts) => Ok((accounts, registry.active())),
+        Err(err) => Err(server_error(format!("list accounts: {err}"))),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -372,23 +612,75 @@ async fn v1_accounts_create(State(state): State<AppState>, body: Bytes) -> Respo
         Ok(req) => req,
         Err(err) => return v1_error(err),
     };
-    let count = req.count.max(1);
-    let job = state.control.failed_job(
-        "accounts",
-        "acct",
-        format!(
-            "account registration is unavailable: this build has no WARP dataplane driver \
-             (requested {count}, delay {}s)",
-            req.delay_s
-        ),
-    );
-    state.control.record_activity(
-        "accounts.register",
-        format!("count={count} delay_s={}", req.delay_s),
-        false,
-        &job.message,
-    );
-    json_response(StatusCode::ACCEPTED, &json!({ "job_id": job.id }))
+    let count = req.count.clamp(1, 1000) as usize;
+    let delay_s = req.delay_s.max(0) as u64;
+    let Some(registry) = state.accounts.clone() else {
+        let job = state.control.failed_job(
+            "register",
+            "acct",
+            format!(
+                "account registration is unavailable: this build has no WARP account registry \
+                 (requested {count}, delay {delay_s}s)"
+            ),
+        );
+        state.control.record_activity(
+            "accounts.register",
+            format!("count={count} delay_s={delay_s}"),
+            false,
+            &job.message,
+        );
+        return json_response(StatusCode::ACCEPTED, &json!({ "job_id": job.id }));
+    };
+    if let Ok(existing) = registry.list() {
+        if existing.len() + count > ACCOUNT_LIMIT {
+            let job = state.control.failed_job(
+                "register",
+                "acct",
+                format!("account limit reached ({ACCOUNT_LIMIT})"),
+            );
+            state.control.record_activity(
+                "accounts.register",
+                format!("count={count} delay_s={delay_s}"),
+                false,
+                &job.message,
+            );
+            return json_response(StatusCode::ACCEPTED, &json!({ "job_id": job.id }));
+        }
+    }
+    let job = state.jobs.new_job("register");
+    let job_id = job.id.clone();
+    let spawn_id = job_id.clone();
+    let jobs = state.jobs.clone();
+    let control = state.control.clone();
+    tokio::task::spawn_blocking(move || {
+        let progress_jobs = jobs.clone();
+        let progress_id = spawn_id.clone();
+        let progress: ProgressFn = Arc::new(move |pct, message| {
+            progress_jobs.progress(&progress_id, pct, message.to_string());
+        });
+        match registry.register(count, delay_s, progress) {
+            Ok(registered) => {
+                let message = format!("registered {registered} account(s)");
+                jobs.finish(&spawn_id, "done", &message);
+                control.record_activity(
+                    "accounts.register",
+                    format!("count={count} delay_s={delay_s}"),
+                    true,
+                    "",
+                );
+            }
+            Err(err) => {
+                jobs.finish(&spawn_id, "failed", err.clone());
+                control.record_activity(
+                    "accounts.register",
+                    format!("count={count} delay_s={delay_s}"),
+                    false,
+                    &err,
+                );
+            }
+        }
+    });
+    json_response(StatusCode::ACCEPTED, &json!({ "job_id": job_id }))
 }
 
 #[derive(Deserialize, Default)]
@@ -405,14 +697,33 @@ async fn v1_accounts_active(State(state): State<AppState>, body: Bytes) -> Respo
     if req.id.is_empty() {
         return v1_error(PoolError::bad_request("id required"));
     }
-    let message = format!("unknown account: {}", req.id);
-    state.control.record_activity(
-        "accounts.activate",
-        format!("id={}", req.id),
-        false,
-        &message,
-    );
-    v1_error(PoolError::bad_request(message))
+    let Some(registry) = &state.accounts else {
+        let message = format!("unknown account: {}", req.id);
+        state.control.record_activity(
+            "accounts.activate",
+            format!("id={}", req.id),
+            false,
+            &message,
+        );
+        return v1_error(PoolError::bad_request(message));
+    };
+    match registry.activate(&req.id) {
+        Ok(()) => {
+            state
+                .control
+                .record_activity("accounts.activate", format!("id={}", req.id), true, "");
+            json_response(StatusCode::OK, &json!({ "active": req.id }))
+        }
+        Err(err) => {
+            state.control.record_activity(
+                "accounts.activate",
+                format!("id={}", req.id),
+                false,
+                &err,
+            );
+            v1_error(PoolError::bad_request(err))
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -430,52 +741,145 @@ async fn v1_accounts_rotate(State(state): State<AppState>, body: Bytes) -> Respo
     if req.mode.is_empty() {
         return v1_error(PoolError::bad_request("mode required"));
     }
-    if req.mode == "manual" {
+    let interval_s = req.interval_s.max(0) as u64;
+    let Some(registry) = &state.accounts else {
+        if req.mode == "manual" {
+            state.control.record_activity(
+                "accounts.rotate",
+                format!("mode=manual interval_s={interval_s}"),
+                true,
+                "",
+            );
+            return json_response(StatusCode::OK, &json!({ "mode": "manual" }));
+        }
+        let message = format!(
+            "account rotation mode {:?} is unavailable: this build has no WARP account registry",
+            req.mode
+        );
         state.control.record_activity(
             "accounts.rotate",
-            format!("mode=manual interval_s={}", req.interval_s),
-            true,
-            "",
+            format!("mode={} interval_s={interval_s}", req.mode),
+            false,
+            &message,
         );
-        return json_response(StatusCode::OK, &json!({ "mode": "manual" }));
+        return v1_error(PoolError::bad_request(message));
+    };
+    match registry.set_rotate(&req.mode, interval_s) {
+        Ok(()) => {
+            state.control.record_activity(
+                "accounts.rotate",
+                format!("mode={} interval_s={interval_s}", req.mode),
+                true,
+                "",
+            );
+            json_response(StatusCode::OK, &json!({ "mode": req.mode }))
+        }
+        Err(err) => {
+            state.control.record_activity(
+                "accounts.rotate",
+                format!("mode={} interval_s={interval_s}", req.mode),
+                false,
+                &err,
+            );
+            v1_error(PoolError::bad_request(err))
+        }
     }
-    let message = format!(
-        "account rotation mode {:?} is unavailable: this build has no WARP account registry",
-        req.mode
-    );
-    state.control.record_activity(
-        "accounts.rotate",
-        format!("mode={} interval_s={}", req.mode, req.interval_s),
-        false,
-        &message,
-    );
-    v1_error(PoolError::bad_request(message))
+}
+
+async fn swap_ip_common(state: &AppState) -> Result<String, Response> {
+    let Some(registry) = &state.accounts else {
+        let message = "need at least 2 accounts to swap IP".to_string();
+        state
+            .control
+            .record_activity("accounts.swap_ip", "", false, &message);
+        return Err(error_response(StatusCode::CONFLICT, "Conflict", message));
+    };
+    match registry.list() {
+        Ok(accounts) if accounts.len() < 2 => {
+            let message = "need at least 2 accounts to swap IP".to_string();
+            state
+                .control
+                .record_activity("accounts.swap_ip", "", false, &message);
+            Err(error_response(StatusCode::CONFLICT, "Conflict", message))
+        }
+        Ok(_) => match registry.swap_next() {
+            Ok(id) => {
+                state
+                    .control
+                    .record_activity("accounts.swap_ip", format!("active={id}"), true, "");
+                Ok(id)
+            }
+            Err(err) => {
+                state
+                    .control
+                    .record_activity("accounts.swap_ip", "", false, &err);
+                Err(v1_error(PoolError::bad_request(err)))
+            }
+        },
+        Err(err) => Err(server_error(format!("list accounts: {err}"))),
+    }
+}
+
+async fn v1_swap_ip(State(state): State<AppState>) -> Response {
+    match swap_ip_common(&state).await {
+        Ok(id) => json_response(StatusCode::OK, &json!({ "swapped": true, "active": id })),
+        Err(response) => response,
+    }
+}
+
+/// Frozen panel alias from docs/CONTRACTS.md section 4.1.
+async fn v1_ui_swap_ip(State(state): State<AppState>) -> Response {
+    match swap_ip_common(&state).await {
+        Ok(_) => json_response(StatusCode::OK, &json!({ "swapped": true })),
+        Err(response) => response,
+    }
 }
 
 async fn v1_accounts_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if id.is_empty() {
         return v1_error(PoolError::bad_request("id required"));
     }
-    let message = format!("unknown account: {id}");
-    state
-        .control
-        .record_activity("accounts.delete", format!("id={id}"), false, &message);
-    v1_error(PoolError::bad_request(message))
+    let Some(registry) = &state.accounts else {
+        let message = format!("unknown account: {id}");
+        state
+            .control
+            .record_activity("accounts.delete", format!("id={id}"), false, &message);
+        return v1_error(PoolError::bad_request(message));
+    };
+    match registry.delete(&id) {
+        Ok(()) => {
+            state
+                .control
+                .record_activity("accounts.delete", format!("id={id}"), true, "");
+            json_response(StatusCode::OK, &json!({ "deleted": id }))
+        }
+        Err(err) => {
+            state
+                .control
+                .record_activity("accounts.delete", format!("id={id}"), false, &err);
+            v1_error(PoolError::bad_request(err))
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct ServersBody {
-    servers: Vec<Value>,
+    servers: Vec<ServerEndpoint>,
 }
 
-/// The endpoint scanner is not ported yet; an empty list is the real state.
-async fn v1_servers() -> Response {
-    json_response(
-        StatusCode::OK,
-        &ServersBody {
-            servers: Vec::new(),
-        },
-    )
+async fn v1_servers(State(state): State<AppState>) -> Response {
+    let Some(scanner) = &state.scanner else {
+        return json_response(
+            StatusCode::OK,
+            &ServersBody {
+                servers: Vec::new(),
+            },
+        );
+    };
+    match scanner.list() {
+        Ok(servers) => json_response(StatusCode::OK, &ServersBody { servers }),
+        Err(err) => server_error(format!("list servers: {err}")),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -501,24 +905,68 @@ async fn scan_common(state: AppState, body: Bytes, deep: bool) -> Response {
     let timeout_ms = req.timeout_ms.clamp(0, 600_000);
     let ipv4 = req.ipv4.unwrap_or(true);
     let kind = if deep { "scan_deep" } else { "scan" };
-    let job = state.control.failed_job(
-        kind,
-        "scan",
-        format!(
-            "endpoint scanning is unavailable: this build has no WARP endpoint scanner \
-             (timeout_ms={timeout_ms}, ipv4={ipv4})"
-        ),
-    );
-    state.control.record_activity(
-        "servers.scan",
-        format!("deep={deep} timeout_ms={timeout_ms} ipv4={ipv4}"),
-        false,
-        &job.message,
-    );
-    json_response(StatusCode::ACCEPTED, &json!({ "scan_id": job.id }))
+    let Some(scanner) = state.scanner.clone() else {
+        let job = state.control.failed_job(
+            kind,
+            "scan",
+            format!(
+                "endpoint scanning is unavailable: this build has no WARP endpoint scanner \
+                 (timeout_ms={timeout_ms}, ipv4={ipv4})"
+            ),
+        );
+        state.control.record_activity(
+            "servers.scan",
+            format!("deep={deep} timeout_ms={timeout_ms} ipv4={ipv4}"),
+            false,
+            &job.message,
+        );
+        return json_response(StatusCode::ACCEPTED, &json!({ "scan_id": job.id }));
+    };
+    let job = state.jobs.new_job(kind);
+    let scan_id = job.id.clone();
+    let spawn_id = scan_id.clone();
+    let jobs = state.jobs.clone();
+    let control = state.control.clone();
+    tokio::task::spawn_blocking(move || {
+        let progress_jobs = jobs.clone();
+        let progress_id = spawn_id.clone();
+        let progress: ProgressFn = Arc::new(move |pct, message| {
+            progress_jobs.progress(&progress_id, pct, message.to_string());
+        });
+        let timeout = if timeout_ms == 0 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(timeout_ms as u64)
+        };
+        match scanner.scan(timeout, ipv4, deep, progress) {
+            Ok(found) => {
+                let message = format!("found {} endpoints", found.len());
+                jobs.finish(&spawn_id, "done", &message);
+                control.record_activity(
+                    "servers.scan",
+                    format!("deep={deep} timeout_ms={timeout_ms} ipv4={ipv4}"),
+                    true,
+                    "",
+                );
+            }
+            Err(err) => {
+                jobs.finish(&spawn_id, "failed", err.clone());
+                control.record_activity(
+                    "servers.scan",
+                    format!("deep={deep} timeout_ms={timeout_ms} ipv4={ipv4}"),
+                    false,
+                    &err,
+                );
+            }
+        }
+    });
+    json_response(StatusCode::ACCEPTED, &json!({ "scan_id": scan_id }))
 }
 
 async fn v1_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Some(job) = state.jobs.get(&id) {
+        return json_response(StatusCode::OK, &job);
+    }
     match state.control.job(&id) {
         Some(job) => json_response(StatusCode::OK, &job),
         None => error_response(StatusCode::NOT_FOUND, "Not Found", "job not found"),
@@ -532,7 +980,12 @@ struct NQuery {
 }
 
 fn bounded_n(n: Option<i64>) -> usize {
-    n.unwrap_or(200).clamp(0, 1000) as usize
+    match n {
+        // Contract 4.3: n=0 means "all retained" (the rings are capped).
+        Some(value) if value <= 0 => usize::MAX,
+        Some(value) => (value as usize).min(1000),
+        None => 200,
+    }
 }
 
 async fn v1_logs(State(state): State<AppState>, Query(query): Query<NQuery>) -> Response {
@@ -581,14 +1034,33 @@ async fn v1_server_select(State(state): State<AppState>, body: Bytes) -> Respons
     if req.addr.is_empty() {
         return v1_error(PoolError::bad_request("addr required"));
     }
-    let message = format!("unknown server: {}", req.addr);
-    state.control.record_activity(
-        "servers.select",
-        format!("addr={}", req.addr),
-        false,
-        &message,
-    );
-    v1_error(PoolError::bad_request(message))
+    let Some(scanner) = &state.scanner else {
+        let message = format!("unknown server: {}", req.addr);
+        state.control.record_activity(
+            "servers.select",
+            format!("addr={}", req.addr),
+            false,
+            &message,
+        );
+        return v1_error(PoolError::bad_request(message));
+    };
+    match scanner.select(&req.addr) {
+        Ok(()) => {
+            state
+                .control
+                .record_activity("servers.select", format!("addr={}", req.addr), true, "");
+            json_response(StatusCode::OK, &json!({ "selected": req.addr }))
+        }
+        Err(err) => {
+            state.control.record_activity(
+                "servers.select",
+                format!("addr={}", req.addr),
+                false,
+                &err,
+            );
+            v1_error(PoolError::bad_request(err))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -781,6 +1253,11 @@ async fn v1_retunnel(State(state): State<AppState>) -> Response {
 }
 
 async fn v1_stats(State(state): State<AppState>) -> Response {
+    json_response(StatusCode::OK, &stats_value(&state))
+}
+
+/// `PoolStats` with the live front fields the daemon can honestly report.
+fn stats_value(state: &AppState) -> Value {
     let mut value = serde_json::to_value(state.pool.stats()).unwrap_or_else(|_| json!({}));
     if let Some(metrics) = &state.metrics {
         let snap = metrics.snapshot();
@@ -789,17 +1266,22 @@ async fn v1_stats(State(state): State<AppState>) -> Response {
             value["front_socks"] = json!(snap.socks_addr);
         }
     }
-    json_response(StatusCode::OK, &value)
+    value
 }
 
 async fn v1_pool_health(State(state): State<AppState>) -> Response {
+    json_response(StatusCode::OK, &health_value(&state))
+}
+
+/// `PoolHealth` with the live front health block when a front exists.
+fn health_value(state: &AppState) -> Value {
     let mut value = serde_json::to_value(state.pool.health()).unwrap_or_else(|_| json!({}));
     if let Some(metrics) = &state.metrics {
         if metrics.snapshot().running {
             value["front"] = serde_json::to_value(metrics.health()).unwrap_or(Value::Null);
         }
     }
-    json_response(StatusCode::OK, &value)
+    value
 }
 
 // ---------------------------------------------------------------------
@@ -1651,6 +2133,436 @@ mod tests {
         assert_eq!(body["error"]["code"], "POOL_NOT_ENABLED");
     }
 
+    struct FakeRegistry {
+        accounts: Mutex<Vec<AccountView>>,
+        active: Mutex<String>,
+        rotate: Mutex<(String, i64)>,
+    }
+
+    impl FakeRegistry {
+        fn new() -> Self {
+            Self {
+                accounts: Mutex::new(vec![AccountView {
+                    id: "acct-1".into(),
+                    created_at: "2026-12-11T00:00:00Z".into(),
+                    virtual_ip: "172.16.0.2".into(),
+                    active: false,
+                }]),
+                active: Mutex::new(String::new()),
+                rotate: Mutex::new(("manual".into(), 0)),
+            }
+        }
+    }
+
+    impl AccountRegistry for FakeRegistry {
+        fn list(&self) -> Result<Vec<AccountView>, String> {
+            let active = self.active();
+            Ok(self
+                .accounts
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(|mut view| {
+                    view.active = view.id == active;
+                    view
+                })
+                .collect())
+        }
+
+        fn active(&self) -> String {
+            self.active.lock().unwrap().clone()
+        }
+
+        fn register(
+            &self,
+            count: usize,
+            _delay_s: u64,
+            progress: ProgressFn,
+        ) -> Result<usize, String> {
+            let mut accounts = self.accounts.lock().unwrap();
+            for index in 0..count {
+                let id = format!("acct-{}", accounts.len() + 1);
+                accounts.push(AccountView {
+                    id,
+                    created_at: "2026-12-11T00:00:00Z".into(),
+                    virtual_ip: "172.16.0.3".into(),
+                    active: false,
+                });
+                progress(
+                    ((index + 1) * 100 / count) as i32,
+                    "registered fake account",
+                );
+            }
+            Ok(count)
+        }
+
+        fn activate(&self, id: &str) -> Result<(), String> {
+            if !self.accounts.lock().unwrap().iter().any(|a| a.id == id) {
+                return Err(format!("account {id} not found"));
+            }
+            *self.active.lock().unwrap() = id.to_string();
+            Ok(())
+        }
+
+        fn delete(&self, id: &str) -> Result<(), String> {
+            let mut accounts = self.accounts.lock().unwrap();
+            let before = accounts.len();
+            accounts.retain(|a| a.id != id);
+            if accounts.len() == before {
+                return Err(format!("account {id} not found"));
+            }
+            if self.active() == id {
+                self.active.lock().unwrap().clear();
+            }
+            Ok(())
+        }
+
+        fn rotate(&self) -> (String, i64) {
+            self.rotate.lock().unwrap().clone()
+        }
+
+        fn set_rotate(&self, mode: &str, interval_s: u64) -> Result<(), String> {
+            if mode != "manual" && mode != "interval" && mode != "roundrobin" {
+                return Err(format!("unknown rotate mode {mode:?}"));
+            }
+            if mode != "manual" && interval_s < 60 {
+                return Err("rotate interval must be at least 60s".into());
+            }
+            *self.rotate.lock().unwrap() = (
+                mode.to_string(),
+                if mode == "manual" {
+                    0
+                } else {
+                    interval_s as i64
+                },
+            );
+            Ok(())
+        }
+
+        fn swap_next(&self) -> Result<String, String> {
+            let accounts = self.accounts.lock().unwrap();
+            if accounts.len() < 2 {
+                return Err("need at least 2 accounts to swap IP".to_string());
+            }
+            let mut ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+            ids.sort();
+            let active = self.active();
+            let next = match ids.iter().position(|id| id == &active) {
+                Some(index) if index + 1 < ids.len() => ids[index + 1].clone(),
+                _ => ids[0].clone(),
+            };
+            *self.active.lock().unwrap() = next.clone();
+            Ok(next)
+        }
+    }
+
+    struct FakeScanner {
+        endpoints: Mutex<Vec<ServerEndpoint>>,
+        selected: Mutex<String>,
+    }
+
+    impl FakeScanner {
+        fn new() -> Self {
+            Self {
+                endpoints: Mutex::new(vec![ServerEndpoint {
+                    addr: "162.159.192.1:2408".into(),
+                    rtt_ms: 35,
+                    scanned_at: "2026-12-11T00:00:00Z".into(),
+                    ..ServerEndpoint::default()
+                }]),
+                selected: Mutex::new(String::new()),
+            }
+        }
+    }
+
+    impl ServerScanner for FakeScanner {
+        fn list(&self) -> Result<Vec<ServerEndpoint>, String> {
+            Ok(self.endpoints.lock().unwrap().clone())
+        }
+
+        fn scan(
+            &self,
+            _timeout: Duration,
+            _ipv4: bool,
+            _deep: bool,
+            progress: ProgressFn,
+        ) -> Result<Vec<ServerEndpoint>, String> {
+            progress(50, "probing fake endpoint");
+            let mut endpoints = self.endpoints.lock().unwrap();
+            endpoints.push(ServerEndpoint {
+                addr: "188.114.96.2:908".into(),
+                rtt_ms: 12,
+                scanned_at: "2026-12-11T00:00:01Z".into(),
+                ..ServerEndpoint::default()
+            });
+            endpoints.sort_by_key(|e| e.rtt_ms);
+            progress(100, "found 2 endpoints");
+            Ok(endpoints.clone())
+        }
+
+        fn select(&self, addr: &str) -> Result<(), String> {
+            if !self
+                .endpoints
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.addr == addr)
+            {
+                return Err(format!("unknown server: {addr}"));
+            }
+            *self.selected.lock().unwrap() = addr.to_string();
+            Ok(())
+        }
+    }
+
+    fn test_app_with_services(
+        accounts: Arc<dyn AccountRegistry>,
+        scanner: Arc<dyn ServerScanner>,
+    ) -> Router {
+        let options = PoolOptions {
+            enabled: true,
+            size: 2,
+            rotate_stagger_ms: 0,
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        router_services(
+            manager,
+            "test-token",
+            Arc::new(Control::new()),
+            None,
+            Services {
+                accounts: Some(accounts),
+                scanner: Some(scanner),
+                proxy_auth_mode: "token".into(),
+            },
+        )
+    }
+
+    async fn wait_job(app: &Router, id: &str) -> serde_json::Value {
+        for _ in 0..100 {
+            let (status, job) = call(
+                app,
+                "GET",
+                &format!("/api/v1/jobs/{id}"),
+                Some("test-token"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            if job["state"] != "running" {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("job {id} did not finish");
+    }
+
+    #[tokio::test]
+    async fn account_registry_flows_through_real_jobs_and_state() {
+        let app =
+            test_app_with_services(Arc::new(FakeRegistry::new()), Arc::new(FakeScanner::new()));
+        let (status, accounts) =
+            call(&app, "GET", "/api/v1/accounts", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(accounts["active"], "");
+
+        let (status, created) = call(
+            &app,
+            "POST",
+            "/api/v1/accounts",
+            Some("test-token"),
+            Some("{\"count\":2}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job_id = created["job_id"].as_str().unwrap().to_string();
+        let job = wait_job(&app, &job_id).await;
+        assert_eq!(job["state"], "done");
+        assert_eq!(job["progress"], 100);
+        assert_eq!(job["kind"], "register");
+
+        let (_, accounts) = call(&app, "GET", "/api/v1/accounts", Some("test-token"), None).await;
+        assert_eq!(accounts["accounts"].as_array().unwrap().len(), 3);
+
+        let (status, activated) = call(
+            &app,
+            "PUT",
+            "/api/v1/accounts/active",
+            Some("test-token"),
+            Some("{\"id\":\"acct-2\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(activated["active"], "acct-2");
+        let (_, status_body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status_body["active_account_id"], "acct-2");
+
+        let (status, swapped) = call(
+            &app,
+            "POST",
+            "/api/v1/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(swapped["swapped"], true);
+        assert_eq!(swapped["active"], "acct-3");
+        let (status, ui_swapped) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ui_swapped, serde_json::json!({"swapped": true}));
+        let (_, status_body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status_body["active_account_id"], "acct-1");
+
+        let (status, rotated) = call(
+            &app,
+            "PUT",
+            "/api/v1/accounts/rotate",
+            Some("test-token"),
+            Some("{\"mode\":\"interval\",\"interval_s\":120}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["mode"], "interval");
+        let (_, status_body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status_body["rotate_mode"], "interval");
+        assert_eq!(status_body["rotate_interval_s"], 120);
+
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/api/v1/accounts/rotate",
+            Some("test-token"),
+            Some("{\"mode\":\"interval\",\"interval_s\":5}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, deleted) = call(
+            &app,
+            "DELETE",
+            "/api/v1/accounts/acct-1",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], "acct-1");
+        let (status, _) = call(
+            &app,
+            "DELETE",
+            "/api/v1/accounts/missing",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/api/v1/accounts/active",
+            Some("test-token"),
+            Some("{\"id\":\"missing\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn swap_ip_needs_two_accounts() {
+        let app =
+            test_app_with_services(Arc::new(FakeRegistry::new()), Arc::new(FakeScanner::new()));
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "Conflict");
+        assert_eq!(
+            body["error"]["message"],
+            "need at least 2 accounts to swap IP"
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/swap-ip",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "Conflict");
+    }
+
+    #[tokio::test]
+    async fn scanner_flows_return_measured_cache_rows_only() {
+        let app =
+            test_app_with_services(Arc::new(FakeRegistry::new()), Arc::new(FakeScanner::new()));
+        let (status, servers) =
+            call(&app, "GET", "/api/v1/servers", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(servers["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(servers["servers"][0]["addr"], "162.159.192.1:2408");
+        assert!(servers["servers"][0].get("colo").is_none());
+
+        let (status, scan) = call(
+            &app,
+            "POST",
+            "/api/v1/servers/scan",
+            Some("test-token"),
+            Some("{\"timeout_ms\":1000}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let scan_id = scan["scan_id"].as_str().unwrap().to_string();
+        let job = wait_job(&app, &scan_id).await;
+        assert_eq!(job["state"], "done");
+        assert_eq!(job["message"], "found 2 endpoints");
+        assert_eq!(job["kind"], "scan");
+
+        let (_, servers) = call(&app, "GET", "/api/v1/servers", Some("test-token"), None).await;
+        assert_eq!(servers["servers"].as_array().unwrap().len(), 2);
+        let (status, selected) = call(
+            &app,
+            "PUT",
+            "/api/v1/server",
+            Some("test-token"),
+            Some("{\"addr\":\"188.114.96.2:908\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(selected["selected"], "188.114.96.2:908");
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/api/v1/server",
+            Some("test-token"),
+            Some("{\"addr\":\"203.0.113.9:2408\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn v2_country_is_honest_409() {
         let (app, _) = test_app();
@@ -1664,5 +2576,509 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "COUNTRY_UNSUPPORTED");
+    }
+
+    struct FakeUiHost {
+        autostart: Mutex<bool>,
+        supported: bool,
+    }
+
+    impl FakeUiHost {
+        fn new() -> Self {
+            Self {
+                autostart: Mutex::new(false),
+                supported: true,
+            }
+        }
+
+        fn unsupported() -> Self {
+            Self {
+                autostart: Mutex::new(false),
+                supported: false,
+            }
+        }
+    }
+
+    impl UiHost for FakeUiHost {
+        fn autostart(&self) -> Result<bool, UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Unsupported(
+                    "autostart is not supported on this host".into(),
+                ));
+            }
+            Ok(*self.autostart.lock().unwrap())
+        }
+
+        fn set_autostart(&self, enabled: bool) -> Result<bool, UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Unsupported(
+                    "autostart is not supported on this host".into(),
+                ));
+            }
+            *self.autostart.lock().unwrap() = enabled;
+            Ok(enabled)
+        }
+
+        fn open_config_dir(&self) -> Result<String, UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Conflict("no config directory".into()));
+            }
+            Ok("D:/stand/config".into())
+        }
+
+        fn connect(&self, _server: Option<String>) -> Result<(), UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Unsupported("connect unavailable".into()));
+            }
+            Ok(())
+        }
+
+        fn disconnect(&self) -> Result<(), UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Unsupported("disconnect unavailable".into()));
+            }
+            Ok(())
+        }
+
+        fn set_mode(&self, mode: &str) -> Result<String, UiHostError> {
+            if !self.supported {
+                return Err(UiHostError::Unsupported("mode unavailable".into()));
+            }
+            match mode {
+                "proxy" | "vpn" => Ok(mode.to_string()),
+                other => Err(UiHostError::BadRequest(format!(
+                    "invalid mode {other:?} (want proxy|vpn)"
+                ))),
+            }
+        }
+    }
+
+    fn test_app_with_host(host: Arc<dyn UiHost>) -> Router {
+        let options = PoolOptions {
+            enabled: true,
+            size: 4,
+            rotate_stagger_ms: 0,
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28000,
+                base_http: 28050,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        router_services_with_ui(
+            manager,
+            "test-token",
+            Arc::new(Control::new()),
+            None,
+            Services::default(),
+            host,
+        )
+    }
+
+    #[tokio::test]
+    async fn ui_aliases_require_bearer_and_return_contract_shapes() {
+        let app = test_app_with_host(Arc::new(FakeUiHost::new()));
+
+        let (status, _) = call(&app, "GET", "/api/v1/ui/status", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&app, "GET", "/api/v1/ui/status", Some("wrong"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = call(&app, "GET", "/api/v1/ui/status", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "connected",
+            "active_account_id",
+            "public_ip",
+            "warp_on",
+            "latency_ms",
+            "socks_addr",
+            "http_addr",
+            "server",
+            "rotate_mode",
+            "rotate_interval_s",
+            "mode",
+            "tun_up",
+            "connecting",
+            "helper_ram_mb",
+            "helper_heap_mb",
+            "main_ram_mb",
+            "admin",
+            "version",
+            "pool_enabled",
+            "pool_active",
+            "pool_size",
+            "pool_unique",
+            "pool_anycast",
+            "pool_rotation",
+            "proxy_auth_mode",
+            "proxy_requests",
+            "proxy_failures",
+            "proxy_rejected",
+            "egress_semantics",
+        ] {
+            assert!(body.get(key).is_some(), "Status missing {key}: {body}");
+        }
+        assert_eq!(body["pool_size"], 4);
+        assert_eq!(body["pool_active"], 4);
+
+        let (status, pool) = call(&app, "GET", "/api/v1/ui/pool", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut keys: Vec<&str> = pool
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["epoch", "health", "pool", "stats"]);
+        assert!(pool["epoch"].as_u64().unwrap() >= 1);
+        assert_eq!(pool["pool"].as_object().unwrap().len(), 4);
+        assert_eq!(pool["pool"]["enabled"], true);
+        assert_eq!(pool["pool"]["size"], 4);
+        assert_eq!(pool["stats"]["up"], 4);
+        assert_eq!(pool["health"]["healthy"], true);
+
+        let (status, lanes) = call(&app, "GET", "/api/v1/ui/lanes", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(lanes["epoch"].as_u64().unwrap() >= 1);
+        let lanes = lanes["lanes"].as_array().unwrap();
+        assert_eq!(lanes.len(), 4);
+        for key in [
+            "id",
+            "proxy",
+            "public_ip",
+            "group64",
+            "state",
+            "score",
+            "last_ok_ms",
+            "last_error",
+        ] {
+            assert!(lanes[0].get(key).is_some(), "Lane missing {key}");
+        }
+        assert_eq!(lanes[0]["state"], "up");
+
+        let (status, leases) =
+            call(&app, "GET", "/api/v1/ui/leases", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(leases["leases"].as_array().unwrap().is_empty());
+
+        let (status, accounts) =
+            call(&app, "GET", "/api/v1/ui/accounts", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accounts["limit"], 1000);
+        assert!(accounts["accounts"].as_array().unwrap().is_empty());
+        assert_eq!(accounts["active"], "");
+
+        let (status, logs) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/logs?n=10",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(logs["logs"].is_array());
+
+        let (status, activity) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/activity?n=10",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(activity["activity"].is_array());
+
+        let (status, connections) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/connections",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(connections["count"], 0);
+
+        let (status, servers) =
+            call(&app, "GET", "/api/v1/ui/servers", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(servers["servers"].is_array());
+
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/jobs/nope",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "Not Found");
+
+        let (status, settings) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/pool/settings",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(settings.as_object().unwrap().len(), 4);
+        assert_eq!(settings["size"], 4);
+
+        let (status, rotated) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/pool/rotate",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["rotated"], true);
+        assert!(rotated["respawned"].as_u64().unwrap() >= 1);
+
+        let (status, activity) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/activity?n=0",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(activity["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == "pool.rotate"));
+    }
+
+    #[tokio::test]
+    async fn ui_autostart_reports_the_host_state_and_refuses_when_unsupported() {
+        let app = test_app_with_host(Arc::new(FakeUiHost::new()));
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/autostart",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], false);
+
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/api/v1/ui/autostart",
+            Some("test-token"),
+            Some("{\"enabled\":true}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], true);
+        let (_, body) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/autostart",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(body["enabled"], true);
+
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/api/v1/ui/autostart",
+            Some("test-token"),
+            Some("{\"enabled\":true,\"extra\":1}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let app = test_app_with_host(Arc::new(FakeUiHost::unsupported()));
+        let (status, body) = call(
+            &app,
+            "GET",
+            "/api/v1/ui/autostart",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "NOT_IMPLEMENTED");
+    }
+
+    #[tokio::test]
+    async fn ui_host_actions_are_explicit_and_never_fake_a_success() {
+        let app = test_app_with_host(Arc::new(FakeUiHost::new()));
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/connect",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "connecting");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/disconnect",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "disconnected");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"vpn\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "vpn");
+
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"bogus\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/open-config-dir",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["opened"], "D:/stand/config");
+
+        let app = test_app_with_host(Arc::new(FakeUiHost::unsupported()));
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/connect",
+            Some("test-token"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "NOT_IMPLEMENTED");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/ui/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"vpn\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "NOT_IMPLEMENTED");
+    }
+
+    async fn read_sse_event(app: &Router, since: u64, wanted: &str) -> (String, String) {
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri(format!("/api/v1/ui/leases/events?since={since}"))
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "text/event-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-accel-buffering")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no"
+        );
+        let mut body = response.into_body();
+        let mut buffer = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, body.frame())
+                .await
+                .expect("SSE frame within 5s")
+                .expect("SSE body is open")
+                .expect("SSE frame decodes");
+            if let Ok(data) = frame.into_data() {
+                buffer.push_str(&String::from_utf8_lossy(&data));
+            }
+            while let Some(position) = buffer.find("\n\n") {
+                let block = buffer[..position].to_string();
+                buffer.drain(..position + 2);
+                if block.starts_with(':') || block.starts_with("retry:") {
+                    continue;
+                }
+                let event = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .unwrap_or("")
+                    .to_string();
+                let data = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap_or("")
+                    .to_string();
+                if event == wanted {
+                    return (event, data);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_sse_stream_emits_an_immediate_status_frame() {
+        let app = test_app_with_host(Arc::new(FakeUiHost::new()));
+        let (event, data) = read_sse_event(&app, 0, "status").await;
+        assert_eq!(event, "status");
+        let status: serde_json::Value = serde_json::from_str(&data).expect("SSE data is JSON");
+        assert_eq!(status["pool_size"], 4);
+        assert!(status["version"].is_string());
+        assert!(status.get("egress_semantics").is_some());
+    }
+
+    #[tokio::test]
+    async fn ui_sse_cursor_older_than_retention_reports_a_gap() {
+        let app = test_app_with_host(Arc::new(FakeUiHost::new()));
+        let (event, data) = read_sse_event(&app, 5, "gap").await;
+        assert_eq!(event, "gap");
+        let gap: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(gap["dropped_before"], 5);
+        assert_eq!(gap["oldest"], 6);
     }
 }

@@ -141,6 +141,26 @@ pub trait Ledger: Send + Sync {
     fn upstream(&self, id: &str, rec: UpstreamRecord);
     fn response(&self, id: &str, rec: ResponseRecord);
     fn usage(&self, id: &str, usage: &Usage);
+    /// Replace the cost table used for subsequent turns. The default keeps
+    /// sinks that do not account money unchanged.
+    fn set_prices(&self, _prices: HashMap<String, Price>) {}
+}
+
+/// USD prices per one million tokens for one provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Price {
+    pub input_per_1m: f64,
+    pub output_per_1m: f64,
+}
+
+impl Price {
+    /// Whole cents for one turn, rounded to the nearest cent.
+    pub fn cents(&self, prompt_tokens: i64, completion_tokens: i64) -> i64 {
+        let prompt = prompt_tokens.max(0) as f64;
+        let completion = completion_tokens.max(0) as f64;
+        let usd = (prompt * self.input_per_1m + completion * self.output_per_1m) / 1_000_000.0;
+        (usd * 100.0).round() as i64
+    }
 }
 
 /// Default ledger: records nothing and never allocates.
@@ -193,6 +213,11 @@ impl Ledger for TeeLedger {
     fn usage(&self, id: &str, usage: &Usage) {
         for sink in &self.sinks {
             sink.usage(id, usage);
+        }
+    }
+    fn set_prices(&self, prices: HashMap<String, Price>) {
+        for sink in &self.sinks {
+            sink.set_prices(prices.clone());
         }
     }
 }
@@ -401,5 +426,16 @@ mod tests {
         assert!(!json.contains("SECRET"), "{json}");
         assert!(json.contains("[redacted]"), "{json}");
         assert!(json.contains("\"content-type\""), "{json}");
+    }
+
+    #[test]
+    fn price_cents_use_per_million_units() {
+        let price = Price {
+            input_per_1m: 10.0,
+            output_per_1m: 30.0,
+        };
+        assert_eq!(price.cents(1_000_000, 1_000_000), 4000);
+        assert_eq!(price.cents(0, 0), 0);
+        assert_eq!(price.cents(1, 0), 0);
     }
 }

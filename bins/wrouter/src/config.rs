@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 
 use rr_pool::lane::LaneSeed;
 use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode};
+use rr_store::config::WrouterConfig;
 use serde::Deserialize;
+use serde_yaml::Value;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     pub api: ApiConfig,
     pub pool: PoolConfig,
     pub proxy: ProxyConfig,
+    pub server: ServerCfg,
+    pub accounts: AccountsCfg,
     /// Lane provider: `mock` | `static` | `warp`. Empty falls back to
     /// `pool.mode` (kept for the existing configs).
     pub driver: String,
@@ -24,6 +28,58 @@ pub struct FileConfig {
     /// `<data-root>/accounts`; a relative path is resolved against the
     /// config file's directory.
     pub accounts_dir: String,
+    /// True when the file contains Go `config.yaml` keys; defaults then
+    /// follow the Go daemon (notably `proxy.auth_mode: token`).
+    #[serde(skip)]
+    pub go_config: bool,
+    /// Set by the CLI/env opt-in before validation; permits the live stack
+    /// port block. Never inferred from the config file itself.
+    #[serde(skip)]
+    pub allow_live_ports: bool,
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        Self {
+            api: ApiConfig::default(),
+            pool: PoolConfig::default(),
+            proxy: ProxyConfig::default(),
+            server: ServerCfg {
+                selected_endpoint: String::new(),
+                scan_timeout_ms: 60_000,
+                scan_max_rtt_ms: 800,
+            },
+            accounts: AccountsCfg::default(),
+            driver: String::new(),
+            accounts_dir: String::new(),
+            go_config: false,
+            allow_live_ports: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ServerCfg {
+    pub selected_endpoint: String,
+    pub scan_timeout_ms: u64,
+    pub scan_max_rtt_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AccountsCfg {
+    pub rotate_mode: String,
+    pub rotate_interval_s: u64,
+}
+
+impl Default for AccountsCfg {
+    fn default() -> Self {
+        Self {
+            rotate_mode: "manual".to_string(),
+            rotate_interval_s: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +95,16 @@ pub fn resolve_driver(config: &FileConfig) -> Result<DriverKind, String> {
     } else {
         config.pool.mode.trim()
     };
+    if raw.is_empty() {
+        // Go's live config has no driver/mode: the pool is driven by
+        // `pool.static`. Infer static so the same file can be pointed at
+        // during cutover; a config with neither falls back to the mock
+        // driver (native smoke default).
+        if !config.pool.static_entries.is_empty() || !config.pool.static_file.trim().is_empty() {
+            return Ok(DriverKind::Static);
+        }
+        return Ok(DriverKind::Mock);
+    }
     match raw.to_ascii_lowercase().as_str() {
         "mock" => Ok(DriverKind::Mock),
         "static" => Ok(DriverKind::Static),
@@ -101,6 +167,9 @@ pub struct PoolConfig {
     pub static_entries: Vec<String>,
     /// Optional file with one static entry per line (fleet list).
     pub static_file: String,
+    /// Explicit WARP endpoint candidates (`host:port`) for `driver: warp`.
+    /// Empty uses the registration endpoint + built-in anycast list.
+    pub endpoints: Vec<String>,
     /// Explicit lane definitions with known egress (static fronts or a
     /// pinned mock stand).
     pub lanes: Vec<LaneConfig>,
@@ -112,7 +181,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            mode: "mock".to_string(),
+            mode: String::new(),
             size: 4,
             base_socks: 28000,
             base_http: 28050,
@@ -124,6 +193,7 @@ impl Default for PoolConfig {
             accounts: Vec::new(),
             static_entries: Vec::new(),
             static_file: String::new(),
+            endpoints: Vec::new(),
             lanes: Vec::new(),
             health_interval_ms: 5000,
             rotate_stagger_ms: 0,
@@ -139,8 +209,16 @@ pub struct ProxyConfig {
     pub socks_listen: String,
     pub connect_timeout_ms: u64,
     /// `direct`, `http`, `socks5`, or empty for mode-aware default
-    /// (mock -> direct, static -> http).
+    /// (mock -> direct, static/warp -> http).
     pub upstream: String,
+    /// `token` (Go default) or `loopback`. Native configs default to the
+    /// explicit local ACL; Go configs map the Go default (`token`).
+    pub auth_mode: String,
+    /// Client-facing proxy credential (same value for SOCKS5 user/pass and
+    /// HTTP Basic/Bearer). Never logged.
+    pub auth_token: String,
+    pub max_conns: i64,
+    pub allow_lan: bool,
 }
 
 impl Default for ProxyConfig {
@@ -151,6 +229,10 @@ impl Default for ProxyConfig {
             socks_listen: "127.0.0.1:28001".to_string(),
             connect_timeout_ms: 15_000,
             upstream: String::new(),
+            auth_mode: "loopback".to_string(),
+            auth_token: String::new(),
+            max_conns: 256,
+            allow_lan: false,
         }
     }
 }
@@ -161,18 +243,20 @@ pub struct ProxySettings {
     pub upstream: UpstreamMode,
 }
 
-/// Validate and translate the proxy front section. Loopback is enforced
-/// unless `api.allow_lan: true`; live ports are always refused.
+/// Validate and translate the proxy front section. Token auth is the Go
+/// default; native configs that omit auth use the explicit loopback ACL.
+/// Live stack ports need `--allow-live-ports` / `WROUTER_ALLOW_LIVE_PORTS=1`.
 pub fn build_proxy(config: &FileConfig) -> Result<Option<ProxySettings>, String> {
     if !config.proxy.enabled {
         return Ok(None);
     }
     let http = parse_listen(&config.proxy.http_listen)?;
     let socks = parse_listen(&config.proxy.socks_listen)?;
-    ensure_test_port(&http)?;
-    ensure_test_port(&socks)?;
-    ensure_loopback(&http, config.api.allow_lan)?;
-    ensure_loopback(&socks, config.api.allow_lan)?;
+    ensure_test_port(&http, config.allow_live_ports)?;
+    ensure_test_port(&socks, config.allow_live_ports)?;
+    let allow_lan = config.proxy.allow_lan;
+    ensure_loopback(&http, allow_lan)?;
+    ensure_loopback(&socks, allow_lan)?;
     if http == socks {
         return Err(format!(
             "proxy HTTP and SOCKS listeners are identical: {http}"
@@ -180,15 +264,55 @@ pub fn build_proxy(config: &FileConfig) -> Result<Option<ProxySettings>, String>
     }
     listen_overlaps_lane(config, &http)?;
     listen_overlaps_lane(config, &socks)?;
+    if config.proxy.max_conns < 0 {
+        return Err(format!(
+            "invalid proxy.max_conns {}",
+            config.proxy.max_conns
+        ));
+    }
+    let auth_mode = if config.proxy.auth_mode.is_empty() {
+        if config.go_config {
+            "token"
+        } else {
+            "loopback"
+        }
+    } else {
+        config.proxy.auth_mode.as_str()
+    };
+    match auth_mode {
+        "token" => {
+            if config.proxy.auth_token.len() < rr_store::config::MIN_AUTH_TOKEN_LEN {
+                return Err(format!(
+                    "proxy.auth_token is missing or shorter than {} chars (auth_mode=token)",
+                    rr_store::config::MIN_AUTH_TOKEN_LEN
+                ));
+            }
+        }
+        "loopback" => {
+            if allow_lan {
+                return Err(
+                    "proxy.auth_mode=loopback cannot be combined with proxy.allow_lan \
+                     (that would be an open proxy)"
+                        .to_string(),
+                );
+            }
+        }
+        other => {
+            return Err(format!(
+                "invalid proxy.auth_mode {other:?} (want token|loopback)"
+            ))
+        }
+    }
     let timeout_ms = if config.proxy.connect_timeout_ms == 0 {
         15_000
     } else {
         config.proxy.connect_timeout_ms.clamp(100, 120_000)
     };
+    let driver = resolve_driver(config)?;
     let upstream = match config.proxy.upstream.to_ascii_lowercase().as_str() {
-        "" if config.pool.mode.eq_ignore_ascii_case("mock") => UpstreamMode::Direct,
+        "" if driver == DriverKind::Mock => UpstreamMode::Direct,
         "" => UpstreamMode::Http,
-        "direct" if config.pool.mode.eq_ignore_ascii_case("static") => {
+        "direct" if driver == DriverKind::Static => {
             return Err(
                 "proxy.upstream: direct bypasses static lanes; use http or socks5".to_string(),
             )
@@ -207,39 +331,63 @@ pub fn build_proxy(config: &FileConfig) -> Result<Option<ProxySettings>, String>
             http_listen: http,
             socks_listen: socks,
             connect_timeout: std::time::Duration::from_millis(timeout_ms),
+            auth_mode: auth_mode.to_string(),
+            auth_token: config.proxy.auth_token.clone(),
+            allow_lan,
+            max_conns: config.proxy.max_conns.max(0) as usize,
         },
         upstream,
     }))
 }
 
-/// The live stack ports are off-limits to this test build (docs/PORTS.md).
-pub fn ensure_test_port(listen: &str) -> Result<(), String> {
+/// The live stack ports are off-limits unless the operator opts in
+/// (`--allow-live-ports` or `WROUTER_ALLOW_LIVE_PORTS=1`). docs/PORTS.md.
+pub fn ensure_test_port(listen: &str, allow_live: bool) -> Result<(), String> {
+    if allow_live {
+        return Ok(());
+    }
     let port = listen
         .parse::<std::net::SocketAddr>()
         .map_err(|err| format!("invalid listen address {listen:?}: {err}"))?
         .port();
     let forbidden = matches!(port, 9001 | 8787 | 17890 | 1080 | 8118)
         || (8750..=8769).contains(&port)
-        || (8250..=8269).contains(&port);
+        || (8250..=8269).contains(&port)
+        || (8060..=9000).contains(&port);
     if forbidden {
         return Err(format!(
-            "refusing live port {port}; this build serves the test port block"
+            "refusing live port {port}; pass --allow-live-ports (or WROUTER_ALLOW_LIVE_PORTS=1) to opt in"
         ));
     }
     Ok(())
 }
 
-/// The control/proxy listeners are loopback-only unless `api.allow_lan`.
+/// The control/proxy listeners are loopback-only unless the owning section
+/// opts in (`api.allow_lan` for the API, `proxy.allow_lan` for the fronts).
 pub fn ensure_loopback(listen: &str, allow_lan: bool) -> Result<(), String> {
     let addr = listen
         .parse::<std::net::SocketAddr>()
         .map_err(|err| format!("invalid listen address {listen:?}: {err}"))?;
     if !addr.ip().is_loopback() && !allow_lan {
         return Err(format!(
-            "refusing non-loopback bind {listen}; set api.allow_lan: true to opt in"
+            "refusing non-loopback bind {listen}; set allow_lan: true to opt in"
         ));
     }
     Ok(())
+}
+
+pub fn live_ports_opt_in(cli_flag: bool) -> bool {
+    if cli_flag {
+        return true;
+    }
+    matches!(
+        std::env::var("WROUTER_ALLOW_LIVE_PORTS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -255,10 +403,253 @@ pub struct LaneConfig {
 }
 
 impl FileConfig {
+    #[allow(dead_code)]
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_with_warnings(path).map(|(config, _warnings)| config)
+    }
+
+    /// Load both the native Rust schema and the Go `config.yaml` schema,
+    /// mapping Go fields into the runtime config. Native keys win when they
+    /// are explicitly present; everything that cannot be honoured is
+    /// reported as a warning instead of silently changing behaviour.
+    pub fn load_with_warnings(path: &Path) -> Result<(Self, Vec<String>), String> {
         let body = fs::read_to_string(path)
             .map_err(|err| format!("read config {}: {err}", path.display()))?;
-        serde_yaml::from_str(&body).map_err(|err| format!("parse config {}: {err}", path.display()))
+        let value: Value = serde_yaml::from_str(&body)
+            .map_err(|err| format!("parse config {}: {err}", path.display()))?;
+        let mut config: FileConfig = serde_yaml::from_str(&body)
+            .map_err(|err| format!("parse config {}: {err}", path.display()))?;
+        let go = WrouterConfig::from_yaml(&body)
+            .map_err(|err| format!("parse Go config {}: {err}", path.display()))?;
+        let mut warnings = Vec::new();
+        if is_go_config(&value) {
+            apply_go_config(&mut config, &go, &value, &mut warnings);
+        }
+        warn_unknown_keys(&value, &mut warnings);
+        Ok((config, warnings))
+    }
+}
+
+fn is_go_config(value: &Value) -> bool {
+    const GO_PATHS: &[&[&str]] = &[
+        &["data_dir"],
+        &["proxy", "socks_addr"],
+        &["proxy", "http_addr"],
+        &["proxy", "dns"],
+        &["pool", "countries"],
+        &["pool", "socks5_proxy"],
+        &["pool", "socks5_proxies"],
+        &["pool", "proxy_endpoint"],
+        &["allow_native_ipv6"],
+        &["warp_plus_exe"],
+        &["log_level"],
+    ];
+    GO_PATHS.iter().any(|path| has_path(value, path))
+}
+
+fn has_path(value: &Value, path: &[&str]) -> bool {
+    let mut cursor = value;
+    for key in path {
+        let Value::Mapping(map) = cursor else {
+            return false;
+        };
+        let Some(next) = map.get(Value::String((*key).to_string())) else {
+            return false;
+        };
+        cursor = next;
+    }
+    true
+}
+
+fn apply_go_config(
+    config: &mut FileConfig,
+    go: &WrouterConfig,
+    value: &Value,
+    warnings: &mut Vec<String>,
+) {
+    config.go_config = true;
+    if has_path(value, &["api", "host"]) {
+        config.api.host = go.api.host.clone();
+    }
+    if has_path(value, &["api", "port"]) {
+        config.api.port = go.api.port;
+    }
+    if has_path(value, &["api", "auth_token"]) {
+        config.api.auth_token = go.api.auth_token.clone();
+    }
+    if has_path(value, &["api", "allow_lan"]) {
+        config.api.allow_lan = go.api.allow_lan;
+    }
+
+    let native_driver = has_path(value, &["driver"]) || has_path(value, &["pool", "mode"]);
+    if !native_driver {
+        // Go's live pool is a WARP lane set plus externally managed static
+        // fronts; `pool.static` alone does not mean the static *driver*.
+        config.driver = "warp".to_string();
+        config.pool.mode = "warp".to_string();
+    }
+    if !has_path(value, &["proxy", "http_listen"])
+        && (has_path(value, &["proxy", "http_addr"]) || !native_driver)
+    {
+        config.proxy.http_listen = go.proxy.http_addr.clone();
+    }
+    if !has_path(value, &["proxy", "socks_listen"])
+        && (has_path(value, &["proxy", "socks_addr"]) || !native_driver)
+    {
+        config.proxy.socks_listen = go.proxy.socks_addr.clone();
+    }
+    config.proxy.auth_mode = go.proxy.auth_mode.clone();
+    if !go.proxy.auth_token.is_empty() {
+        config.proxy.auth_token = go.proxy.auth_token.clone();
+    }
+    config.proxy.max_conns = go.proxy.max_conns as i64;
+    config.proxy.allow_lan = go.proxy.allow_lan;
+
+    config.pool.enabled = go.pool.enabled;
+    config.pool.size = go.pool.size as usize;
+    if !go.pool.rotation.is_empty() {
+        config.pool.rotation = go.pool.rotation.clone();
+    }
+    if go.pool.rotation_ttl_s > 0 {
+        config.pool.rotation_ttl_s = go.pool.rotation_ttl_s as u64;
+    }
+    if !go.pool.r#static.is_empty() {
+        config.pool.static_entries = go.pool.r#static.clone();
+    }
+    if go.pool.base_socks > 0 {
+        config.pool.base_socks = go.pool.base_socks;
+        if !has_path(value, &["pool", "base_http"]) {
+            config.pool.base_http = go.pool.base_socks.saturating_add(500);
+        }
+    } else if !native_driver {
+        // Go daemon fallback (service.go poolBaseSock = 8120; HTTP = +500).
+        config.pool.base_socks = 8120;
+        config.pool.base_http = 8620;
+    }
+    if !go.pool.proxy_endpoint.is_empty() {
+        config.pool.endpoints = vec![go.pool.proxy_endpoint.clone()];
+    }
+    if !go.server.selected_endpoint.is_empty() {
+        config.server.selected_endpoint = go.server.selected_endpoint.clone();
+        if !config
+            .pool
+            .endpoints
+            .iter()
+            .any(|e| e == &go.server.selected_endpoint)
+        {
+            config
+                .pool
+                .endpoints
+                .insert(0, go.server.selected_endpoint.clone());
+        }
+    }
+    config.server.scan_timeout_ms = go.server.scan_timeout_ms as u64;
+    config.server.scan_max_rtt_ms = go.server.scan_max_rtt_ms as u64;
+    config.accounts.rotate_mode = go.accounts.rotate_mode.clone();
+    config.accounts.rotate_interval_s = go.accounts.rotate_interval_s as u64;
+
+    for path in [
+        &["pool", "countries"][..],
+        &["pool", "socks5_proxy"][..],
+        &["pool", "socks5_proxies"][..],
+        &["proxy", "dns"][..],
+        &["data_dir"][..],
+        &["warp_plus_exe"][..],
+        &["allow_native_ipv6"][..],
+        &["log_level"][..],
+    ] {
+        if has_path(value, path) {
+            warnings.push(format!(
+                "ignoring config key {}: not implemented by the Rust daemon",
+                path.join(".")
+            ));
+        }
+    }
+}
+
+fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
+    let Value::Mapping(top) = value else {
+        return;
+    };
+    let top_allowed = [
+        "api",
+        "proxy",
+        "pool",
+        "driver",
+        "accounts_dir",
+        "server",
+        "accounts",
+        "data_dir",
+        "log_level",
+        "warp_plus_exe",
+        "allow_native_ipv6",
+    ];
+    for key in top.keys() {
+        let Some(key) = key.as_str() else { continue };
+        if !top_allowed.contains(&key) {
+            warnings.push(format!("ignoring unknown config key {key}"));
+        }
+    }
+    let nested: &[(&str, &[&str])] = &[
+        ("api", &["host", "port", "auth_token", "allow_lan"]),
+        (
+            "proxy",
+            &[
+                "enabled",
+                "http_listen",
+                "socks_listen",
+                "connect_timeout_ms",
+                "upstream",
+                "auth_mode",
+                "auth_token",
+                "max_conns",
+                "allow_lan",
+                "socks_addr",
+                "http_addr",
+                "dns",
+            ],
+        ),
+        (
+            "pool",
+            &[
+                "enabled",
+                "mode",
+                "size",
+                "base_socks",
+                "base_http",
+                "rotation",
+                "rotation_ttl_s",
+                "cooldown_s",
+                "default_lease_ttl_s",
+                "max_lease_ttl_s",
+                "accounts",
+                "static",
+                "static_file",
+                "endpoints",
+                "lanes",
+                "health_interval_ms",
+                "rotate_stagger_ms",
+                "countries",
+                "socks5_proxy",
+                "socks5_proxies",
+                "proxy_endpoint",
+            ],
+        ),
+        (
+            "server",
+            &["selected_endpoint", "scan_timeout_ms", "scan_max_rtt_ms"],
+        ),
+        ("accounts", &["rotate_mode", "rotate_interval_s"]),
+    ];
+    for (section, allowed) in nested {
+        if let Some(Value::Mapping(map)) = top.get(Value::String((*section).to_string())) {
+            for key in map.keys() {
+                let Some(key) = key.as_str() else { continue };
+                if !allowed.contains(&key) {
+                    warnings.push(format!("ignoring unknown config key {section}.{key}"));
+                }
+            }
+        }
     }
 }
 
@@ -270,14 +661,13 @@ pub fn build_pool_options(
     let pool = &config.pool;
     let driver = resolve_driver(config)?;
     if driver == DriverKind::Warp {
-        if !pool.lanes.is_empty() || !pool.static_entries.is_empty() || !pool.static_file.is_empty()
-        {
+        if !pool.lanes.is_empty() {
             return Err(
-                "driver=warp builds lanes from pool.base_socks/base_http; remove pool.lanes/static entries"
+                "driver=warp builds lanes from pool.base_socks/base_http; use pool.static entries for external fronts"
                     .to_string(),
             );
         }
-        validate_warp_lane_ports(pool)?;
+        validate_warp_lane_ports(pool, config.allow_live_ports)?;
     }
     if !matches!(
         pool.rotation.as_str(),
@@ -333,7 +723,15 @@ pub fn build_pool_options(
         );
     }
     if !static_entries.is_empty() {
-        seeds.extend(rr_pool::parse_static_entries(&static_entries));
+        let mut parsed = rr_pool::parse_static_entries(&static_entries);
+        if driver == DriverKind::Warp {
+            // Go `pool.static` entries are externally managed fronts, not
+            // WARP lanes: the driver delegates them to the static prober.
+            for seed in &mut parsed {
+                seed.managed = false;
+            }
+        }
+        seeds.extend(parsed);
     }
 
     let mut seen_ids = std::collections::HashSet::new();
@@ -397,10 +795,10 @@ pub fn build_pool_options(
     })
 }
 
-fn validate_warp_lane_ports(pool: &PoolConfig) -> Result<(), String> {
-    if pool.size == 0 || pool.size > 100 {
+fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
+    if pool.size == 0 || pool.size > 600 {
         return Err(format!(
-            "driver=warp pool.size must be 1..=100 (got {})",
+            "driver=warp pool.size must be 1..=600 (got {})",
             pool.size
         ));
     }
@@ -412,9 +810,17 @@ fn validate_warp_lane_ports(pool: &PoolConfig) -> Result<(), String> {
         let end = base
             .checked_add(size - 1)
             .ok_or_else(|| format!("pool.{name} + size overflows"))?;
+        if allow_live {
+            if base < 1024 {
+                return Err(format!(
+                    "driver=warp pool.{name} base {base} must be >= 1024"
+                ));
+            }
+            continue;
+        }
         if base < 28000 || end > 28099 {
             return Err(format!(
-                "driver=warp pool.{name} range {base}-{end} must stay inside the test lane block 28000-28099"
+                "driver=warp pool.{name} range {base}-{end} must stay inside the test lane block 28000-28099 (or pass --allow-live-ports)"
             ));
         }
     }
@@ -496,24 +902,32 @@ pub fn resolve_token(config_token: &str, data_root: &Path) -> Result<String, Str
     Ok(token)
 }
 
-fn random_hex(len: usize) -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let mut out = String::with_capacity(len + 16);
-    while out.len() < len {
-        let mut hasher = RandomState::new().build_hasher();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        hasher.write_u128(nanos);
-        hasher.write_u32(std::process::id());
-        out.push_str(&format!("{:016x}", hasher.finish()));
+/// Client-facing proxy credential. An explicit strong config value or
+/// `WROUTER_PROXY_TOKEN` wins; otherwise `<data-root>/proxy.token` is
+/// reused/created. Token mode never starts with a weak/missing credential.
+pub fn resolve_proxy_token(config_token: &str, data_root: &Path) -> Result<String, String> {
+    if config_token.len() >= rr_store::config::MIN_AUTH_TOKEN_LEN {
+        return Ok(config_token.to_string());
     }
-    out.truncate(len);
-    out
+    if let Ok(token) = std::env::var("WROUTER_PROXY_TOKEN") {
+        let token = token.trim().to_string();
+        if token.len() >= rr_store::config::MIN_AUTH_TOKEN_LEN {
+            return Ok(token);
+        }
+    }
+    fs::create_dir_all(data_root)
+        .map_err(|err| format!("create data root {}: {err}", data_root.display()))?;
+    let token_path = data_root.join("proxy.token");
+    if let Ok(existing) = fs::read_to_string(&token_path) {
+        let existing = existing.trim().to_string();
+        if existing.len() >= rr_store::config::MIN_AUTH_TOKEN_LEN {
+            return Ok(existing);
+        }
+    }
+    let token = random_hex(64);
+    fs::write(&token_path, format!("{token}\n"))
+        .map_err(|err| format!("write {}: {err}", token_path.display()))?;
+    Ok(token)
 }
 
 /// Parse `--listen`: a bare port is loopback; `host:port` is used verbatim.
@@ -530,8 +944,20 @@ pub fn parse_listen(value: &str) -> Result<String, String> {
     }
     let port: u16 = value
         .parse()
-        .map_err(|err| format!("invalid listen port {value:?}: {err}"))?;
+        .map_err(|_| format!("invalid port {value:?}"))?;
     Ok(format!("127.0.0.1:{port}"))
+}
+
+fn random_hex(len: usize) -> String {
+    use rand::RngCore;
+    let mut bytes = vec![0u8; len.div_ceil(2)];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(len);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out.truncate(len);
+    out
 }
 
 #[cfg(test)]
@@ -545,7 +971,7 @@ mod tests {
         assert_eq!(cfg.pool.base_socks, 28000);
         assert_eq!(cfg.pool.base_http, 28050);
         assert!(cfg.pool.enabled);
-        assert_eq!(cfg.pool.mode, "mock");
+        assert_eq!(cfg.pool.mode, "");
         assert!(cfg.proxy.enabled);
         assert_eq!(cfg.proxy.http_listen, "127.0.0.1:28000");
         assert_eq!(cfg.proxy.socks_listen, "127.0.0.1:28001");
@@ -627,6 +1053,15 @@ accounts:
     }
 
     #[test]
+    fn go_static_pool_without_mode_infers_static() {
+        let mut cfg = FileConfig::default();
+        cfg.pool.static_entries = vec!["m1|127.0.0.1:28000|127.0.0.1:28001|".into()];
+        assert_eq!(resolve_driver(&cfg).unwrap(), DriverKind::Static);
+        let options = build_pool_options(&cfg, None).unwrap();
+        assert_eq!(options.size, 1);
+    }
+
+    #[test]
     fn static_mode_requires_entries() {
         let mut cfg = FileConfig::default();
         cfg.pool.mode = "static".into();
@@ -653,6 +1088,189 @@ accounts:
             Some("2a09:bac:1:2::1")
         );
         assert!(options.seeds[0].managed);
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rr-wrouter-config-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn go_config_maps_proxy_pool_accounts_and_server_fields() {
+        let dir = scratch("go");
+        let path = dir.join("config.yaml");
+        let token = "0123456789abcdef0123456789abcdef";
+        fs::write(
+            &path,
+            format!(
+                r#"
+api:
+  host: 127.0.0.1
+  port: 18787
+  auth_token: "{token}"
+proxy:
+  socks_addr: "127.0.0.1:28800"
+  http_addr: "127.0.0.1:28801"
+  auth_mode: token
+  auth_token: "{token}"
+  max_conns: 128
+pool:
+  enabled: true
+  size: 2
+  base_socks: 28900
+  rotation: sticky_slot
+  rotation_ttl_s: 300
+  static: ["s1|127.0.0.1:28100|127.0.0.1:28101|NL"]
+  countries: ["NL"]
+server:
+  scan_timeout_ms: 12345
+  scan_max_rtt_ms: 640
+accounts:
+  rotate_mode: interval
+  rotate_interval_s: 120
+data_dir: ./data
+"#
+            ),
+        )
+        .unwrap();
+        let (mut config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(config.go_config);
+        assert_eq!(config.api.port, 18787);
+        assert_eq!(config.proxy.socks_listen, "127.0.0.1:28800");
+        assert_eq!(config.proxy.http_listen, "127.0.0.1:28801");
+        assert_eq!(config.proxy.auth_mode, "token");
+        assert_eq!(config.proxy.max_conns, 128);
+        assert_eq!(resolve_driver(&config).unwrap(), DriverKind::Warp);
+        assert_eq!(config.pool.size, 2);
+        assert_eq!(config.pool.base_socks, 28900);
+        assert_eq!(config.pool.base_http, 29400);
+        assert_eq!(config.pool.rotation, "sticky_slot");
+        assert_eq!(config.pool.static_entries.len(), 1);
+        assert_eq!(config.server.scan_timeout_ms, 12345);
+        assert_eq!(config.server.scan_max_rtt_ms, 640);
+        assert_eq!(config.accounts.rotate_mode, "interval");
+        assert_eq!(config.accounts.rotate_interval_s, 120);
+        assert!(warnings.iter().any(|w| w.contains("data_dir")));
+        assert!(warnings.iter().any(|w| w.contains("pool.countries")));
+
+        let proxy = build_proxy(&config).unwrap().unwrap();
+        assert_eq!(proxy.config.auth_mode, "token");
+        assert_eq!(proxy.config.auth_token, token);
+        assert_eq!(proxy.config.max_conns, 128);
+        assert_eq!(proxy.upstream, UpstreamMode::Http);
+
+        config.allow_live_ports = true;
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        assert_eq!(options.size, 2);
+        assert!(options.template.is_some());
+        assert_eq!(options.seeds.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_config_keys_win_and_unknown_keys_warn() {
+        let dir = scratch("native");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: static
+proxy:
+  http_listen: "127.0.0.1:28090"
+  socks_listen: "127.0.0.1:28091"
+  socks_addr: "127.0.0.1:1080"
+  http_addr: "127.0.0.1:8118"
+pool:
+  mode: static
+  size: 1
+  static_file: lanes.txt
+  mystery: true
+  lanes:
+    - id: s1
+      socks: "127.0.0.1:28100"
+      http: "127.0.0.1:28101"
+      public_ip: "203.0.113.7"
+"#,
+        )
+        .unwrap();
+        fs::write(dir.join("lanes.txt"), "").unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert_eq!(config.proxy.http_listen, "127.0.0.1:28090");
+        assert_eq!(config.proxy.socks_listen, "127.0.0.1:28091");
+        assert_eq!(resolve_driver(&config).unwrap(), DriverKind::Static);
+        assert!(warnings.iter().any(|w| w.contains("pool.mystery")));
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        assert_eq!(options.size, 1);
+        assert_eq!(options.seeds.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_shared_pool_keys_are_not_rewritten_by_go_defaults() {
+        let dir = scratch("native-shared");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: mock
+pool:
+  enabled: true
+  size: 2
+  mode: mock
+  base_socks: 28070
+  base_http: 28080
+accounts:
+  rotate_mode: auto
+  rotate_interval_s: 1
+server:
+  scan_max_rtt_ms: 700
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(!config.go_config);
+        assert_eq!(config.accounts.rotate_mode, "auto");
+        assert_eq!(config.accounts.rotate_interval_s, 1);
+        assert_eq!(config.server.scan_max_rtt_ms, 700);
+        assert_eq!(config.proxy.auth_mode, "loopback");
+        assert!(!warnings.iter().any(|w| w.contains("base_http")));
+        assert_eq!(config.pool.base_socks, 28070);
+        assert_eq!(config.pool.base_http, 28080);
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        let template = options.template.unwrap();
+        assert_eq!(template.base_socks, 28070);
+        assert_eq!(template.base_http, 28080);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_auth_validation_matches_go_rules() {
+        let mut cfg = FileConfig::default();
+        cfg.proxy.auth_mode = "token".into();
+        cfg.proxy.auth_token = "short".into();
+        assert!(build_proxy(&cfg).is_err());
+        cfg.proxy.auth_token = "0123456789abcdef0123456789abcdef".into();
+        assert!(build_proxy(&cfg).is_ok());
+        cfg.proxy.auth_mode = "loopback".into();
+        cfg.proxy.allow_lan = true;
+        let err = build_proxy(&cfg).unwrap_err();
+        assert!(err.contains("open proxy"), "{err}");
+        cfg.proxy.auth_mode = "bogus".into();
+        assert!(build_proxy(&cfg).is_err());
+        cfg.proxy.auth_mode = "token".into();
+        cfg.proxy.auth_token = String::new();
+        cfg.allow_live_ports = true;
+        cfg.proxy.http_listen = "127.0.0.1:8787".into();
+        // token validation fires before port validation order-independent
+        assert!(build_proxy(&cfg).is_err());
     }
 
     #[test]

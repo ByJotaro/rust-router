@@ -117,6 +117,9 @@ it into a retry/rotation action. Do not collapse every 429 into one kind.
   `b0`) for compatibility.
 - Money is **integer USD cents** (`cost_usd`, `cost_cents`, `budget_usd`,
   `usage_usd`, `cost_per_1m_*` are decimal dollars only in YAML config).
+  A turn's `cost_cents` is `round((prompt_tokens*cost_per_1m_in +
+  completion_tokens*cost_per_1m_out)/1_000_000*100)`, using the price row of the
+  effective provider; no price row means `0`, never an invented price.
 - Token counters are raw integers; `total_tokens` in UI views is
   `prompt + completion` unless a view says otherwise.
 - Percent fields are `0.0..1.0`; `-1.0` means unlimited/not applicable.

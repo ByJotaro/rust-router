@@ -10,11 +10,14 @@
 
 pub mod clock;
 pub mod config;
+pub mod control_store;
 pub mod db;
 pub mod importer;
 pub mod schema;
+pub mod secret;
 
 pub use config::{ArouterConfig, ConfigError, WrouterConfig};
+pub use control_store::SqliteControlStore;
 pub use db::{
     lane_state_str, parse_lane_state, AccountRecord, EventRow, IdempotencyLookup,
     IdempotencyRecord, NewEvent, NewRequest, PruneReport, RequestRow, Store, StoreError,
@@ -25,3 +28,4 @@ pub use importer::{
     detect_go_config, import_go_config, import_go_state, GoConfig, GoConfigKind, ImportOptions,
     ImportReport,
 };
+pub use secret::{decrypt_secret, looks_encrypted};

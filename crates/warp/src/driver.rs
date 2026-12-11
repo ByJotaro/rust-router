@@ -22,7 +22,11 @@ use crate::lane::{EgressInfo, LaneConfig, WarpLane};
 #[derive(Clone, Debug)]
 pub struct WarpDriverConfig {
     pub accounts_dir: PathBuf,
+    /// Pinned endpoint; when set it is authoritative for every lane.
     pub endpoint: Option<String>,
+    /// Candidate endpoints used round-robin per slot when `endpoint` is
+    /// unset, then passed as fallbacks in order.
+    pub endpoints: Vec<String>,
     pub mtu: usize,
     pub tcp_buffer: usize,
     pub max_connections: usize,
@@ -40,6 +44,7 @@ impl Default for WarpDriverConfig {
         Self {
             accounts_dir: PathBuf::new(),
             endpoint: None,
+            endpoints: Vec::new(),
             mtu: 1280,
             tcp_buffer: 64 * 1024,
             max_connections: 256,
@@ -163,7 +168,14 @@ impl WarpDriver {
         }
         let lane = self.rt.block_on(async {
             let mut cfg = LaneConfig::new(&account_dir, socks, http);
-            cfg.endpoint = self.cfg.endpoint.clone();
+            cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
+                if self.cfg.endpoints.is_empty() {
+                    None
+                } else {
+                    Some(self.cfg.endpoints[slot % self.cfg.endpoints.len()].clone())
+                }
+            });
+            cfg.endpoints = self.cfg.endpoints.clone();
             cfg.mtu = self.cfg.mtu;
             cfg.tcp_buffer = self.cfg.tcp_buffer;
             cfg.max_connections = self.cfg.max_connections;
@@ -388,6 +400,21 @@ mod tests {
     #[test]
     fn missing_accounts_dir_is_rejected() {
         assert!(WarpDriver::new(WarpDriverConfig::default()).is_err());
+    }
+
+    #[test]
+    fn configured_endpoints_are_kept_for_lane_start() {
+        let dir = std::env::temp_dir().join(format!("rr-warp-endpoints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = WarpDriverConfig {
+            accounts_dir: dir.clone(),
+            endpoints: vec!["198.51.100.1:2408".into(), "198.51.100.2:908".into()],
+            ..WarpDriverConfig::default()
+        };
+        let driver = WarpDriver::new(cfg).unwrap();
+        assert_eq!(driver.config().endpoints.len(), 2);
+        assert_eq!(driver.config().endpoints[0], "198.51.100.1:2408");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

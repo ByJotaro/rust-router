@@ -20,8 +20,8 @@
 //! * [`ResponsesToChatStream`] maps Responses SSE to chat-completion SSE.
 //!
 //! Every function returns [`AdapterError`] instead of panicking. Unknown
-//! top-level request fields are ignored; unknown input item types and
-//! stateless-only features are rejected explicitly.
+//! top-level request fields are ignored; unknown input item types are read as
+//! messages (Go parity), and only a request with no usable input is rejected.
 
 mod error;
 mod ids;

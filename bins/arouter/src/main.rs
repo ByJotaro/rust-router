@@ -9,13 +9,12 @@
 //! `--data-root`; the four-level ledger is persisted to `<data-root>/arouter.db`
 //! (SQLite by default; JSONL stays available with `--ledger jsonl|both`).
 
-use std::hash::{Hash, Hasher};
+use anyhow::{bail, Context};
+use rr_gateway::{Config, Gateway, JsonlLedger, Ledger, NoopLedger, Price, StoreLedger, TeeLedger};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context};
-use rr_gateway::{Config, Gateway, JsonlLedger, Ledger, NoopLedger, StoreLedger, TeeLedger};
+mod goconfig;
 
 struct Args {
     listen: Option<String>,
@@ -31,6 +30,7 @@ struct Args {
     ledger: Option<String>,
     pool_url: Option<String>,
     pool_token: Option<String>,
+    migrate_go_state: Option<PathBuf>,
 }
 
 impl Default for Args {
@@ -49,6 +49,7 @@ impl Default for Args {
             ledger: None,
             pool_url: None,
             pool_token: None,
+            migrate_go_state: None,
         }
     }
 }
@@ -71,6 +72,10 @@ fn parse_args() -> anyhow::Result<Args> {
             "--ledger" => args.ledger = Some(next_value(&mut it, "--ledger")?),
             "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
             "--pool-token" => args.pool_token = Some(next_value(&mut it, "--pool-token")?),
+            "--migrate-go-state" => {
+                args.migrate_go_state =
+                    Some(PathBuf::from(next_value(&mut it, "--migrate-go-state")?))
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -90,7 +95,8 @@ fn usage() -> &'static str {
     "usage: arouter [--listen 127.0.0.1:19001] [--data-root PATH] [--config PATH] \
      [--mock] [--no-mock] [--mock-listen 127.0.0.1:19100] \
      [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
-     [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN]"
+     [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN] \
+     [--migrate-go-state /path/to/state.db]"
 }
 
 fn print_usage() {
@@ -107,8 +113,29 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let mut args = parse_args()?;
+    if let Some(source) = args.migrate_go_state.take() {
+        std::fs::create_dir_all(&args.data_root)
+            .with_context(|| format!("create data root {}", args.data_root.display()))?;
+        let dest = args.data_root.join("arouter.db");
+        let store = rr_store::Store::open(&dest)
+            .with_context(|| format!("open destination {}", dest.display()))?;
+        let report = rr_store::importer::import_go_state(
+            &source,
+            &store,
+            rr_store::importer::ImportOptions::default(),
+        )
+        .with_context(|| format!("import Go state {}", source.display()))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     let mut cfg = match args.config.as_deref() {
-        Some(path) => Config::load(path).map_err(anyhow::Error::msg)?,
+        Some(path) => {
+            let converted = goconfig::load(path).map_err(anyhow::Error::msg)?;
+            for warning in converted.warnings {
+                eprintln!("[arouter] config warning: {warning}");
+            }
+            converted.config
+        }
         None => Config::mock_default(),
     };
     if let Some(listen) = args.listen {
@@ -198,6 +225,14 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let control_store: Option<Arc<dyn rr_control::ControlStore>> =
+        if matches!(ledger_kind, "sqlite" | "both") {
+            let store = rr_store::SqliteControlStore::open(args.data_root.join("arouter.db"))
+                .map_err(|e| anyhow::anyhow!("open SQLite control store: {e}"))?;
+            Some(Arc::new(store))
+        } else {
+            None
+        };
     if matches!(ledger_kind, "jsonl" | "both") {
         sinks.push(Arc::new(
             JsonlLedger::new(args.data_root.join("gateway-ledger.jsonl"))
@@ -215,6 +250,20 @@ async fn main() -> anyhow::Result<()> {
     if let Some(store) = &store {
         println!("[arouter] ledger sqlite {}", store.path().display());
     }
+    let price_table = cfg
+        .prices
+        .iter()
+        .map(|(name, price)| {
+            (
+                name.clone(),
+                Price {
+                    input_per_1m: price.cost_per_1m_in,
+                    output_per_1m: price.cost_per_1m_out,
+                },
+            )
+        })
+        .collect();
+    ledger.set_prices(price_table);
 
     if cfg.mock {
         let addr = cfg
@@ -239,7 +288,7 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .or_else(|| cfg.admin_token.clone())
         .filter(|t| !t.is_empty());
-    let gateway = Gateway::new_with_store(cfg, ledger, store);
+    let gateway = Gateway::new_with_control_store(cfg, ledger, store, control_store);
 
     if gateway.pool.is_some() {
         let pool_gateway = gateway.clone();
@@ -280,17 +329,12 @@ async fn main() -> anyhow::Result<()> {
 /// Per-process admin token for the local panel. Not a cryptographic secret:
 /// it keeps accidental cross-process access out on a loopback-only listener.
 fn random_token() -> String {
-    use std::collections::hash_map::DefaultHasher;
-    let mut h = DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        .hash(&mut h);
-    std::process::id().hash(&mut h);
-    let a = h.finish();
-    let mut h2 = DefaultHasher::new();
-    a.hash(&mut h2);
-    std::thread::current().id().hash(&mut h2);
-    format!("{a:016x}{:016x}", h2.finish())
+    let mut buf = [0u8; 32];
+    if getrandom::getrandom(&mut buf).is_err() {
+        // getrandom only fails on a broken OS RNG; fail closed instead of
+        // printing a predictable token.
+        eprintln!("[arouter] OS RNG unavailable: refusing to start the UI listener");
+        std::process::exit(1);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }

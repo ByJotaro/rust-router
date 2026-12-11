@@ -13,10 +13,10 @@
 //! legacy redirect codes) are followed with the POST body intact, bounded to
 //! three hops. No request body is ever truncated or capped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -36,7 +36,28 @@ use crate::stream::Usage;
 use crate::tools::set_model;
 
 const DEFAULT_ATTEMPTS: u32 = 4;
+/// The free gate refuses a (session, egress) pair; the cure is another egress,
+/// not a wait. One WARP fleet exposes ~12 distinct /64 groups per 50 accounts,
+/// so four attempts miss a serving group in about a third of turns. Twelve
+/// redraw+retry rounds cost a few seconds and cover the group space.
+const GATE_ATTEMPTS_DEFAULT: u32 = 12;
 const MAX_REDIRECTS: u32 = 3;
+
+fn gate_attempts() -> u32 {
+    std::env::var("AROUTER_GATE_ATTEMPTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| (1..=64).contains(value))
+        .unwrap_or(GATE_ATTEMPTS_DEFAULT)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PriceConfig {
+    #[serde(default)]
+    pub cost_per_1m_in: f64,
+    #[serde(default)]
+    pub cost_per_1m_out: f64,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -61,6 +82,10 @@ pub struct Config {
     pub control: ControlConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
+    /// USD per one million tokens, keyed by provider name. A provider without
+    /// a row keeps cost_cents at zero; no price is invented.
+    #[serde(default)]
+    pub prices: HashMap<String, PriceConfig>,
     #[serde(default)]
     pub mock: bool,
     #[serde(default)]
@@ -111,6 +136,7 @@ impl Config {
                 api_keys: Vec::new(),
                 transport: "direct".into(),
                 proxy: None,
+                ..ProviderConfig::default()
             }],
             mock: true,
             mock_listen: Some("127.0.0.1:19100".into()),
@@ -119,6 +145,7 @@ impl Config {
             ledger: String::new(),
             pool_url: None,
             pool_token: None,
+            prices: Default::default(),
             pool_static: Vec::new(),
         }
     }
@@ -166,7 +193,7 @@ pub struct ControlConfig {
     pub global_max_concurrency: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,
     /// Base URL including the API version, e.g. `http://127.0.0.1:19100/v1`.
@@ -185,6 +212,23 @@ pub struct ProviderConfig {
     /// router treats it as an opaque CONNECT front.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// `bearer` (default), `none`, `public` or `api-key`. Matches the Go
+    /// provider auth modes: public always sends `Bearer public`, api-key uses
+    /// the `api-key` header (DeepAI Code).
+    #[serde(default)]
+    pub auth_mode: String,
+    /// Static upstream headers applied after auth (DeepAI Code lane).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Custom User-Agent; required by UA-gated lanes.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Models this provider must never serve, even if `models` is a wildcard.
+    #[serde(default)]
+    pub disabled_models: Vec<String>,
+    /// Per-model reasoning effort enforced as a floor (Go `model_reasoning`).
+    #[serde(default)]
+    pub model_reasoning: BTreeMap<String, String>,
 }
 
 impl ProviderConfig {
@@ -193,6 +237,9 @@ impl ProviderConfig {
     }
 
     pub fn allows(&self, model: &str) -> bool {
+        if self.disabled_models.iter().any(|d| d == "*" || d == model) {
+            return false;
+        }
         self.models.is_empty() || self.models.iter().any(|m| m == "*" || m == model)
     }
 
@@ -243,6 +290,17 @@ type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
 pub struct Router {
     cfg: Config,
+    /// Live provider list. Starts as the config list (or the persisted panel
+    /// overlay) and is replaced as one unit by an admin edit, so a request
+    /// never sees a half-applied provider table.
+    providers: RwLock<Vec<ProviderConfig>>,
+    /// Serializes the read-modify-persist-write sequence of admin edits.
+    provider_write: Mutex<()>,
+    /// Where panel edits persist. `None` in configs without a data root (unit
+    /// tests); edits then live for the process only.
+    overlay_path: Option<std::path::PathBuf>,
+    /// Non-fatal overlay load problem, surfaced to the panel.
+    overlay_warning: Mutex<Option<String>>,
     client: HttpClient,
     ledger: Arc<dyn Ledger>,
     runtimes: Mutex<HashMap<String, ProviderRuntime>>,
@@ -252,11 +310,28 @@ pub struct Router {
     gate_clients: Mutex<HashMap<String, Arc<rr_gate::GateClient>>>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ProviderOverlay {
+    #[serde(default)]
+    providers: Vec<ProviderConfig>,
+}
+
 #[derive(Default)]
 struct ProviderRuntime {
     requests: AtomicU64,
     errors: AtomicU64,
     last_latency_ms: AtomicU64,
+    /// Per-key attempt counters, keyed by the hash of the secret. The panel
+    /// only ever sees the hash and a mask; raw keys never leave the router.
+    keys: Mutex<HashMap<String, KeyRuntime>>,
+}
+
+#[derive(Default)]
+struct KeyRuntime {
+    requests: AtomicU64,
+    errors: AtomicU64,
+    /// Unix ms of the last attempt that used this key; 0 means never used.
+    last_used_ms: AtomicI64,
 }
 
 /// Per-provider counters exposed to the panel.
@@ -276,17 +351,271 @@ pub struct ProviderKeySnapshot {
     pub id: String,
     pub masked: String,
     pub enabled: bool,
+    pub requests: u64,
+    pub errors: u64,
+    pub last_used_ms: Option<i64>,
+}
+
+/// Counts one upstream attempt against the key that was actually selected.
+/// A guard, so every early return and retry is recorded exactly once; success
+/// paths call [`KeyAttempt::success`] before returning.
+struct KeyAttempt<'a> {
+    router: &'a Router,
+    provider: String,
+    key_id: String,
+    started_ms: i64,
+    ok: bool,
+}
+
+impl KeyAttempt<'_> {
+    fn success(&mut self) {
+        self.ok = true;
+    }
+}
+
+impl Drop for KeyAttempt<'_> {
+    fn drop(&mut self) {
+        self.router
+            .record_key_attempt(&self.provider, &self.key_id, self.ok, self.started_ms);
+    }
+}
+
+fn key_id(key: &str) -> String {
+    rr_control::hash_secret(key).as_str().to_string()
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl Router {
     pub fn new(cfg: Config, ledger: Arc<dyn Ledger>) -> Self {
+        // A mock stand must stay deterministic: never let an overlay from an
+        // earlier run replace the mock provider table.
+        let overlay_path = (!cfg.mock && !cfg.data_root.trim().is_empty())
+            .then(|| std::path::Path::new(cfg.data_root.trim()).join("providers.yaml"));
+        let mut overlay_warning = None;
+        let mut providers = cfg.providers.clone();
+        if let Some(path) = &overlay_path {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => match serde_yaml::from_str::<ProviderOverlay>(&raw) {
+                    Ok(overlay) => providers = overlay.providers,
+                    Err(e) => {
+                        overlay_warning = Some(format!(
+                            "providers: {} is unreadable ({e}); using the config table",
+                            path.display()
+                        ));
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    overlay_warning = Some(format!(
+                        "providers: cannot read {} ({e}); using the config table",
+                        path.display()
+                    ));
+                }
+            }
+        }
         Self {
             cfg,
+            providers: RwLock::new(providers),
+            provider_write: Mutex::new(()),
+            overlay_path,
+            overlay_warning: Mutex::new(overlay_warning),
             client: Client::builder(TokioExecutor::new()).build_http(),
             ledger,
             runtimes: Mutex::new(HashMap::new()),
             pool: None,
             gate_clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn providers_snapshot(&self) -> Vec<ProviderConfig> {
+        self.providers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A provider by name from the live table (panel and test-provider paths).
+    pub fn provider(&self, name: &str) -> Option<ProviderConfig> {
+        self.providers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+    }
+
+    /// Non-fatal provider-overlay problem, if any.
+    pub fn provider_warning(&self) -> Option<String> {
+        self.overlay_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Create or replace one provider in the live table and persist the table
+    /// as a complete overlay. A persistence failure leaves the runtime table
+    /// untouched, so the panel and the next restart cannot disagree silently.
+    pub fn upsert_provider(&self, provider: ProviderConfig) -> Result<(), String> {
+        let _write = self
+            .provider_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let name = provider.name.trim().to_string();
+        if name.is_empty() {
+            return Err("provider name is required".into());
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("provider name may contain only letters, digits, - _ and .".into());
+        }
+        let uri: Uri = provider
+            .base_url
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid base_url: {e}"))?;
+        match uri.scheme_str() {
+            Some("https") => {}
+            Some("http") => {
+                if provider.uses_gate() {
+                    return Err("gate transport requires an https base_url".into());
+                }
+            }
+            _ => return Err("base_url must be http:// or https://".into()),
+        }
+        let transport = provider.transport.trim().to_ascii_lowercase();
+        if !transport.is_empty() && transport != "direct" && transport != "gate" {
+            return Err("transport must be direct or gate".into());
+        }
+        let mut provider = provider;
+        provider.name = name;
+        provider.transport = if transport.is_empty() {
+            "direct".into()
+        } else {
+            transport
+        };
+        provider.proxy = provider.proxy.filter(|p| !p.trim().is_empty());
+        provider.api_keys.retain(|k| !k.trim().is_empty());
+        let mut next = self.providers_snapshot();
+        if provider.api_keys.is_empty() {
+            // The panel never receives raw secrets, so an edit carries an empty
+            // key list. Treat that as "keep the stored keys" instead of
+            // silently disabling a working provider; adding keys is explicit.
+            if let Some(existing) = next.iter().find(|p| p.name == provider.name) {
+                provider.api_keys = existing.api_keys.clone();
+            }
+        }
+        if provider.transport == "gate" && provider.proxy.is_none() {
+            // Same rule for the egress proxy: an empty form field keeps the
+            // stored proxy, so editing models/base_url cannot silently move a
+            // gated provider onto the pool.
+            if let Some(existing) = next.iter().find(|p| p.name == provider.name) {
+                provider.proxy = existing.proxy.clone();
+            }
+        }
+        if provider.transport == "direct" && provider.proxy.is_some() {
+            return Err("proxy is only applied by gate transport".into());
+        }
+        if let Some(existing) = next.iter().find(|p| p.name == provider.name) {
+            // The panel form predates the advanced provider fields; an empty
+            // value there means "not edited", not "wipe the imported config".
+            if provider.auth_mode.trim().is_empty() {
+                provider.auth_mode = existing.auth_mode.clone();
+            }
+            if provider.headers.is_empty() {
+                provider.headers = existing.headers.clone();
+            }
+            if provider.user_agent.trim().is_empty() {
+                provider.user_agent = existing.user_agent.clone();
+            }
+            if provider.disabled_models.is_empty() {
+                provider.disabled_models = existing.disabled_models.clone();
+            }
+            if provider.model_reasoning.is_empty() {
+                provider.model_reasoning = existing.model_reasoning.clone();
+            }
+        }
+        match next.iter_mut().find(|p| p.name == provider.name) {
+            Some(slot) => *slot = provider.clone(),
+            None => next.push(provider.clone()),
+        }
+        self.persist_providers(&next)?;
+        *self
+            .providers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        // A changed base URL/host or key set must not reuse the old cache entry.
+        self.gate_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&provider.name);
+        Ok(())
+    }
+
+    /// Remove one provider from the live table and persist the table.
+    pub fn delete_provider(&self, name: &str) -> Result<(), String> {
+        let _write = self
+            .provider_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = self.providers_snapshot();
+        let before = next.len();
+        next.retain(|p| p.name != name);
+        if next.len() == before {
+            return Err(format!("unknown provider {name:?}"));
+        }
+        self.persist_providers(&next)?;
+        *self
+            .providers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        self.gate_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+        self.runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+        Ok(())
+    }
+
+    fn persist_providers(&self, providers: &[ProviderConfig]) -> Result<(), String> {
+        let Some(path) = &self.overlay_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let raw = serde_yaml::to_string(&ProviderOverlay {
+            providers: providers.to_vec(),
+        })
+        .map_err(|e| format!("serialize providers: {e}"))?;
+        let tmp = path.with_extension(format!("yaml.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, raw).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(rename_err) => {
+                // Windows cannot replace an existing file with rename(). Keep
+                // the write durable: replace, then move the temp into place.
+                if path.exists() {
+                    std::fs::remove_file(path)
+                        .map_err(|e| format!("replace {}: {e}", path.display()))?;
+                    std::fs::rename(&tmp, path)
+                        .map_err(|e| format!("write {}: {e}", path.display()))
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!("write {}: {rename_err}", path.display()))
+                }
+            }
         }
     }
 
@@ -351,15 +680,35 @@ impl Router {
 
     /// Real per-provider counters from the routing path.
     pub fn provider_snapshots(&self) -> Vec<ProviderSnapshot> {
+        let providers = self.providers_snapshot();
         let runtimes = self
             .runtimes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.cfg
-            .providers
-            .iter()
+        providers
+            .into_iter()
             .map(|p| {
                 let runtime = runtimes.get(&p.name);
+                let key_stats: HashMap<String, (u64, u64, Option<i64>)> = runtime
+                    .map(|r| {
+                        r.keys
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .iter()
+                            .map(|(id, stats)| {
+                                let used = stats.last_used_ms.load(Ordering::Relaxed);
+                                (
+                                    id.clone(),
+                                    (
+                                        stats.requests.load(Ordering::Relaxed),
+                                        stats.errors.load(Ordering::Relaxed),
+                                        (used > 0).then_some(used),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 ProviderSnapshot {
                     name: p.name.clone(),
                     base_url: p.base_url.clone(),
@@ -376,10 +725,18 @@ impl Router {
                     keys: p
                         .api_keys
                         .iter()
-                        .map(|key| ProviderKeySnapshot {
-                            id: mask_key(key),
-                            masked: mask_key(key),
-                            enabled: true,
+                        .map(|key| {
+                            let id = key_id(key);
+                            let (requests, errors, last_used_ms) =
+                                key_stats.get(&id).copied().unwrap_or((0, 0, None));
+                            ProviderKeySnapshot {
+                                id,
+                                masked: mask_key(key),
+                                enabled: true,
+                                requests,
+                                errors,
+                                last_used_ms,
+                            }
                         })
                         .collect(),
                 }
@@ -403,6 +760,26 @@ impl Router {
         );
     }
 
+    fn record_key_attempt(&self, name: &str, key_id: &str, ok: bool, started_ms: i64) {
+        let mut runtimes = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runtime = runtimes.entry(name.to_string()).or_default();
+        let mut keys = runtime
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stats = keys.entry(key_id.to_string()).or_default();
+        stats.requests.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        stats
+            .last_used_ms
+            .store(started_ms.max(0), Ordering::Relaxed);
+    }
+
     pub fn config(&self) -> &Config {
         &self.cfg
     }
@@ -413,7 +790,7 @@ impl Router {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         seen.insert("auto".into());
         let mut out = vec!["auto".to_string()];
-        for p in &self.cfg.providers {
+        for p in self.providers_snapshot() {
             for m in &p.models {
                 if m.is_empty() || m == "*" {
                     continue;
@@ -433,7 +810,7 @@ impl Router {
 
     /// Candidate providers for one requested model, with whole-id publishers
     /// first. `upstream_model` is what the provider should see.
-    fn resolve(&self, requested: &str) -> Option<(String, Vec<&ProviderConfig>)> {
+    fn resolve(&self, requested: &str) -> Option<(String, Vec<ProviderConfig>)> {
         let mut model = requested.to_string();
         for _ in 0..3 {
             if let Some(rest) = model.strip_prefix("ai-router/") {
@@ -445,27 +822,24 @@ impl Router {
                 break;
             }
         }
+        let providers = self.providers_snapshot();
         // Whole-id precedence: a provider that publishes the composite id
         // keeps it even when the first segment names another provider.
-        let whole = self.cfg.providers.iter().any(|p| p.publishes(&model));
+        let whole = providers.iter().any(|p| p.publishes(&model));
         if !whole {
             if let Some((prov, real)) = model.split_once('/') {
                 if prov.is_empty() || real.is_empty() {
                     return None;
                 }
-                let p = self.cfg.providers.iter().find(|p| p.name == prov)?;
+                let p = providers.iter().find(|p| p.name == prov)?.clone();
                 if !p.allows(real) {
                     return None;
                 }
                 return Some((real.to_string(), vec![p]));
             }
         }
-        let mut candidates: Vec<&ProviderConfig> = self
-            .cfg
-            .providers
-            .iter()
-            .filter(|p| p.allows(&model))
-            .collect();
+        let mut candidates: Vec<ProviderConfig> =
+            providers.into_iter().filter(|p| p.allows(&model)).collect();
         if candidates.is_empty() {
             return None;
         }
@@ -491,8 +865,14 @@ impl Router {
 
         for provider in candidates {
             let provider_started = Instant::now();
-            let upstream_body = Bytes::from(set_model(&body, &upstream_model));
-            let max_attempts = if provider.api_keys.is_empty() {
+            let mut upstream_body = Bytes::from(set_model(&body, &upstream_model));
+            if let Some(effort) = reasoning_effort_for(&provider, requested_model, &upstream_model)
+            {
+                upstream_body = apply_reasoning_policy(&upstream_body, &effort);
+            }
+            let max_attempts = if provider.uses_gate() {
+                gate_attempts()
+            } else if provider.api_keys.is_empty() {
                 DEFAULT_ATTEMPTS
             } else {
                 (provider.api_keys.len() as u32).clamp(DEFAULT_ATTEMPTS, 8)
@@ -504,6 +884,13 @@ impl Router {
                 } else {
                     Some(&provider.api_keys[(attempt as usize) % provider.api_keys.len()])
                 };
+                let mut key_attempt = key.map(|key| KeyAttempt {
+                    router: self,
+                    provider: provider.name.clone(),
+                    key_id: key_id(key),
+                    started_ms: unix_ms(),
+                    ok: false,
+                });
                 let url = endpoint_url(&provider.base_url, "/chat/completions");
                 if provider.uses_gate() {
                     let uri: Uri = match url.parse() {
@@ -533,7 +920,7 @@ impl Router {
                         .map(|p| p.as_str())
                         .unwrap_or("/")
                         .to_string();
-                    let client = match self.gate_client(provider) {
+                    let client = match self.gate_client(&provider) {
                         Ok(client) => client,
                         Err(e) => {
                             last_err = Some(GatewayError::Transport(e));
@@ -567,6 +954,10 @@ impl Router {
                     // The free gate only admits `stream:true`; a non-stream
                     // client is still sent through the SSE path and the
                     // completion is reassembled after the body.
+                    let upstream_body = Bytes::from(crate::tools::normalize_gate_output_cap(
+                        &upstream_body,
+                        32_000,
+                    ));
                     let gate_body = canonical_gate_body(&upstream_body, true);
                     let gate_headers =
                         gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
@@ -631,6 +1022,9 @@ impl Router {
                                             }
                                         },
                                     );
+                                    if let Some(attempt) = key_attempt.as_mut() {
+                                        attempt.success();
+                                    }
                                     self.record_provider(
                                         &provider.name,
                                         true,
@@ -675,6 +1069,9 @@ impl Router {
                                     });
                                     response_headers
                                         .push(("content-type".into(), content_type.clone()));
+                                }
+                                if let Some(attempt) = key_attempt.as_mut() {
+                                    attempt.success();
                                 }
                                 self.record_provider(
                                     &provider.name,
@@ -774,7 +1171,7 @@ impl Router {
                     }
                     continue;
                 }
-                let headers = self.build_headers(key, stream);
+                let headers = self.build_headers(&provider, key, stream);
                 let mut record = UpstreamRecord {
                     provider: provider.name.clone(),
                     url: url.clone(),
@@ -828,6 +1225,9 @@ impl Router {
                                     }
                                 }
                             };
+                            if let Some(attempt) = key_attempt.as_mut() {
+                                attempt.success();
+                            }
                             self.record_provider(&provider.name, true, provider_started.elapsed());
                             return Ok(UpstreamResponse {
                                 provider: provider.name.clone(),
@@ -906,7 +1306,12 @@ impl Router {
         }
     }
 
-    fn build_headers(&self, key: Option<&String>, stream: bool) -> HeaderMap {
+    fn build_headers(
+        &self,
+        provider: &ProviderConfig,
+        key: Option<&String>,
+        stream: bool,
+    ) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         h.insert(
@@ -917,9 +1322,39 @@ impl Router {
                 "application/json"
             }),
         );
-        if let Some(key) = key {
-            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                h.insert(AUTHORIZATION, v);
+        match provider.auth_mode.trim().to_ascii_lowercase().as_str() {
+            "none" => {}
+            "public" => {
+                h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer public"));
+            }
+            "api-key" => {
+                if let Some(key) = key {
+                    if let Ok(v) = HeaderValue::from_str(key) {
+                        h.insert("api-key", v);
+                    }
+                }
+            }
+            _ => {
+                if let Some(key) = key {
+                    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                        h.insert(AUTHORIZATION, v);
+                    }
+                }
+            }
+        }
+        if !provider.user_agent.trim().is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&provider.user_agent) {
+                h.insert(http::header::USER_AGENT, v);
+            }
+        }
+        // Provider-pinned static headers go last, like the Go router: they
+        // must not be lost to a default.
+        for (k, v) in &provider.headers {
+            if let (Ok(name), Ok(value)) = (
+                http::header::HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                h.insert(name, value);
             }
         }
         h
@@ -1145,6 +1580,129 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
 /// The opencode 2.x request head, including the Host, UA, project and both
 /// session aliases. A bare Content-Type/Accept head reached Cloudflare as a
 /// 400, not even as far as the quota gate.
+/// Resolve the operator's reasoning effort for a provider/model pair.
+///
+/// Mirrors the Go `Router.ProviderEffort` plus `ensureReasoningMax`: a pinned
+/// `provider/model` reads that provider's `model_reasoning`; otherwise the
+/// upstream id and the bare requested id are tried. When no policy exists,
+/// only the known reasoning families get their maximum injected, so arbitrary
+/// upstreams never see unknown fields.
+fn reasoning_effort_for(
+    provider: &ProviderConfig,
+    requested_model: &str,
+    upstream_model: &str,
+) -> Option<String> {
+    let mut model = requested_model.trim();
+    for _ in 0..3 {
+        match model.strip_prefix("ai-router/") {
+            Some(rest) if !rest.is_empty() => model = rest,
+            _ => break,
+        }
+    }
+    if let Some((prov, real)) = model.split_once('/') {
+        if prov == provider.name && !real.is_empty() {
+            if let Some(effort) = provider.model_reasoning.get(real) {
+                return effective_effort(effort);
+            }
+        }
+        model = real;
+    }
+    for key in [upstream_model, model] {
+        if let Some(effort) = provider.model_reasoning.get(key) {
+            return effective_effort(effort);
+        }
+    }
+    let family = format!("{upstream_model} {model}").to_ascii_lowercase();
+    if family.contains("muse-spark") || family.contains("mimo") {
+        return Some("xhigh".into());
+    }
+    if family.contains("x-preview") {
+        return Some("max".into());
+    }
+    None
+}
+
+fn effective_effort(effort: &str) -> Option<String> {
+    let effort = effort.trim();
+    if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(effort.to_string())
+    }
+}
+
+fn effort_rank(effort: &str) -> u8 {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "minimal" | "disabled" => 0,
+        "low" => 1,
+        "medium" | "mid" => 2,
+        "high" => 3,
+        "xhigh" => 4,
+        "max" => 5,
+        _ => 0,
+    }
+}
+
+fn reasoning_effort_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => map
+            .get("effort")
+            .or_else(|| map.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Apply the operator effort as a floor, replacing every control alias with
+/// one shape. A client that asked for a deeper level keeps it (Go parity).
+fn apply_reasoning_policy(body: &Bytes, effort: &str) -> Bytes {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice(body) else {
+        return body.clone();
+    };
+    let mut client = String::new();
+    for key in [
+        "reasoning",
+        "reasoning_effort",
+        "reasoning_level",
+        "thinking",
+        "reasoning_config",
+        "thinking_level",
+    ] {
+        if let Some(value) = map.remove(key) {
+            if client.is_empty() {
+                client = reasoning_effort_string(&value);
+            }
+        }
+    }
+    let model = map
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut sent = effort.trim().to_string();
+    if sent.eq_ignore_ascii_case("max") && (model.contains("muse-spark") || model.contains("mimo"))
+    {
+        sent = "xhigh".into();
+    }
+    if effort_rank(&client) > effort_rank(&sent) {
+        sent = client;
+    }
+    map.insert(
+        "reasoning_effort".into(),
+        serde_json::Value::String(sent.clone()),
+    );
+    map.insert(
+        "reasoning".into(),
+        serde_json::json!({"effort": sent, "budget_tokens": 32768}),
+    );
+    serde_json::to_vec(&serde_json::Value::Object(map))
+        .map(Bytes::from)
+        .unwrap_or_else(|_| body.clone())
+}
+
 fn gate_headers(host: &str, seed: &str, body_len: usize) -> rr_net::Headers {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1308,6 +1866,7 @@ mod tests {
             api_keys: vec![],
             transport: "direct".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }
     }
 
@@ -1356,11 +1915,198 @@ mod tests {
     }
 
     #[test]
+    fn provider_overlay_add_delete_and_reload() {
+        let dir = std::path::PathBuf::from(".run").join(format!(
+            "provider-overlay-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config {
+            data_root: dir.to_string_lossy().into_owned(),
+            providers: vec![prov("a", &["m1"])],
+            ..Default::default()
+        };
+        let ledger: Arc<dyn Ledger> = Arc::new(crate::ledger::NoopLedger);
+        let router = Router::new(cfg.clone(), ledger.clone());
+        assert!(router.models().contains(&"m1".to_string()));
+        router
+            .upsert_provider(ProviderConfig {
+                name: "b".into(),
+                base_url: "http://127.0.0.1:19100/v1".into(),
+                models: vec!["m2".into()],
+                api_keys: vec![],
+                transport: "direct".into(),
+                proxy: None,
+                ..ProviderConfig::default()
+            })
+            .unwrap();
+        let reloaded = Router::new(cfg.clone(), ledger.clone());
+        let models = reloaded.models();
+        assert!(models.contains(&"m1".to_string()));
+        assert!(models.contains(&"b/m2".to_string()));
+        reloaded.delete_provider("a").unwrap();
+        let after_delete = Router::new(cfg, ledger);
+        let models = after_delete.models();
+        assert!(!models.contains(&"m1".to_string()));
+        assert!(models.contains(&"m2".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_upsert_rejects_non_https_gate() {
+        let r = router_with(vec![prov("a", &["m"])]);
+        let err = r
+            .upsert_provider(ProviderConfig {
+                name: "g".into(),
+                base_url: "http://example.test/v1".into(),
+                models: vec!["m".into()],
+                api_keys: vec![],
+                transport: "gate".into(),
+                proxy: None,
+                ..ProviderConfig::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("https"));
+        assert!(r.provider("g").is_none());
+    }
+
+    #[test]
+    fn provider_edit_without_keys_keeps_the_stored_keys() {
+        let dir = std::path::PathBuf::from(".run").join(format!(
+            "provider-keep-keys-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut seeded = prov("a", &["m1"]);
+        seeded.api_keys = vec!["sk-1".into()];
+        let cfg = Config {
+            data_root: dir.to_string_lossy().into_owned(),
+            providers: vec![seeded],
+            ..Default::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        router
+            .upsert_provider(ProviderConfig {
+                name: "a".into(),
+                base_url: "http://127.0.0.1:19200/v1".into(),
+                models: vec!["m2".into()],
+                api_keys: vec![],
+                transport: "direct".into(),
+                proxy: None,
+                ..ProviderConfig::default()
+            })
+            .unwrap();
+        let after = router.provider("a").expect("provider");
+        assert_eq!(after.api_keys, vec!["sk-1".to_string()]);
+        assert_eq!(after.base_url, "http://127.0.0.1:19200/v1");
+        assert_eq!(after.models, vec!["m2".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_edit_without_proxy_keeps_the_stored_proxy() {
+        let dir = std::path::PathBuf::from(".run").join(format!(
+            "provider-keep-proxy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut seeded = prov("gate", &["m1"]);
+        seeded.transport = "gate".into();
+        seeded.base_url = "https://opencode.ai/inference/v1".into();
+        seeded.proxy = Some("http://127.0.0.1:1080".into());
+        let cfg = Config {
+            data_root: dir.to_string_lossy().into_owned(),
+            providers: vec![seeded],
+            ..Default::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        router
+            .upsert_provider(ProviderConfig {
+                name: "gate".into(),
+                base_url: "https://opencode.ai/inference/v1".into(),
+                models: vec!["m2".into()],
+                api_keys: vec![],
+                transport: "gate".into(),
+                proxy: None,
+                ..ProviderConfig::default()
+            })
+            .unwrap();
+        let after = router.provider("gate").expect("provider");
+        assert_eq!(after.proxy.as_deref(), Some("http://127.0.0.1:1080"));
+        assert_eq!(after.models, vec!["m2".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn usage_parsed_from_body() {
         let body = br#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":3}}}"#;
         let u = usage_from_body(body).unwrap();
         assert_eq!(u.total_tokens, 6);
         assert_eq!(u.cache_read, 3);
+    }
+
+    #[test]
+    fn provider_auth_modes_and_static_headers_match_go() {
+        let mut p = prov("a", &["m"]);
+        p.auth_mode = "api-key".into();
+        p.api_keys = vec!["sk-lane".into()];
+        p.user_agent = "lane/1".into();
+        p.headers.insert("X-Lane".into(), "deepai".into());
+        let r = router_with(vec![p.clone()]);
+
+        let h = r.build_headers(&p, Some(&"sk-lane".to_string()), false);
+        assert_eq!(h.get("api-key").unwrap(), "sk-lane");
+        assert!(h.get(AUTHORIZATION).is_none());
+        assert_eq!(h.get(http::header::USER_AGENT).unwrap(), "lane/1");
+        assert_eq!(h.get("X-Lane").unwrap(), "deepai");
+
+        p.auth_mode = "public".into();
+        let h = r.build_headers(&p, None, false);
+        assert_eq!(h.get(AUTHORIZATION).unwrap(), "Bearer public");
+
+        p.auth_mode = "none".into();
+        let h = r.build_headers(&p, Some(&"sk-lane".to_string()), false);
+        assert!(h.get(AUTHORIZATION).is_none());
+        assert!(h.get("api-key").is_none());
+    }
+
+    #[test]
+    fn disabled_models_are_never_routed() {
+        let mut p = prov("a", &["m"]);
+        p.disabled_models = vec!["m".into()];
+        let r = router_with(vec![p]);
+        assert!(r.resolve("m").is_none());
+    }
+
+    #[test]
+    fn reasoning_policy_is_a_floor_and_family_max_is_injected() {
+        let body = Bytes::from_static(br#"{"model":"m","reasoning_effort":"low"}"#);
+        let out = apply_reasoning_policy(&body, "high");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["reasoning"]["effort"], "high");
+        assert_eq!(value["reasoning"]["budget_tokens"], 32768);
+
+        let body = Bytes::from_static(br#"{"model":"m","reasoning_effort":"max"}"#);
+        let out = apply_reasoning_policy(&body, "high");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+
+        let body = Bytes::from_static(br#"{"model":"muse-spark-1.3"}"#);
+        let out = apply_reasoning_policy(&body, "max");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["reasoning_effort"], "xhigh");
+
+        let mut p = prov("a", &["m"]);
+        p.model_reasoning.insert("m".into(), "max".into());
+        assert_eq!(reasoning_effort_for(&p, "a/m", "m").as_deref(), Some("max"));
+        assert_eq!(
+            reasoning_effort_for(&p, "muse-spark-1.3", "muse-spark-1.3").as_deref(),
+            Some("xhigh")
+        );
     }
 
     #[test]
@@ -1389,5 +2135,60 @@ mod tests {
         );
         assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(value["usage"]["prompt_tokens"], 5);
+    }
+    #[tokio::test]
+    async fn per_key_counters_record_the_key_that_was_used() {
+        use std::sync::atomic::AtomicU64;
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let n = seen.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "first key fails",
+                        )
+                    } else {
+                        (axum::http::StatusCode::OK, "{}")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut p = prov("a", &["m"]);
+        p.base_url = format!("http://{addr}/v1");
+        p.api_keys = vec!["sk-first".into(), "sk-second".into()];
+        let r = router_with(vec![p]);
+        let resp = r
+            .call("rid", "m", Bytes::from_static(br#"{"model":"m"}"#), false)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        server.abort();
+
+        let snap = r.provider_snapshots().into_iter().next().unwrap();
+        let first = snap
+            .keys
+            .iter()
+            .find(|k| k.id == key_id("sk-first"))
+            .unwrap();
+        let second = snap
+            .keys
+            .iter()
+            .find(|k| k.id == key_id("sk-second"))
+            .unwrap();
+        assert_eq!((first.requests, first.errors), (1, 1));
+        assert_eq!((second.requests, second.errors), (1, 0));
+        assert!(first.last_used_ms.unwrap() > 0);
+        assert!(second.last_used_ms.unwrap() > 0);
     }
 }

@@ -261,6 +261,7 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
             api_keys: vec![PROVIDER_KEY.into()],
             transport: "gate".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }],
         ..Default::default()
     };
@@ -335,6 +336,7 @@ async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
             api_keys: Vec::new(),
             transport: "direct".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }],
         ..Default::default()
     };
@@ -366,6 +368,17 @@ async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
     assert!(snapshot.gateway.tokens_in > 0);
     assert_eq!(snapshot.providers.len(), 1);
     assert!(snapshot.providers[0].requests >= 1);
+    assert_eq!(
+        snapshot.requests.len(),
+        1,
+        "request journal reached the panel"
+    );
+    assert_eq!(snapshot.requests[0].provider, "mock");
+    assert_eq!(snapshot.requests[0].http_status, 200);
+    assert!(
+        snapshot.requests[0].ts_ms > 0,
+        "persisted RFC3339 timestamp is parsed for the panel"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -382,6 +395,7 @@ async fn no_pool_keeps_direct_provider_behaviour() {
             api_keys: Vec::new(),
             transport: "direct".into(),
             proxy: None,
+            ..ProviderConfig::default()
         }],
         ..Default::default()
     };

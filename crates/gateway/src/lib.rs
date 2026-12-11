@@ -17,9 +17,11 @@ pub mod tools;
 pub mod ui_api;
 
 pub use error::GatewayError;
-pub use ledger::{JsonlLedger, Ledger, MemoryLedger, NoopLedger, TeeLedger};
+pub use ledger::{JsonlLedger, Ledger, MemoryLedger, NoopLedger, Price, TeeLedger};
 pub use pool_client::{PoolClient, PoolLane};
-pub use router::{Config, ProviderConfig, Router, UpstreamResponse};
+pub use router::{
+    Config, ControlConfig, PriceConfig, ProviderConfig, Router, UpstreamResponse, VirtualKeyConfig,
+};
 pub use server::Gateway;
 pub use store_ledger::StoreLedger;
 pub use stream::{relay_non_sse, relay_sse, RelayOptions, RelayOutcome, SseSink, Usage};

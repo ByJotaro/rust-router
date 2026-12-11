@@ -25,18 +25,11 @@ ports are still planned.
 
 | Area | Current Rust state | Evidence |
 |---|---|---|
-| Live WARP/mihomo dataplane | `wrouter` has `mock` and `static` drivers only; no WARP child/account driver | `bins/wrouter/src/main.rs:1-5`, `crates/pool/src/driver.rs` |
-| Account registry / registration / rotation | `/api/v1/accounts*` returns an honest empty registry, and registration/activation/rotation return explicit failures | `crates/pool/src/api.rs:350-451` |
-| Endpoint scanner | `/api/v1/servers/scan*` creates an explicit failed/queued-unavailable job; no scanner exists | `crates/pool/src/api.rs:471-516` |
-| Proxy front auth parity | Optional loopback HTTP/SOCKS fronts exist, but the current front accepts unauthenticated clients; Go's token/Basic proxy-auth mode is not parity yet | `crates/pool/src/front.rs` (`serve_socks` no-auth greeting), `bins/wrouter/src/config.rs` proxy section |
-| Account-aware pool supervision | The manager and v2 lease/event layer exist; child account processes and respawn/redraw supervision are not ported | `crates/pool/src/manager.rs`, `crates/pool/src/driver.rs` |
-| arouter SQLite persistence | `StoreLedger` and the SQLite schema/importer exist, but `bins/arouter` still opens `JsonlLedger` | `bins/arouter/src/main.rs:18`, `bins/arouter/src/main.rs:166-168`, `crates/gateway/src/store_ledger.rs` |
-| arouter pool acquire integration | `PoolClient` exists, but the gateway snapshot reports the rr-pool backend as not wired and pool actions return an explicit failure | `crates/gateway/src/ui_api.rs:771-790`, `crates/gateway/src/pool_client.rs` |
-| arouter book reload | No reloadable book store; action returns `book unavailable` | `crates/gateway/src/ui_api.rs:773`, `crates/gateway/src/ui_api.rs:790` |
-| arouter per-key quota/accounting/cost | Snapshot reports these as unavailable; `set_key_quota` is not enforced | `crates/gateway/src/ui_api.rs:774-776`, `crates/gateway/src/ui_api.rs:795` |
-| `/v1/responses` gateway route | The `rr-responses` library exists, but the arouter HTTP surface is still chat completions/models only | `bins/arouter/src/main.rs` route registration, `crates/responses/` |
+| MASQUE / mihomo dataplane | `wrouter` carries WARP lanes in-process; MASQUE and mihomo-backed paths are not ported | `crates/warp/`, `bins/wrouter/src/warp_driver.rs`, `README.md` |
+| arouter book reload | No reloadable book store; action returns `book unavailable` | `crates/gateway/src/ui_api.rs:1388` |
+| arouter per-key cost budget | Token/request quotas are persisted and enforced; `budget_cents` is accepted but not enforced | `crates/control/src/quota.rs`, `crates/gateway/src/ui_api.rs` quota action |
 | Go admin/UI breadth | The frozen panel surface is snapshot/events/actions; individual Go admin endpoints are not all represented | `crates/gateway/src/ui_api.rs`, `docs/CONTRACTS.md` |
-| Panel tray/autostart and full edit surfaces | The egui shell, demo/headless/live snapshot client exists; tray/autostart and daemon-backed editing are pending | `bins/panel/src/main.rs`, `crates/ui/src/app.rs` |
+| Panel tray/autostart and full edit surfaces | The egui shell, demo/headless/live snapshot client exists; provider edit/delete and key create/quota/revoke are wired, tray/autostart and reasoning/key-rotation editors are pending | `bins/panel/src/main.rs`, `crates/ui/src/app.rs` |
 | Live migration | No production cutover is executable; `wrouter` cannot replace the live WARP daemon yet | `docs/RUNBOOK.md` section 7 |
 
 ## Rules for updating this file
