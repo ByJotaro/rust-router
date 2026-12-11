@@ -14,3 +14,8 @@ Test:
 - ephemeral unit tests: 29000-29999
 
 All listeners bind 127.0.0.1. Each test process uses `--data-root .run/<name>/`.
+
+Cutover exception: `scripts/start-rust-stack.ps1 -StopLegacy -TakeOver` is the
+only supported path that binds the live ports (8787, 9001, 9002, 1080, 8118).
+It first stops the Go daemons and disables their guard tasks. Every test,
+example and agent stand remains on the test block above.

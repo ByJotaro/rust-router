@@ -5,10 +5,11 @@ Rust rewrite of the two local routing daemons from the `ai-router` and
 per daemon, no sidecar, no WebView, no live-stack coupling**, on Windows and
 Linux.
 
-This is a rewrite under construction, not a drop-in production replacement.
-The authoritative status is the [implemented surface](#implemented-surface)
-table below; the frozen wire contracts are in
-[`docs/CONTRACTS.md`](docs/CONTRACTS.md).
+The core data path is implemented and verified against a copy of the live
+config on test ports. The remaining gaps are listed explicitly in the
+[implemented surface](#implemented-surface) table; this is not a claim of
+complete Go admin-API parity. Live cutover is a deliberate operator action
+(see [Live cutover](#live-cutover)); tests and agents never bind live ports.
 
 ## Target architecture
 
@@ -16,17 +17,19 @@ table below; the frozen wire contracts are in
 OpenAI SDK / OMP / client
           |
           v
-  arouter :19001            OpenAI-compatible gateway
-  arouter :19002            authenticated panel/UI API
+  arouter :19001 (test)     OpenAI-compatible gateway; :9001 after cutover
+  arouter :19002 (test)     authenticated panel/UI API; :9002 after cutover
           |
           +--> configured provider base_url (mock :19100 on the test stand)
+          +--> live `transport: gate` (opencode free tier, HTTP/2 TLS)
 
 panel (egui process) --HTTP/SSE--> arouter :19002
 pool clients --------HTTP--------> wrouter :18787   control API v1/v2
                                       |
                                       +--> mock/static lanes
                                       +--> WARP lanes, one process
-                                           (live-verified; MASQUE/mihomo not wired)
+                                           (static mihomo lanes + one-process WARP;
+                                            MASQUE/TUN not wired)
 ```
 
 - **arouter** owns the OpenAI gateway, provider routing, response relay,
@@ -51,8 +54,8 @@ as pending, do not assume it exists because a route or struct is present.
 | Component | Implemented now | Pending / not wired |
 |---|---|---|
 | `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint | Per-key cost budget, durable (cross-restart) quota/idempotency state, Go admin-API breadth, full Responses input-item coverage |
-| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring | MASQUE/mihomo paths, TUN/VPN mode, SOCKS5 UDP, full AS13335 sweep, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report | Tray/autostart, reasoning-policy and key-rotation editors |
+| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool measured at 230 lanes / 164 distinct `/64` | MASQUE/TUN modes, SOCKS5 UDP, full AS13335 sweep, Go admin-API breadth, child-process supervision |
+| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers with detail plus inline config edit/delete/test, Keys with create/quota/revoke, Pool, Network (accounts/servers/pool, rotate/swap/delete), Logs, Settings screens; RU/EN switch; headless memory report | In-panel tray toggle, reasoning-policy and key-rotation editors |
 | `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, tests | arouter opens SQLite by default; wrouter does not use the SQLite store yet |
 | `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
 | `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
@@ -140,7 +143,7 @@ live `state.db`, or a live listener. `wrouter` refuses the forbidden ports and
 non-loopback control binds unless `api.allow_lan: true` is explicitly set.
 `arouter` does not yet enforce the port denylist itself; its launch scripts and
 the operator must. The optional wrouter proxy front is loopback-only and has
-no client authentication in this build; keep it on loopback.
+`auth_mode: token` (live-compatible bearer) or `loopback`; keep it on loopback.
 
 ## Data roots
 
@@ -195,6 +198,29 @@ examples/           test-stand YAML configurations
   with code evidence.
 - [`docs/TLS_OPTIONS.md`](docs/TLS_OPTIONS.md) - gate TLS engine research.
 - [`examples/README.md`](examples/README.md) - runnable test configurations.
+
+## Live cutover
+
+The cutover launcher is the only supported way to put the Rust daemons on the
+live ports. It stops the Go daemons, neutralizes the five Go guard tasks
+(recording their state), keeps the existing WARP accounts and encrypted
+provider keys, waits for the initial pool sweep, then starts `wrouter`,
+`arouter` and the panel.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start-rust-stack.ps1 -StopLegacy -TakeOver
+```
+
+Rollback restores the guard tasks and the Go `ai-router` autostart, then
+starts the Go daemons when their ports are free:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rollback-go-stack.ps1
+```
+
+Do not run either script while another agent is editing the live config; the
+launcher copies `warp-router/config.yaml` and uses `ai-router/config.yaml`
+read-only. Logs and state go to `D:\rust-router` (`RR_HOME` overrides).
 
 ## Status discipline
 

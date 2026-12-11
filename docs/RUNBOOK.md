@@ -254,7 +254,7 @@ proxy:
   upstream: http   # or socks5; direct is allowed for mock
 ```
 
-The front has no client authentication in this build. Keep it on loopback,
+The front supports `auth_mode: token` (same bearer token as the Go proxy) and the default `loopback` mode. Keep it on loopback; token mode is required if anything non-loopback is allowed.
 never combine it with `api.allow_lan: true`, and do not expose it to a LAN.
 The pool API still requires its bearer token; the proxy front does not.
 
@@ -315,7 +315,7 @@ two-daemon rehearsal, not a drop-in done.** `wrouter` runs `mock`, `static` and
 fronts. The Go-only keys (`driver`, `accounts_dir`) are appended in the runtime
 copy; the account files are read-only. `arouter` reads the Go provider/key
 tables and the OpenAI surface, but not `state.db`; its admin revocations and
-usage counters restart with the process. MASQUE/mihomo paths, TUN/VPN mode and
+usage counters restart with the process. MASQUE/TUN modes and
 SOCKS5 UDP are not implemented.
 
 Measured stand (2026-12-11, 10 WARP lanes from copied accounts, old burned
