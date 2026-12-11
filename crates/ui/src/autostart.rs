@@ -17,7 +17,9 @@ pub struct AutostartStatus {
     pub detail: String,
 }
 
+#[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const RUN_VALUE: &str = "rust-router-stack";
 
 fn resolve_stack_script(path: Option<&str>) -> Result<PathBuf, String> {
