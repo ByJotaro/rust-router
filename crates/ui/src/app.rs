@@ -1440,26 +1440,28 @@ impl PanelApp {
                 }
                 Err(err) => self.bypass.error = Some(err),
             },
-            UiAction::BypassState | UiAction::BypassRun { .. } | UiAction::BypassApply { .. } => {
-                match parse_state(data) {
-                    Ok(state) => {
-                        let fallback = self
-                            .snap
-                            .as_ref()
-                            .and_then(|snap| {
-                                snap.providers
-                                    .iter()
-                                    .flat_map(|provider| provider.model_ids())
-                                    .next()
-                            })
-                            .unwrap_or_default();
-                        self.bypass.adopt(&state, &fallback);
-                        if let Some(snap) = &mut self.snap {
-                            snap.bypass = state;
-                        }
+            UiAction::BypassState
+            | UiAction::BypassRun { .. }
+            | UiAction::BypassApply { .. }
+            | UiAction::BypassReset => match parse_state(data) {
+                Ok(state) => {
+                    let fallback = self
+                        .snap
+                        .as_ref()
+                        .and_then(|snap| {
+                            snap.providers
+                                .iter()
+                                .flat_map(|provider| provider.model_ids())
+                                .next()
+                        })
+                        .unwrap_or_default();
+                    self.bypass.adopt(&state, &fallback);
+                    if let Some(snap) = &mut self.snap {
+                        snap.bypass = state;
                     }
                 }
-            }
+                Err(err) => self.bypass.error = Some(err),
+            },
             _ => {}
         }
     }
@@ -3143,6 +3145,8 @@ impl PanelApp {
     fn bypass_panel(&mut self, ui: &mut Ui, pending: &mut Vec<UiAction>) {
         let p = self.palette;
         let lang = self.prefs.lang;
+        let action_busy = self.busy.is_some_and(|name| name.starts_with("bypass_"));
+        let busy_label = self.busy.unwrap_or("");
         ui.add_space(8.0);
         card(ui, &p, |ui| {
             section(
@@ -3183,7 +3187,7 @@ impl PanelApp {
                     ui.label(mono(&state.phase, 10.5, p.info));
                 }
                 if ui
-                    .button(tr(lang, "Каталог", "Catalog"))
+                    .add_enabled(!action_busy, Button::new(tr(lang, "Каталог", "Catalog")))
                     .on_hover_text(tr(
                         lang,
                         "bypass_catalog: варианты UA/параметров из живого запроса",
@@ -3295,7 +3299,11 @@ impl PanelApp {
                     &mut self.bypass.all_params,
                     tr(lang, "все параметры", "all params"),
                 );
-                let run_error = self.bypass.can_run(&state).err();
+                let mut run_error = self.bypass.can_run(&state).err();
+                if action_busy && run_error.is_none() {
+                    run_error =
+                        Some(tr(lang, "действие выполняется", "action in flight").to_owned());
+                }
                 let run = ui
                     .add_enabled(
                         run_error.is_none(),
@@ -3320,6 +3328,77 @@ impl PanelApp {
                     );
                 }
             });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let apply_reason = if action_busy {
+                    Some(tr(lang, "действие выполняется", "action in flight").to_owned())
+                } else if state.rows.is_empty() {
+                    Some(tr(lang, "сначала запустите перебор", "run a sweep first").to_owned())
+                } else if self.bypass.apply_id.trim().is_empty() {
+                    Some(tr(lang, "выберите строку-победителя", "select a winner row").to_owned())
+                } else {
+                    None
+                };
+                let apply = ui
+                    .add_enabled(
+                        apply_reason.is_none(),
+                        Button::new(tr(lang, "Применить победителя", "Apply winner")),
+                    )
+                    .on_hover_text(
+                        apply_reason
+                            .clone()
+                            .unwrap_or_else(|| "bypass_apply".to_owned()),
+                    );
+                if apply.clicked() {
+                    match self.bypass.apply_action() {
+                        Ok(action) => pending.push(action),
+                        Err(err) => self.bypass.error = Some(err),
+                    }
+                }
+                let reset_id = ui.make_persistent_id("bypass-reset-armed");
+                let armed = ui.data(|data| data.get_temp::<bool>(reset_id).unwrap_or(false));
+                let label = if armed {
+                    tr(lang, "Сбросить? ещё раз", "Reset? click again")
+                } else {
+                    tr(lang, "Сбросить", "Reset")
+                };
+                let reset = ui
+                    .add_enabled(!action_busy, Button::new(label))
+                    .on_hover_text("bypass_reset");
+                if reset.clicked() {
+                    if armed {
+                        ui.data_mut(|data| data.insert_temp(reset_id, false));
+                        pending.push(self.bypass.reset_action());
+                    } else {
+                        ui.data_mut(|data| data.insert_temp(reset_id, true));
+                    }
+                }
+                if let Some(reason) = apply_reason {
+                    ui.label(
+                        RichText::new(truncate_text(&reason, 100))
+                            .size(10.0)
+                            .color(p.warn),
+                    );
+                }
+            });
+            if let Some(err) = &self.bypass.error {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(truncate_text(err, 220))
+                        .size(10.5)
+                        .monospace()
+                        .color(p.err),
+                )
+                .on_hover_text(err);
+            }
+            if let Some(notice) = &self.bypass.notice {
+                ui.label(
+                    RichText::new(truncate_text(notice, 220))
+                        .size(10.5)
+                        .color(p.info),
+                )
+                .on_hover_text(notice);
+            }
             if !state.lanes.is_empty() {
                 ui.add_space(6.0);
                 ui.label(

@@ -40,7 +40,9 @@ impl BypassUi {
                 self.model = fallback_model.to_owned();
             }
         }
-        if self.apply_id.is_empty() && !state.rows.is_empty() {
+        if !state.rows.is_empty()
+            && (self.apply_id.is_empty() || !state.rows.iter().any(|row| row.id == self.apply_id))
+        {
             self.apply_id = state.rows[0].id.clone();
         }
         if !state.catalog.is_empty() {

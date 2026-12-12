@@ -196,9 +196,10 @@ async fn upstream_chat(
             })),
         )
             .into_response();
-        response
-            .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from_static("21877"));
+        response.headers_mut().insert(
+            RETRY_AFTER,
+            HeaderValue::from_static(if st.short_429 { "1" } else { "21877" }),
+        );
         return response;
     }
     axum::Json(json!({
@@ -422,10 +423,21 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
         pool_state.marks.lock().unwrap().is_empty(),
         "a day-scale 429 never parks/cools the lane through the pool; the recovery pool holds it until its probe answers 200"
     );
-    assert_eq!(
-        *pool_state.marks.lock().unwrap(),
-        vec![("lane-1".to_string(), 60)],
-        "a day-scale 429 must cool the lane for seconds, never park the provider for the day"
+
+    // The recovery probe returns the lane on a 200. Wait for it instead of
+    // depending on when the background task gets scheduled.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool_state.oks.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        pool_state
+            .oks
+            .lock()
+            .unwrap()
+            .contains(&"lane-1".to_string()),
+        "the recovery probe must return the lane: {:?}",
+        pool_state.oks.lock().unwrap()
     );
     assert!(
         pool_state
@@ -710,5 +722,193 @@ async fn pool_refresh_failure_is_reported_not_faked() {
             .any(|u| u.contains("pool refresh failed")),
         "{:?}",
         snap.unavailable
+    );
+}
+
+/// The virtual-key path writes quota reservations, commits and spend counters
+/// through the durable control store. Under the first 100-request burst those
+/// writes contend with the async request-ledger writer on the same SQLite
+/// file; deferred read-then-write transactions used to fail with
+/// `database is locked` and surface as 429s. The writer now starts IMMEDIATE
+/// and waits on the busy timeout, so the first burst must be fully admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn virtual_key_first_100_burst_is_fully_admitted() {
+    let upstream = spawn_app(rr_gateway::mock::mock_app()).await;
+    let dir = temp_dir("vk-burst");
+    let db = dir.join("arouter.db");
+    let ledger = Arc::new(StoreLedger::open(&db).unwrap());
+    let control: Arc<dyn rr_control::ControlStore> =
+        Arc::new(rr_store::SqliteControlStore::open(&db).unwrap());
+    let cfg = Config {
+        data_root: dir.to_string_lossy().into_owned(),
+        providers: vec![ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{upstream}/v1"),
+            models: vec!["mock-text".into()],
+            transport: "direct".into(),
+            ..ProviderConfig::default()
+        }],
+        virtual_keys: vec![rr_gateway::VirtualKeyConfig {
+            name: "burst".into(),
+            secret: "sk-rr-burst".into(),
+            models: Vec::new(),
+            requests_per_day: Some(1000),
+            tokens_per_day: None,
+            max_concurrency: None,
+            budget_cents: 0,
+        }],
+        ..Config::default()
+    };
+    let gateway =
+        Gateway::new_with_control_store(cfg, ledger.clone(), Some(ledger.clone()), Some(control));
+    let addr = spawn_app(gateway.app()).await;
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let body = br#"{"model":"mock-text","messages":[{"role":"user","content":"burst"}],"stream":false,"max_tokens":8}"#;
+    let calls = (0..100).map(|n| {
+        let client = client.clone();
+        async move {
+            let req = http::Request::builder()
+                .method("POST")
+                .uri(format!("http://{addr}/v1/chat/completions"))
+                .header(CONTENT_TYPE, "application/json")
+                .header(AUTHORIZATION, "Bearer sk-rr-burst")
+                .header("x-request-id", format!("vk-burst-{n}"))
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap();
+            let resp = client.request(req).await.expect("request");
+            let status = resp.status().as_u16();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, body)
+        }
+    });
+    let results = futures_util::future::join_all(calls).await;
+    let failures: Vec<(u16, String)> = results
+        .iter()
+        .filter(|(status, _)| *status != 200)
+        .map(|(status, body)| (*status, String::from_utf8_lossy(body).into_owned()))
+        .collect();
+    assert!(failures.is_empty(), "not admitted: {failures:?}");
+    ledger.flush();
+    let totals = ledger.usage_totals(90).unwrap();
+    assert_eq!(totals.requests, 100);
+    assert_eq!(totals.errors, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A short Retry-After (1..10 s) is a rolling window on the SAME lease:
+/// sleep the named seconds, retry the same lane, never release/re-acquire,
+/// never mark or redraw.
+#[tokio::test]
+async fn short_window_429_retries_the_same_lease() {
+    let upstream_state = Arc::new(UpstreamMock {
+        short_429: true,
+        ..Default::default()
+    });
+    let (gateway_addr, pool_state) = spawn_gate_stack(upstream_state.clone(), 0).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(
+        pool_state.acquires.load(Ordering::SeqCst),
+        1,
+        "the short window must not acquire another lease: {:?}",
+        pool_state.events.lock().unwrap()
+    );
+    let events = pool_state.events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec!["acquire-0".to_string(), "release:lease-1".to_string()],
+        "one acquire, the same-lease retry, then the normal turn-end release"
+    );
+    assert!(
+        !events.iter().any(|event| event == "redraw"),
+        "a short window is not an egress burn: {events:?}"
+    );
+    assert!(
+        pool_state.marks.lock().unwrap().is_empty(),
+        "a short window is not marked: {:?}",
+        pool_state.marks.lock().unwrap()
+    );
+    let bodies = upstream_state.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "the same lane answers the retry");
+    assert_eq!(bodies[0], bodies[1], "the retry replays the same body");
+}
+
+/// The refusal sweep is bounded by elapsed time, not by an attempt cap: a
+/// wall on the first 13 lanes must still reach the lane that serves. The old
+/// 12-attempt walk answered the gate's 429 without ever dialling lane 14.
+#[tokio::test]
+async fn sweep_walks_past_twelve_refusals_to_a_serving_lane() {
+    let upstream_state = Arc::new(UpstreamMock {
+        fail_first: AtomicU32::new(13),
+        ..Default::default()
+    });
+    let upstream = spawn_app(
+        AxumRouter::new()
+            .route("/inference/openai/v1/chat/completions", post(upstream_chat))
+            .route("/v1/chat/completions", post(upstream_chat))
+            .with_state(upstream_state.clone()),
+    )
+    .await;
+    let proxy = spawn_connect_proxy(upstream).await;
+    let lanes: Vec<(String, String, String)> = (0..20)
+        .map(|i| {
+            (
+                format!("http://{proxy}"),
+                format!("lease-{i}"),
+                format!("10.{}.0.1", i),
+            )
+        })
+        .collect();
+    let pool_state = Arc::new(PoolMock {
+        lanes,
+        ..Default::default()
+    });
+    let pool_addr = spawn_app(
+        AxumRouter::new()
+            .route("/api/v1/pool/acquire", post(pool_acquire))
+            .route("/api/v1/pool/release", post(pool_release))
+            .route("/api/v2/pool/mark", post(pool_mark))
+            .route("/api/v1/pool/redraw", post(pool_redraw))
+            .route("/api/v1/pool/rotate", post(pool_rotate))
+            .with_state(pool_state),
+    )
+    .await;
+    let cfg = Config {
+        data_root: temp_dir("pool-gate-long-sweep")
+            .to_string_lossy()
+            .into_owned(),
+        pool_url: Some(format!("http://{pool_addr}")),
+        pool_token: Some(POOL_TOKEN.into()),
+        providers: vec![ProviderConfig {
+            name: "gate".into(),
+            base_url: format!("http://{upstream}/v1"),
+            models: vec!["gate-test".into()],
+            api_keys: vec![PROVIDER_KEY.into()],
+            transport: "gate".into(),
+            proxy: None,
+            ..ProviderConfig::default()
+        }],
+        ..Default::default()
+    };
+    let ledger = Arc::new(MemoryLedger::new());
+    let router = Router::new(cfg.clone(), ledger.clone())
+        .with_gate_client("gate", Arc::new(GateClient::new(Arc::new(PlainTcp))))
+        .with_pool(PoolClient::new(
+            format!("http://{pool_addr}"),
+            Some(POOL_TOKEN.into()),
+        ));
+    let gateway = Gateway::new_with_router(cfg, ledger, None, router);
+    let addr = spawn_app(gateway.app()).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    let calls = upstream_state.calls.load(Ordering::SeqCst);
+    assert!(
+        calls >= 14,
+        "the sweep must walk past the old 12-attempt cap (dialled {calls} lanes)"
     );
 }

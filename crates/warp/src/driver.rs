@@ -212,35 +212,55 @@ impl WarpDriver {
                 self.rt.block_on(lane.stop());
             }
         }
-        {
-            let lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-            let canonical_account = canonical(&account_dir);
-            if lanes
-                .values()
-                .any(|entry| canonical(&entry.account) == canonical_account)
-            {
-                return Err(format!(
-                    "account {} is already bound to another lane",
-                    account_dir.display()
-                ));
-            }
-        }
-        // Advance the endpoint on every (re)start of this slot, so a lane
-        // that failed on one anycast endpoint does not retry the same one.
-        let start_seq = {
-            let mut starts = self.starts.lock().map_err(|_| "driver lock poisoned")?;
-            let counter = starts.entry(slot).or_insert(0);
-            let seq = *counter;
-            *counter = counter.saturating_add(1);
-            seq
-        };
-        let lane = self.rt.block_on(async {
-            let mut cfg = LaneConfig::new(&account_dir, socks, http);
-            cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
-                if self.cfg.endpoints.is_empty() {
-                    None
-                } else {
-                    Some(self.cfg.endpoints[(slot + start_seq) % self.cfg.endpoints.len()].clone())
+        // Reserve an identity atomically against live lanes AND other
+        // starts in flight. A pinned account that lost the race (a legacy
+        // duplicate binding, or two lanes asked for the same identity) is
+        // replaced by a free one rather than failing the start.
+        let account_dir = self.reserve_account(requested.as_deref(), avoid.as_deref())?;
+        let outcome: Result<EgressInfo, String> = (|| {
+            // Advance the endpoint on every (re)start of this slot, so a lane
+            // that failed on one anycast endpoint does not retry the same one.
+            let start_seq = {
+                let mut starts = self.starts.lock().map_err(|_| "driver lock poisoned")?;
+                let counter = starts.entry(slot).or_insert(0);
+                let seq = *counter;
+                *counter = counter.saturating_add(1);
+                seq
+            };
+            let lane = self.rt.block_on(async {
+                let mut cfg = LaneConfig::new(&account_dir, socks, http);
+                cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
+                    if self.cfg.endpoints.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.cfg.endpoints[(slot + start_seq) % self.cfg.endpoints.len()]
+                                .clone(),
+                        )
+                    }
+                });
+                cfg.endpoints = self.cfg.endpoints.clone();
+                cfg.mtu = self.cfg.mtu;
+                cfg.tcp_buffer = self.cfg.tcp_buffer;
+                cfg.max_connections = self.cfg.max_connections;
+                cfg.handshake_timeout = self.cfg.handshake_timeout;
+                cfg.dial_timeout = self.cfg.dial_timeout;
+                cfg.probe_timeout = self.cfg.probe_timeout;
+                cfg.require_ipv6 = self.cfg.require_ipv6;
+                cfg.bind_attempts = self.cfg.bind_attempts;
+                cfg.bind_retry_delay = self.cfg.bind_retry_delay;
+                cfg.paths = self.cfg.paths.clone();
+                cfg.path_policy = self.cfg.path_policy.clone();
+                cfg.path_selector = self.path_selector.clone();
+                cfg.path_lane_id = format!("slot-{slot}");
+                WarpLane::start(cfg).await
+            })?;
+            let egress = match self.rt.block_on(lane.probe()) {
+                Ok(egress) => egress,
+                Err(e) => {
+                    let mut lane = lane;
+                    self.rt.block_on(lane.stop());
+                    return Err(format!("lane start probe: {e}"));
                 }
             };
             let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
@@ -310,17 +330,28 @@ impl WarpDriver {
         if use_spare {
             let used = self.used_accounts();
             if let Some(candidate) = self.pick_account(&used, Some(&entry.account)) {
-                if let Err(e) = lane.set_account_dir(&candidate) {
-                    drop(lane);
-                    let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-                    lanes.insert(
-                        slot,
-                        Entry {
-                            lane: lane_arc,
-                            account: entry.account,
-                        },
-                    );
-                    return Err(e.to_string());
+                // reserve_account re-checks atomically and falls back to a
+                // free identity if a concurrent rotate won the candidate.
+                if let Ok(reserved) = self.reserve_account(Some(&candidate), Some(&entry.account)) {
+                    new_reservation = Some(reserved.clone());
+                    if let Err(e) = lane.set_account_dir(&reserved) {
+                        drop(lane);
+                        let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
+                        lanes.insert(
+                            slot,
+                            Entry {
+                                lane: lane_arc,
+                                account: entry.account,
+                            },
+                        );
+                        if let Some(account) = &new_reservation {
+                            self.release_reservation(account);
+                        }
+                        if let Some(account) = &old_reservation {
+                            self.release_reservation(account);
+                        }
+                        return Err(e.to_string());
+                    }
                 }
             }
         }
@@ -568,6 +599,54 @@ mod tests {
     /// later redraw of one of the slots failed with "account ... is already
     /// bound to another lane". The reservation makes the second start fall
     /// back to a free identity instead of double-binding.
+    #[test]
+    fn parallel_pinned_starts_never_bind_the_same_account() {
+        let root = std::env::temp_dir().join(format!(
+            "rr-warp-reserve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for name in ["acct-a", "acct-b"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("reg.json"), "{}").unwrap();
+            std::fs::write(dir.join("conf.json"), "{}").unwrap();
+        }
+        let driver = Arc::new(
+            WarpDriver::new(WarpDriverConfig {
+                accounts_dir: root.clone(),
+                ..WarpDriverConfig::default()
+            })
+            .unwrap(),
+        );
+        let pinned = root.join("acct-a");
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let driver = driver.clone();
+                let pinned = pinned.clone();
+                std::thread::spawn(move || driver.reserve_account(Some(&pinned), None))
+            })
+            .collect();
+        let reserved: Vec<PathBuf> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().unwrap())
+            .collect();
+        assert_ne!(canonical(&reserved[0]), canonical(&reserved[1]));
+        // With both identities reserved a third pinned start cannot
+        // double-bind either; it fails loudly instead.
+        assert_eq!(
+            driver.reserve_account(Some(&pinned), None).unwrap_err(),
+            "no free WARP account"
+        );
+        for account in &reserved {
+            driver.release_reservation(account);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn empty_accounts_dir_lists_nothing() {
         let dir = std::env::temp_dir().join(format!("rr-warp-empty-{}", std::process::id()));

@@ -127,6 +127,51 @@ The integration stands use loopback only and explicit data roots. See
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for the one-command mock stand and the
 static-pool variant.
 
+## Verification status (2026-12-12)
+
+Executed on the Windows dev host. No test process bound or was pointed at a
+live port, config or data root.
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 (fixed `collapsible_if` in `bins/port-audit`) |
+| `cargo test --workspace -- --test-threads=1` | 0, full workspace |
+| `cargo build --workspace --release` | 0 |
+| 2 h v1/v2 pool soak | v1 15 274/15 274, v2 15 073/15 073; 9 transport timeouts; 0 5xx; all leases drained (`port/reports/POOL-SOAK.json`) |
+| Mock stand `scripts/stand.ps1` | pool v1/v2 2/2 up, two unique `/64`, acquire returns `lz_1`/`lz_2`; mock chat JSON and SSE `[DONE]`; UI snapshot 200 |
+| Panel `--headless` | 10k log rows, RU, 1280x800; steady 6.48 ms/frame; 22.4 MiB RSS |
+| Bypass UI actions on the stand | `bypass_catalog` ok (8 variants), `bypass_reset` ok; `bypass_run`/`bypass_apply` return the documented unsupported/400 result |
+| Cutover preflight `-PreflightOnly` | PASS; read-only; live Go stack observed and left alone |
+| Rollback preview `-WhatIf` | clean; both live listeners left alone |
+
+Host limits recorded, not hidden:
+
+- **Linux build is CI-only here.** The `x86_64-unknown-linux-gnu` target is
+  installed, but the local `cargo check --target` stops in `aws-lc-sys` because
+  the Windows mingw `as.exe` rejects the Linux `--noexecstack` assembler flag.
+  The CI job on `ubuntu-latest` installs the Linux GUI/GL/wayland dependencies,
+  runs fmt/clippy/tests under `xvfb-run`, the headless panel and the release
+  build; the workflow YAML was parsed and is valid. Do not describe the Linux
+  binary as locally built until CI has run it.
+- **Shadow** was the mock stand plus the 2 h soak and the semantic test suite,
+  not a live-traffic mirror. In the mock example the arouter UI snapshot's pool
+  counters are zero because that example config has no pool client attached;
+  the wrouter pool itself was up. Treat the empty counters as unavailable, per
+  the UI contract, not as a healthy pool.
+- **Rollback** was rehearsed read-only: `start-rust-stack.ps1 -PreflightOnly`
+  and `rollback-go-stack.ps1 -WhatIf`. The actual stop-Rust/start-Go step needs
+  the live ports and a maintenance window, so it was not executed; the live Go
+  processes (`ai-router` 30888, `warp-router` 4740 on this host) remain the
+  running stack.
+- **Cutover encryption**: the preflight found 270 `enc:v1` keys on 40
+  providers that it could not decrypt (the User `STORAGE_ENCRYPTION_KEY` is
+  present but did not decode them). It names the affected providers instead of
+  inventing keys. A cutover before those keys decrypt would lose those
+  provider keys.
+- **Bypass live run/apply** is not implemented in this build; the panel
+  catalog is read-only and the UI API returns the truthful unsupported error.
+
 ## Test ports and the no-live rule
 
 The live stack is **off-limits** to this repository's processes, tests,
