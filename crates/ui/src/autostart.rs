@@ -60,14 +60,14 @@ fn compose_windows_command(launcher: Option<&Path>, script: &Path) -> Result<Str
 }
 
 #[cfg(windows)]
-fn hidden_launcher() -> Option<PathBuf> {
+fn hidden_launcher(script: &Path) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("RR_HIDDEN_LAUNCHER") {
         if !path.trim().is_empty() {
             return Some(PathBuf::from(path));
         }
     }
-    let default = PathBuf::from(r"D:\omp_watch\run_hidden.vbs");
-    default.is_file().then_some(default)
+    let candidate = script.parent()?.join("run_hidden.vbs");
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(windows)]
@@ -119,7 +119,7 @@ fn set_enabled_for(
 ) -> Result<AutostartStatus, String> {
     let script = resolve_stack_script(Some(stack_script))?;
     if enabled {
-        let command = compose_windows_command(hidden_launcher().as_deref(), &script)?;
+        let command = compose_windows_command(hidden_launcher(&script).as_deref(), &script)?;
         let out = run_quiet(
             "reg.exe",
             &[
@@ -233,8 +233,8 @@ mod tests {
     fn windows_command_quotes_hidden_launcher() {
         use super::compose_windows_command;
         let command = compose_windows_command(
-            Some(Path::new(r"D:\omp_watch\run_hidden.vbs")),
-            Path::new(r"D:\rust-router\scripts\start-rust-stack.ps1"),
+            Some(Path::new("scripts/run_hidden.vbs")),
+            Path::new("scripts/start-rust-stack.ps1"),
         )
         .unwrap();
         assert!(command.starts_with("wscript.exe //B //Nologo"));

@@ -28,6 +28,10 @@ pub const POOL_LOGS_PATH: &str = "/api/v1/logs";
 pub const POOL_ACTIVITY_PATH: &str = "/api/v1/activity";
 pub const POOL_CONNECTIONS_PATH: &str = "/api/v1/connections";
 pub const POOL_SERVERS_DEEP_SCAN_PATH: &str = "/api/v1/servers/scan/deep";
+pub const POOL_SERVER_SELECT_PATH: &str = "/api/v1/server";
+pub const POOL_REDRAW_PATH: &str = "/api/v1/pool/redraw";
+pub const POOL_RETUNNEL_PATH: &str = "/api/v1/pool/retunnel";
+pub const POOL_OPEN_CONFIG_DIR_PATH: &str = "/api/v1/ui/open-config-dir";
 
 /// One failed pool request. `status` is `None` for transport failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +138,12 @@ pub struct JobAccepted {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OpenedDir {
+    pub opened: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActiveResult {
     pub active: String,
 }
@@ -160,6 +170,30 @@ pub struct ScanResult {
 #[serde(default)]
 pub struct PoolRotateResult {
     pub rotated: bool,
+    pub respawned: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelectServerResult {
+    pub selected: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolRedrawResult {
+    pub redrawn: bool,
+    pub slot: i64,
+    pub id: String,
+    pub http_addr: String,
+    pub state: String,
+    pub public_ip: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetunnelResult {
+    pub retunneled: bool,
     pub respawned: i64,
 }
 
@@ -226,18 +260,53 @@ struct LogsBody {
 /// A user-visible Network action. All variants are one v1 request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolAction {
-    CreateAccounts { count: u32, delay_s: u32 },
-    SetActive { id: String },
-    DeleteAccount { id: String },
-    RotateAccounts { mode: String, interval_s: u32 },
-    ScanServers { timeout_ms: u32, ipv4: bool },
-    DeepScanServers { timeout_ms: u32, ipv4: bool },
+    CreateAccounts {
+        count: u32,
+        delay_s: u32,
+    },
+    SetActive {
+        id: String,
+    },
+    DeleteAccount {
+        id: String,
+    },
+    RotateAccounts {
+        mode: String,
+        interval_s: u32,
+    },
+    ScanServers {
+        timeout_ms: u32,
+        ipv4: bool,
+    },
+    DeepScanServers {
+        timeout_ms: u32,
+        ipv4: bool,
+    },
+    SelectServer {
+        addr: String,
+    },
     SwapIp,
-    SetMode { mode: String },
-    SetPool { enabled: bool, size: usize },
+    SetMode {
+        mode: String,
+    },
+    SetPool {
+        enabled: bool,
+        size: usize,
+    },
     RotatePool,
-    Connect { server: Option<String> },
+    RedrawLane {
+        id: String,
+    },
+    /// Redraw every lane by sequential `POST /api/v1/pool/redraw` calls.
+    RedrawPool {
+        ids: Vec<String>,
+    },
+    RetunnelPool,
+    Connect {
+        server: Option<String>,
+    },
     Disconnect,
+    OpenConfigDir,
 }
 
 impl PoolAction {
@@ -249,17 +318,29 @@ impl PoolAction {
             Self::RotateAccounts { .. } => "rotate_accounts",
             Self::ScanServers { .. } => "scan_servers",
             Self::DeepScanServers { .. } => "deep_scan_servers",
+            Self::SelectServer { .. } => "select_server",
             Self::SwapIp => "swap_ip",
             Self::SetMode { .. } => "set_mode",
             Self::SetPool { .. } => "set_pool",
             Self::RotatePool => "rotate_pool",
+            Self::RedrawLane { .. } => "redraw_lane",
+            Self::RedrawPool { .. } => "redraw_pool",
+            Self::RetunnelPool => "retunnel_pool",
             Self::Connect { .. } => "connect",
             Self::Disconnect => "disconnect",
+            Self::OpenConfigDir => "open_config_dir",
         }
     }
 
     pub fn destructive(&self) -> bool {
-        matches!(self, Self::DeleteAccount { .. } | Self::RotatePool)
+        matches!(
+            self,
+            Self::DeleteAccount { .. }
+                | Self::RotatePool
+                | Self::RedrawLane { .. }
+                | Self::RedrawPool { .. }
+                | Self::RetunnelPool
+        )
     }
 }
 
@@ -280,11 +361,27 @@ pub trait PoolApi: Send + Sync {
     fn rotate_accounts(&self, mode: &str, interval_s: u32) -> Result<RotateResult, PoolError>;
     fn servers(&self) -> Result<PoolServers, PoolError>;
     fn scan_servers(&self, timeout_ms: u32, ipv4: bool) -> Result<ScanResult, PoolError>;
+    /// Pin the daemon's selected endpoint (`PUT /api/v1/server`).
+    fn select_server(&self, _addr: &str) -> Result<SelectServerResult, PoolError> {
+        Err(unsupported("server select"))
+    }
     fn job(&self, id: &str) -> Result<PoolJob, PoolError>;
     fn pool(&self) -> Result<PoolStatusView, PoolError>;
     fn rotate_pool(&self) -> Result<PoolRotateResult, PoolError>;
+    /// Restart one pool lane on a fresh WARP handshake.
+    fn redraw_lane(&self, _id: &str) -> Result<PoolRedrawResult, PoolError> {
+        Err(unsupported("pool redraw"))
+    }
+    /// Respawn every worker on its current account for fresh `/64` slots.
+    fn retunnel(&self) -> Result<RetunnelResult, PoolError> {
+        Err(unsupported("pool retunnel"))
+    }
     fn connect(&self, server: Option<&str>) -> Result<ConnectResult, PoolError>;
     fn disconnect(&self) -> Result<DisconnectResult, PoolError>;
+    /// Open the daemon's config folder in the OS file manager.
+    fn open_config_dir(&self) -> Result<OpenedDir, PoolError> {
+        Err(unsupported("open config dir"))
+    }
 
     /// Draw a fresh WARP identity for the active account.
     fn swap_ip(&self) -> Result<SwapIpResult, PoolError> {
@@ -342,6 +439,9 @@ pub trait PoolApi: Send + Sync {
             PoolAction::DeepScanServers { timeout_ms, ipv4 } => self
                 .scan_servers_deep(*timeout_ms, *ipv4)
                 .map(|result| format!("deep scan started: {}", result.scan_id)),
+            PoolAction::SelectServer { addr } => self
+                .select_server(addr)
+                .map(|result| format!("server selected: {}", result.selected)),
             PoolAction::SwapIp => self.swap_ip().map(|result| {
                 format!(
                     "swap-ip: swapped={} active={}",
@@ -356,6 +456,9 @@ pub trait PoolApi: Send + Sync {
             PoolAction::SetMode { mode } => self
                 .set_mode(mode)
                 .map(|result| format!("mode: {}", result.mode)),
+            PoolAction::OpenConfigDir => self
+                .open_config_dir()
+                .map(|result| format!("opened: {}", result.opened)),
             PoolAction::SetPool { enabled, size } => self.set_pool(*enabled, *size).map(|pool| {
                 format!(
                     "pool: enabled={} size={} state={}",
@@ -365,6 +468,31 @@ pub trait PoolApi: Send + Sync {
             PoolAction::RotatePool => self
                 .rotate_pool()
                 .map(|result| format!("pool rotated: {} respawned", result.respawned)),
+            PoolAction::RedrawLane { id } => self.redraw_lane(id).map(|result| {
+                format!(
+                    "lane redraw: slot={} id={} state={}",
+                    result.slot, result.id, result.state
+                )
+            }),
+            PoolAction::RedrawPool { ids } => {
+                if ids.is_empty() {
+                    return Err(PoolError::new("pool redraw: no lanes to redraw"));
+                }
+                let mut redrawn = 0_usize;
+                for id in ids {
+                    if let Err(err) = self.redraw_lane(id) {
+                        return Err(PoolError {
+                            message: format!("redrew {redrawn}/{} lanes; {err}", ids.len()),
+                            status: err.status,
+                        });
+                    }
+                    redrawn += 1;
+                }
+                Ok(format!("pool redraw: {redrawn} lanes"))
+            }
+            PoolAction::RetunnelPool => self
+                .retunnel()
+                .map(|result| format!("pool retunnel: {} respawned", result.respawned)),
             PoolAction::Connect { server } => self
                 .connect(server.as_deref())
                 .map(|result| format!("connect: {}", result.status)),
@@ -622,6 +750,15 @@ impl PoolApi for HttpPoolApi {
         Ok(result)
     }
 
+    fn select_server(&self, addr: &str) -> Result<SelectServerResult, PoolError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            addr: &'a str,
+        }
+        let body = serde_json::to_string(&Body { addr })?;
+        self.send_json("PUT", POOL_SERVER_SELECT_PATH, &body, None)
+    }
+
     fn job(&self, id: &str) -> Result<PoolJob, PoolError> {
         self.get_json(&format!("{POOL_JOBS_PATH}/{}", encode_path(id)))
     }
@@ -636,6 +773,32 @@ impl PoolApi for HttpPoolApi {
         self.send_json(
             "POST",
             POOL_ROTATE_PATH,
+            "{}",
+            Some(Duration::from_secs(185)),
+        )
+    }
+
+    fn redraw_lane(&self, id: &str) -> Result<PoolRedrawResult, PoolError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            id: &'a str,
+        }
+        let body = serde_json::to_string(&Body { id })?;
+        // Contract: a redraw waits up to 12 s for a fresh probe and the
+        // server write deadline is 60 s.
+        self.send_json(
+            "POST",
+            POOL_REDRAW_PATH,
+            &body,
+            Some(Duration::from_secs(65)),
+        )
+    }
+
+    fn retunnel(&self) -> Result<RetunnelResult, PoolError> {
+        // Contract: 1 s stagger per slot, server write deadline 180 s.
+        self.send_json(
+            "POST",
+            POOL_RETUNNEL_PATH,
             "{}",
             Some(Duration::from_secs(185)),
         )
@@ -700,6 +863,10 @@ impl PoolApi for HttpPoolApi {
 
     fn disconnect(&self) -> Result<DisconnectResult, PoolError> {
         self.send_json("POST", POOL_DISCONNECT_PATH, "{}", None)
+    }
+
+    fn open_config_dir(&self) -> Result<OpenedDir, PoolError> {
+        self.send_json("POST", POOL_OPEN_CONFIG_DIR_PATH, "{}", None)
     }
 
     fn last_job_id(&self) -> Option<String> {
@@ -1034,6 +1201,7 @@ mod tests {
                 r#"{"servers":[{"addr":"162.159.192.1:2408","rtt_ms":12,"colo":"DME"}]}"#
             }
             ("POST", "/api/v1/servers/scan") => r#"{"scan_id":"job-9"}"#,
+            ("PUT", "/api/v1/server") => r#"{"selected":"162.159.192.1:2408"}"#,
             ("GET", "/api/v1/jobs/job-9") => {
                 r#"{"id":"job-9","kind":"scan","state":"running","progress":42}"#
             }
@@ -1041,6 +1209,10 @@ mod tests {
                 r#"{"enabled":true,"state":"ready","size":2,"backends":[{"id":"b0","state":"up"}]}"#
             }
             ("POST", "/api/v1/pool/rotate") => r#"{"rotated":true,"respawned":2}"#,
+            ("POST", "/api/v1/pool/redraw") => {
+                r#"{"redrawn":true,"slot":0,"id":"b0","http_addr":"127.0.0.1:8620","state":"starting"}"#
+            }
+            ("POST", "/api/v1/pool/retunnel") => r#"{"retunneled":true,"respawned":2}"#,
             ("POST", "/api/v1/connect") => r#"{"status":"connecting"}"#,
             ("POST", "/api/v1/disconnect") => r#"{"status":"disconnected"}"#,
             _ => {
@@ -1070,9 +1242,20 @@ mod tests {
         );
         assert_eq!(api.delete_account("acct-2").unwrap().deleted, "acct-2");
         assert_eq!(api.scan_servers(1_500, true).unwrap().scan_id, "job-9");
+        assert_eq!(
+            api.select_server("162.159.192.1:2408").unwrap().selected,
+            "162.159.192.1:2408"
+        );
         assert_eq!(api.last_job_id().as_deref(), Some("job-9"));
         assert_eq!(api.job("job-9").unwrap().progress, 42);
         assert_eq!(api.rotate_pool().unwrap().respawned, 2);
+        let redraw = api.redraw_lane("b0").unwrap();
+        assert!(redraw.redrawn);
+        assert_eq!(
+            (redraw.slot, redraw.id.as_str(), redraw.state.as_str()),
+            (0, "b0", "starting")
+        );
+        assert_eq!(api.retunnel().unwrap().respawned, 2);
         assert_eq!(
             api.connect(Some("162.159.192.1:2408")).unwrap().status,
             "connecting"
@@ -1080,7 +1263,7 @@ mod tests {
         assert_eq!(api.disconnect().unwrap().status, "disconnected");
 
         let requests = stub.requests();
-        assert_eq!(requests.len(), 13);
+        assert_eq!(requests.len(), 16);
         assert!(requests
             .iter()
             .all(|request| request.auth == "Bearer test-token"));
@@ -1107,6 +1290,12 @@ mod tests {
             body_for("POST", "/api/v1/servers/scan"),
             r#"{"timeout_ms":1500,"ipv4":true}"#
         );
+        assert_eq!(
+            body_for("PUT", "/api/v1/server"),
+            r#"{"addr":"162.159.192.1:2408"}"#
+        );
+        assert_eq!(body_for("POST", "/api/v1/pool/redraw"), r#"{"id":"b0"}"#);
+        assert_eq!(body_for("POST", "/api/v1/pool/retunnel"), "{}");
         assert_eq!(
             body_for("POST", "/api/v1/connect"),
             r#"{"server":"162.159.192.1:2408"}"#

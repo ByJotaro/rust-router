@@ -1,0 +1,38 @@
+{
+  "id": "CONFIG-COMPAT",
+  "kind": "config",
+  "priority": "P0",
+  "upstream": {
+    "file": "internal/config/config.go",
+    "symbol": "Config",
+    "lines": "16-260"
+  },
+  "rust": {
+    "file": "crates/store/src/config/arouter.rs",
+    "symbol": "ArouterConfig / WrouterConfig",
+    "lines": "18-120 (wrouter.rs:20-120)"
+  },
+  "contract": "The Rust daemons read a live Go YAML config without losing keys: every key that affects the tested surface is applied, and every unimplemented key is reported explicitly as a warning instead of being silently ignored.",
+  "inputs": [
+    "current live ai-router config.yaml",
+    "current live warp-router config.yaml",
+    "config containing one unknown key",
+    "config containing a Go-only dead key"
+  ],
+  "outputs": [
+    "same effective provider/pool/transport settings for the tested surface",
+    "warning list naming each ignored key",
+    "no panic and no silent default substitution"
+  ],
+  "errors": [
+    "malformed YAML => clear startup error naming file and line"
+  ],
+  "state": [
+    "parsed effective config",
+    "warnings exposed through startup log and UI snapshot"
+  ],
+  "probe": "port/judge/cases/config/go-yaml.toml",
+  "status": "partial",
+  "evidence": [],
+  "divergence": "none"
+}

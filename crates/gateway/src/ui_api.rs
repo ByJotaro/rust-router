@@ -67,6 +67,8 @@ pub struct PanelSnapshot {
     pub egress: Vec<EgressEventView>,
     /// Durable usage totals: 90 days + today.
     pub usage: UsageSnapshot,
+    /// Manual-bypass identity/sweep state in the panel's wire shape.
+    pub bypass: serde_json::Value,
     /// Cached on-demand healthcheck rows; empty until a `healthcheck` action
     /// ran. `health_checked_at_ms=0` marks "never checked".
     pub health: Vec<ChannelHealth>,
@@ -440,6 +442,8 @@ pub struct UiStatus {
     pub models: usize,
     pub keys: usize,
     pub pool: Option<StatusPool>,
+    /// Config-import warnings (unknown/unimplemented Go keys).
+    pub config_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -835,6 +839,12 @@ pub enum UiAction {
         id: String,
     },
     BypassReset,
+    /// Open the DeepAI desktop sign-in, capture the loopback code, exchange it
+    /// for an api-key and add it to `deepai-code` (Go `DeepAILogin`).
+    DeepAILogin {
+        #[serde(default)]
+        provider: String,
+    },
     /// Append API keys to a provider pool. `keys` accepts the panel's raw
     /// text too: entries may hold newlines or commas and are split, trimmed
     /// and deduplicated before they reach the config.
@@ -964,6 +974,7 @@ impl UiAction {
             Self::BypassRun { .. } => "bypass_run",
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
+            Self::DeepAILogin { .. } => "deepai_login",
             Self::AddProviderKeys { .. } => "add_provider_keys",
             Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
             Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
@@ -2053,6 +2064,77 @@ impl Gateway {
         }
     }
 
+    /// Go `DeepAILogin`: browser sign-in, loopback code capture, exchange and
+    /// key append. The loopback listener and exchange are blocking, so they
+    /// run on a blocking worker; the action worker stays free for other calls.
+    async fn deepai_login_action(&self, provider: &str) -> ActionResult {
+        let name = if provider.trim().is_empty() {
+            crate::deepai::PROVIDER.to_string()
+        } else {
+            provider.trim().to_string()
+        };
+        let minted = match tokio::task::spawn_blocking(move || {
+            crate::deepai::login(&crate::deepai::open_browser)
+        })
+        .await
+        {
+            Ok(Ok(minted)) => minted,
+            Ok(Err(err)) => return ActionResult::err(format!("DeepAI sign-in: {err}")),
+            Err(err) => return ActionResult::err(format!("DeepAI sign-in task failed: {err}")),
+        };
+        if self.router.provider(&name).is_none() {
+            let mut headers = BTreeMap::new();
+            for (key, value) in crate::deepai::provider_headers() {
+                headers.insert(key.to_string(), value);
+            }
+            let cfg = ProviderConfig {
+                name: name.clone(),
+                base_url: "https://api.deepai.org/deepai_code".into(),
+                models: crate::deepai::MODELS
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect(),
+                transport: "direct".into(),
+                auth_mode: "api-key".into(),
+                headers,
+                timeout_s: 300,
+                ..ProviderConfig::default()
+            };
+            if let Err(err) = self.router.upsert_provider(cfg) {
+                return ActionResult::err(format!(
+                    "DeepAI key minted but provider {name:?} was not created: {err}"
+                ));
+            }
+        }
+        let added = self.add_provider_keys(&name, vec![minted.api_key.clone()]);
+        if !added.ok {
+            return added;
+        }
+        let masked = if minted.api_key.len() > 12 {
+            format!(
+                "{}…{}",
+                &minted.api_key[..8],
+                &minted.api_key[minted.api_key.len() - 4..]
+            )
+        } else {
+            "***".to_string()
+        };
+        let user = if minted.username.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", minted.username)
+        };
+        ActionResult::ok(format!(
+            "{name}: key {masked} added{user}; {}",
+            added.message
+        ))
+        .with_data(json!({
+            "provider": name,
+            "username": minted.username,
+            "key": masked,
+        }))
+    }
+
     /// Append keys to one provider pool through the normal provider overlay
     /// write path. Adding a value that was previously disabled restores it.
     fn add_provider_keys(&self, provider: &str, keys: Vec<String>) -> ActionResult {
@@ -2343,6 +2425,7 @@ impl Gateway {
             models: self.router.models().len(),
             keys: self.control.as_ref().map(|c| c.virtual_keys).unwrap_or(0) + self.api_keys.len(),
             pool,
+            config_warnings: config.config_warnings.clone(),
         }
     }
 
@@ -2782,9 +2865,17 @@ impl Gateway {
             unavailable.push(format!("pool: {warning}"));
         }
         drop(pool_state);
-        unavailable.push("book: no reloadable book store in this build".into());
+        if self.pool.is_none() {
+            // With a live wrouter, ReloadBook refreshes the pool snapshot; a
+            // static list or no pool has nothing live to re-read.
+            unavailable
+                .push("book: no live pool API; /admin/reload-book reports reloaded:false".into());
+        }
         if config.prices.is_empty() {
             unavailable.push("cost: no price table configured".into());
+        }
+        for warning in &config.config_warnings {
+            unavailable.push(format!("config: {warning}"));
         }
         if let Some(warning) = self.router.provider_warning() {
             unavailable.push(warning);
@@ -2820,6 +2911,7 @@ impl Gateway {
             series,
             egress,
             usage,
+            bypass: self.bypass_ui_state(),
             health,
             health_checked_at_ms,
             settings: SettingsView {
@@ -3248,7 +3340,32 @@ impl Gateway {
             },
             UiAction::RedrawLane { proxy } => self.redraw_lane_action(&proxy).await,
             UiAction::ReloadBook => {
-                ActionResult::err("book unavailable: no reloadable book store in this build")
+                if self.pool.is_none() {
+                    // No file-backed book exists in Rust; a static lane list
+                    // is configuration, not a live pool. Report that state as
+                    // an honest non-error, matching `/admin/reload-book`.
+                    let (configured, total) = {
+                        let state = lock(&self.pool_state);
+                        (state.configured, state.view.total)
+                    };
+                    let detail = if configured {
+                        format!(
+                            "no live pool API: {total} static lane(s) configured; liveness is not probed"
+                        )
+                    } else {
+                        "no pool configured".to_string()
+                    };
+                    return ActionResult::ok("no live pool to refresh").with_data(json!({
+                        "reloaded": false,
+                        "lanes": null,
+                        "detail": detail,
+                    }));
+                }
+                match self.refresh_live_pool().await {
+                    Ok(lanes) => ActionResult::ok(format!("pool refreshed: {lanes} up lane(s)"))
+                        .with_data(json!({"reloaded": true, "lanes": lanes})),
+                    Err(err) => ActionResult::err(format!("pool refresh failed: {err}")),
+                }
             }
             UiAction::TestProvider { name } => self.test_provider(&name).await,
             UiAction::RevokeKey { name } => self.revoke_key(&name),
@@ -3365,20 +3482,15 @@ impl Gateway {
                     .await
             }
             UiAction::BypassCatalog => self.bypass_catalog_action(),
-            UiAction::BypassState => ActionResult::err(
-                "bypass_state is unsupported: this build has no bypass lane state",
-            ),
+            UiAction::BypassState => self.bypass_state_action(),
             UiAction::BypassRun {
                 fresh,
                 model,
                 all_params,
             } => self.bypass_run_action(fresh, &model, all_params),
-            UiAction::BypassApply { .. } => ActionResult::err(
-                "bypass_apply is unsupported: this build cannot adopt a probe identity",
-            ),
-            UiAction::BypassReset => {
-                ActionResult::err("bypass_reset is unsupported: this build has no bypass overrides")
-            }
+            UiAction::BypassApply { id } => self.bypass_apply_action(&id),
+            UiAction::BypassReset => self.bypass_reset_action(),
+            UiAction::DeepAILogin { provider } => self.deepai_login_action(&provider).await,
             UiAction::AddProviderKeys { provider, keys } => self.add_provider_keys(&provider, keys),
             UiAction::TestKey {
                 provider,
@@ -4425,7 +4537,7 @@ pub fn mask(token: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn lane_view_to_common(lane: &LaneView) -> rr_common::Lane {
+pub(crate) fn lane_view_to_common(lane: &LaneView) -> rr_common::Lane {
     rr_common::Lane {
         id: lane.id.clone(),
         proxy: lane.proxy.clone(),
@@ -5560,6 +5672,16 @@ providers:
         assert_eq!(catalog[0]["id"], "current");
         assert!(catalog.iter().any(|row| row["id"] == "kit:text"));
         assert_eq!(result.data["default_model"], "deepseek-v4.1-flash-free");
+
+        // `bypass_state` must speak the panel's flat BypassState shape, not
+        // the sweep core's richer rows: the panel selects by `rows[].id`.
+        let state = gateway.bypass_state_action();
+        assert!(state.ok, "{state:?}");
+        assert_eq!(state.data["active"]["tool_kit"], "camel");
+        assert_eq!(state.data["active"]["model"], "deepseek-v4.1-flash-free");
+        assert!(state.data["catalog"].as_array().unwrap().len() >= 7);
+        assert!(state.data["rows"].as_array().unwrap().is_empty());
+        assert!(!state.data["running"].as_bool().unwrap_or(true));
 
         let run = gateway.bypass_run_action(8, "m", false);
         assert!(!run.ok, "execution must not be faked");

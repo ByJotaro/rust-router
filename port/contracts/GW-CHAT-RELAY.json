@@ -1,0 +1,43 @@
+{
+  "id": "GW-CHAT-RELAY",
+  "kind": "gateway",
+  "priority": "P0",
+  "upstream": {
+    "file": "internal/gateway/gateway.go",
+    "symbol": "Server.handleChat",
+    "lines": "423-760"
+  },
+  "rust": {
+    "file": "crates/gateway/src/server.rs",
+    "symbol": "chat_completions",
+    "lines": "781-900"
+  },
+  "contract": "POST /v1/chat/completions preserves the OpenAI response contract for streaming and non-streaming calls, including tool-call names and complete arguments, finish reason, usage, and upstream error bodies.",
+  "inputs": [
+    "authorized non-stream request",
+    "authorized stream request",
+    "stream request with a split tool call",
+    "upstream 429/400/5xx",
+    "unknown model"
+  ],
+  "outputs": [
+    "same status code and error body shape as Go",
+    "stream SSE order and [DONE] chunk",
+    "tool_calls[].function.name and fully concatenated arguments",
+    "usage fields present when the provider supplies them",
+    "no synthesized 200 for an upstream failure"
+  ],
+  "errors": [
+    "401 for missing/invalid auth",
+    "404/400 for unknown model as documented by Go",
+    "upstream status passed through"
+  ],
+  "state": [
+    "request ledger record (status, model, usage, duration)",
+    "key quota counters"
+  ],
+  "probe": "port/judge/cases/gateway/chat-relay.toml",
+  "status": "partial",
+  "evidence": [],
+  "divergence": "none"
+}

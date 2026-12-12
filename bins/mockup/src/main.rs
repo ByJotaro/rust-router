@@ -17,17 +17,24 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 #[derive(Clone, Default)]
-struct AppState;
+struct AppState {
+    mode: String,
+    tool: String,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
+    let state = AppState {
+        mode: std::env::var("MOCKUP_MODE").unwrap_or_default(),
+        tool: std::env::var("MOCKUP_TOOL").unwrap_or_default(),
+    };
     let app = Router::new()
         .route("/health", get(health))
         .route("/_echo", post(echo))
         .route("/inference/v1/chat/completions", post(chat))
         .route("/v1/chat/completions", post(chat))
-        .with_state(AppState);
+        .with_state(state);
 
     let addr: SocketAddr = std::env::var("MOCKUP_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:19100".to_string())
@@ -57,22 +64,28 @@ async fn echo(headers: HeaderMap, body: axum::body::Bytes) -> Json<Value> {
     }))
 }
 
-fn mode(headers: &HeaderMap) -> &str {
+fn mode<'a>(headers: &'a HeaderMap, state: &'a AppState) -> &'a str {
     headers
         .get("x-mock-mode")
         .and_then(|v| v.to_str().ok())
+        .or_else(|| (!state.mode.is_empty()).then_some(state.mode.as_str()))
         .unwrap_or("ok")
 }
 
-fn tool_mode(headers: &HeaderMap) -> &str {
+fn tool_mode<'a>(headers: &'a HeaderMap, state: &'a AppState) -> &'a str {
     headers
         .get("x-mock-tool")
         .and_then(|v| v.to_str().ok())
+        .or_else(|| (!state.tool.is_empty()).then_some(state.tool.as_str()))
         .unwrap_or("")
 }
 
-async fn chat(State(_): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let m = mode(&headers).to_string();
+async fn chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let m = mode(&headers, &state).to_string();
     match m.as_str() {
         "429-short" => return too_many(5, "short window").into_response(),
         "429-day" => return too_many(86400, "Free usage limit reached").into_response(),
@@ -83,12 +96,17 @@ async fn chat(State(_): State<AppState>, headers: HeaderMap, Json(body): Json<Va
             ),
         )
             .into_response(),
+        "400" => return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"type":"error","error":{"type":"InvalidRequestError","message":"bad payload"}})),
+        )
+            .into_response(),
         "500" => return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response(),
         _ => {}
     }
 
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let tm = tool_mode(&headers).to_string();
+    let tm = tool_mode(&headers, &state).to_string();
     if stream {
         sse_response(&tm).into_response()
     } else {

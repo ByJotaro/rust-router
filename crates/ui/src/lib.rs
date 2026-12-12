@@ -15,6 +15,7 @@ pub mod gateway_client;
 pub mod i18n;
 pub mod journal;
 pub mod model;
+pub mod pool;
 pub mod pool_api;
 pub mod session;
 pub mod sparkline;

@@ -1,0 +1,41 @@
+id = "POOL-LEASE-REDRAW"
+title = "Lease confirmation, honest no-egress, and one-slot redraw"
+
+# Go oracle: v1 Acquire/Release/RedrawOne semantics, including the 409-family
+# refusals the live service returns (v1 has no 503 for these paths).
+[[checks]]
+side = "oracle"
+cwd = "D:/С_PROJECTS/warp-router/.worktrees/impl"
+argv = [
+  "go", "test", "./internal/pool",
+  "-run", "TestAcquirePrefersDistinctIP|TestReleaseSuccessAndUnknown|TestAcquireNoHealthy|TestRedrawOneTouchesOnlyTargetSlot|TestRedrawOneRefusesRangeStaticAndBusy|TestStaticRestartIsNoop",
+  "-count=1",
+]
+
+# Rust pool: the full manager/API suite carries the contract cases:
+#   acquire returns a lane; distinct-/64 pick; release known/unknown;
+#   no healthy lane => 409; redraw slot 1 only; static lane => 409;
+#   failed redraw keeps pool size.
+[[checks]]
+side = "rust"
+cwd = "."
+argv = [
+  "{cargo}", "test", "-p", "rr-pool", "--", "--nocapture",
+]
+
+# Mutation sensitivity: dropping the static-lane guard must make the redraw
+# test fail. `AROUTER_POOL_MUTATION` is read only by the test build hook below.
+[[mutations]]
+name = "static-guard-off"
+side = "rust"
+cwd = "."
+argv = [
+  "{cargo}", "test", "-p", "rr-pool", "v1_redraw_refuses_a_static_lane",
+  "--", "--nocapture",
+]
+expect_failure = true
+
+[[mutations.patch]]
+path = "crates/pool/src/manager.rs"
+old = "if !inner.lanes[slot].managed {"
+new = "if false && !inner.lanes[slot].managed {"

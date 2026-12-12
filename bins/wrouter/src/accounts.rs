@@ -37,6 +37,8 @@ struct RegistryState {
     rotate_interval_s: i64,
 }
 
+pub type RotateHook = Arc<dyn Fn() -> Result<usize, String> + Send + Sync>;
+
 struct RegistryCore {
     accounts_dir: PathBuf,
     slot_dir: PathBuf,
@@ -45,6 +47,10 @@ struct RegistryCore {
     cv: Condvar,
     registering: AtomicUsize,
     stop: AtomicBool,
+    /// Reconnects the serving pool lanes after an automatic account swap.
+    /// Go `SwapIP` re-establishes the tunnel when the engine is running; a
+    /// bare `active_account_id` flip would leave lanes on the old identity.
+    rotate_hook: Mutex<Option<RotateHook>>,
 }
 
 pub struct WarpAccountRegistry {
@@ -138,7 +144,18 @@ impl WarpAccountRegistry {
                 cv: Condvar::new(),
                 registering: AtomicUsize::new(0),
                 stop: AtomicBool::new(false),
+                rotate_hook: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Install the callback that redraws serving pool lanes after a swap.
+    /// Kept separate from construction so the ticker (started here) cannot
+    /// deadlock on the manager it is about to rotate.
+    pub fn set_rotate_hook(&self, hook: RotateHook) {
+        match self.core.rotate_hook.lock() {
+            Ok(mut slot) => *slot = Some(hook),
+            Err(_) => tracing::warn!("account registry rotate hook lock poisoned"),
         }
     }
 }
@@ -256,6 +273,20 @@ impl RegistryCore {
         Ok(Some(first))
     }
 
+    /// Activate the first account only when no identity is selected yet.
+    fn activate_first_if_none(&self) -> Result<Option<String>, String> {
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "account registry lock poisoned".to_string())?;
+            if !state.active.is_empty() {
+                return Ok(None);
+            }
+        }
+        self.ensure_active()
+    }
+
     fn swap_next(&self) -> Result<String, String> {
         let mut state = self
             .state
@@ -280,6 +311,55 @@ impl RegistryCore {
         self.activate_slot_files(&next)?;
         self.set_active_locked(&mut state, &next)?;
         Ok(next)
+    }
+
+    /// One automatic rotation step: swap the active account, then ask the
+    /// serving pool to redraw its lanes onto the new identity. A hook
+    /// failure is recorded but never rolls the active account back — the
+    /// next enable/rotate retries the data plane with the new identity.
+    fn rotate_once(&self, control: &Control) -> bool {
+        let id = match self.swap_next() {
+            Ok(id) => id,
+            Err(err) => {
+                control.record_activity("accounts.rotate", "auto", false, &err);
+                return false;
+            }
+        };
+        let hook = match self.rotate_hook.lock() {
+            Ok(hook) => hook.clone(),
+            Err(_) => {
+                control.record_activity(
+                    "accounts.rotate",
+                    format!("auto active={id}"),
+                    false,
+                    "account registry rotate hook lock poisoned",
+                );
+                return false;
+            }
+        };
+        let redrawn = match hook {
+            Some(hook) => match hook() {
+                Ok(count) => count,
+                Err(err) => {
+                    control.record_activity(
+                        "accounts.rotate",
+                        format!("auto active={id}"),
+                        false,
+                        &err,
+                    );
+                    return false;
+                }
+            },
+            None => 0,
+        };
+        control.record_activity(
+            "accounts.rotate",
+            format!("auto active={id} redrawn={redrawn}"),
+            true,
+            "",
+        );
+        control.log_line(format!("auto-rotation activated account {id}"));
+        true
     }
 }
 
@@ -338,15 +418,7 @@ fn rotation_loop(core: Arc<RegistryCore>, control: Arc<Control>) {
         if core.registering.load(Ordering::SeqCst) > 0 {
             continue;
         }
-        match core.swap_next() {
-            Ok(id) => {
-                control.record_activity("accounts.rotate", format!("auto active={id}"), true, "");
-                control.log_line(format!("auto-rotation activated account {id}"));
-            }
-            Err(err) => {
-                control.record_activity("accounts.rotate", "auto", false, &err);
-            }
-        }
+        core.rotate_once(&control);
     }
 }
 
@@ -458,6 +530,13 @@ impl AccountRegistry for WarpAccountRegistry {
                 };
                 std::thread::sleep(delay);
             }
+        }
+        // Go service.go RegisterAccounts: once the batch succeeds, activate
+        // the first account when the registry has no active identity. Without
+        // this a freshly provisioned daemon reports connected lanes while the
+        // panel's active account is blank, and the next Swap IP has no origin.
+        if let Err(err) = self.core.activate_first_if_none() {
+            tracing::warn!(error = %err, "registered accounts but could not activate the first one");
         }
         Ok(created)
     }
@@ -635,6 +714,63 @@ mod tests {
     }
 
     #[test]
+    fn rotate_once_redraws_lanes_after_swap() {
+        let root = scratch("rotate-hook");
+        seed_account(&root, "acct-a");
+        seed_account(&root, "acct-b");
+        let control = Control::new();
+        let registry = WarpAccountRegistry::new(
+            root.join("accounts"),
+            root.join("identity"),
+            root.join("state.json"),
+        );
+        registry.activate("acct-b").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        registry.set_rotate_hook(Arc::new(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(3)
+        }));
+
+        assert!(registry.core.rotate_once(&control));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "rotate hook not called");
+        assert_eq!(registry.active(), "acct-a");
+        let activity = control.activity(1);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].action, "accounts.rotate");
+        assert!(activity[0].ok, "{:?}", activity[0].err);
+        assert_eq!(activity[0].detail, "auto active=acct-a redrawn=3");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rotate_hook_failure_keeps_the_new_active_account() {
+        let root = scratch("rotate-hook-error");
+        seed_account(&root, "acct-a");
+        seed_account(&root, "acct-b");
+        let control = Control::new();
+        let registry = WarpAccountRegistry::new(
+            root.join("accounts"),
+            root.join("identity"),
+            root.join("state.json"),
+        );
+        registry.activate("acct-b").unwrap();
+        registry.set_rotate_hook(Arc::new(|| Err("lane reconnect failed".to_string())));
+
+        assert!(!registry.core.rotate_once(&control));
+        assert_eq!(registry.active(), "acct-a");
+        let activity = control.activity(1);
+        assert_eq!(activity.len(), 1);
+        assert!(!activity[0].ok);
+        assert!(
+            activity[0].err.contains("lane reconnect failed"),
+            "{:?}",
+            activity[0].err
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rotate_mode_persists_across_instances() {
         let root = scratch("rotate");
         let state_path = root.join("state.json");
@@ -708,6 +844,22 @@ mod tests {
             "ticker did not advance the active account"
         );
         drop(registry);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_registered_account_becomes_active_when_none_is_selected() {
+        let root = scratch("first-active");
+        seed_account(&root, "acct-a");
+        let registry = WarpAccountRegistry::new(
+            root.join("accounts"),
+            root.join("identity"),
+            root.join("state.json"),
+        );
+        assert_eq!(registry.active(), "");
+        let activated = registry.core.activate_first_if_none().unwrap();
+        assert_eq!(activated.as_deref(), Some("acct-a"));
+        assert_eq!(registry.active(), "acct-a");
         let _ = fs::remove_dir_all(root);
     }
 

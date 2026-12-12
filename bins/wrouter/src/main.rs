@@ -20,8 +20,8 @@ use clap::Parser;
 use rr_pool::api::{AccountRegistry, ServerScanner, Services};
 use rr_pool::driver::{LaneDriver, MockDriver, StaticDriver};
 use rr_pool::{
-    Control, DirectConnector, LaneConnector, PoolManager, ProxyFront, UpstreamConnector,
-    UpstreamMode,
+    Control, DirectConnector, LaneConnector, PoolErrorKind, PoolManager, ProxyFront,
+    UpstreamConnector, UpstreamMode,
 };
 use rr_warp::list_accounts;
 use tracing_subscriber::EnvFilter;
@@ -51,6 +51,9 @@ struct Cli {
     /// The same opt-in is available as WROUTER_ALLOW_LIVE_PORTS=1.
     #[arg(long)]
     allow_live_ports: bool,
+    /// Print the normalized effective config and exit (parity judge).
+    #[arg(long)]
+    dump_config: bool,
 }
 
 #[tokio::main]
@@ -60,6 +63,7 @@ async fn main() -> ExitCode {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
@@ -78,8 +82,57 @@ async fn main() -> ExitCode {
         None => (FileConfig::default(), None, Vec::new()),
     };
     file_config.allow_live_ports = live_ports_opt_in(cli.allow_live_ports);
-    for warning in warnings {
+    for warning in &warnings {
         tracing::warn!("{warning}");
+    }
+    if cli.dump_config {
+        let driver = resolve_driver(&file_config).map(|kind| format!("{kind:?}"));
+        let mut static_count = file_config.pool.static_entries.len();
+        if !file_config.pool.static_file.trim().is_empty() {
+            let path = match config_dir.as_deref() {
+                Some(dir) if !std::path::Path::new(&file_config.pool.static_file).is_absolute() => {
+                    dir.join(&file_config.pool.static_file)
+                }
+                _ => std::path::PathBuf::from(&file_config.pool.static_file),
+            };
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                static_count += text
+                    .lines()
+                    .filter(|line| {
+                        let line = line.trim();
+                        !line.is_empty() && !line.starts_with('#')
+                    })
+                    .count();
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "api": {
+                    "host": file_config.api.host,
+                    "port": file_config.api.port,
+                    "auth_mode": file_config.api.auth_mode,
+                    "auth_token_set": !file_config.api.auth_token.is_empty(),
+                    "allow_lan": file_config.api.allow_lan,
+                },
+                "pool": {
+                    "enabled": file_config.pool.enabled,
+                    "mode": file_config.pool.mode,
+                    "size": file_config.pool.size,
+                    "base_socks": file_config.pool.base_socks,
+                    "base_http": file_config.pool.base_http,
+                    "rotation": file_config.pool.rotation,
+                    "static_count": static_count,
+                    "static_file": file_config.pool.static_file,
+                    "paths_count": file_config.pool.paths.len(),
+                    "paths_file": file_config.pool.paths_file,
+                    "driver": driver,
+                },
+                "warnings": warnings,
+            }))
+            .expect("config snapshot serializes")
+        );
+        return ExitCode::SUCCESS;
     }
     let transport_paths = match build_transport_paths(&file_config, config_dir.as_deref()) {
         Ok(paths) => paths,
@@ -331,7 +384,7 @@ async fn main() -> ExitCode {
 
     let accounts_dir = resolve_accounts_dir(&file_config, &cli.data_root, config_dir.as_deref());
     let control = Arc::new(Control::new());
-    let registry: Arc<dyn AccountRegistry> = Arc::new(WarpAccountRegistry::new_runtime(
+    let registry = Arc::new(WarpAccountRegistry::new_runtime(
         accounts_dir.clone(),
         cli.data_root.join("identity"),
         cli.data_root.join("state.json"),
@@ -339,6 +392,7 @@ async fn main() -> ExitCode {
         file_config.accounts.rotate_interval_s as i64,
         control.clone(),
     ));
+    let account_registry: Arc<dyn AccountRegistry> = registry.clone();
     let probe = Arc::new(WarpEndpointProbe::new(accounts_dir)).as_fn();
     let scanner: Arc<dyn ServerScanner> = Arc::new(EndpointScanner::new(
         cli.data_root.join("endpoints.json"),
@@ -349,6 +403,16 @@ async fn main() -> ExitCode {
     ));
     let manager =
         PoolManager::with_state_path(options, driver, Some(cli.data_root.join("state.json")));
+    // Go `startRotate`/`SwapIP`: an automatic account swap must also
+    // re-establish the serving data plane, otherwise lanes keep the previous
+    // identity. Mirrors `swap_ip_common`: a disabled pool is "nothing to
+    // redraw", not an error.
+    let rotate_manager = manager.clone();
+    registry.set_rotate_hook(Arc::new(move || match rotate_manager.rotate(5) {
+        Ok(count) => Ok(count),
+        Err(err) if err.kind == PoolErrorKind::PoolDisabled => Ok(0),
+        Err(err) => Err(err.message),
+    }));
     let lanes = manager.lane_count();
     // Bind and serve the control API immediately: a full static fleet probes
     // hundreds of fronts and must not hold the listener down while it starts.
@@ -444,7 +508,7 @@ async fn main() -> ExitCode {
         control.clone(),
         metrics,
         Services {
-            accounts: Some(registry),
+            accounts: Some(account_registry),
             scanner: Some(scanner),
             proxy_auth_mode: auth_mode,
             api_auth_loopback: api_auth_mode == "loopback",

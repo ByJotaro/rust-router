@@ -310,7 +310,13 @@ impl Gateway {
             cfg.pool_url
                 .as_ref()
                 .filter(|u| !u.trim().is_empty())
-                .map(|url| PoolClient::new(url.clone(), cfg.pool_token.clone()))
+                .map(|url| {
+                    PoolClient::new_with_api(
+                        url.clone(),
+                        cfg.pool_token.clone(),
+                        cfg.pool_api.clone(),
+                    )
+                })
         });
         let router = router.unwrap_or_else(|| {
             let r = Router::new(cfg.clone(), ledger.clone());
@@ -384,11 +390,49 @@ impl Gateway {
             .route("/v1/models", get(models))
             .route("/admin/pool", get(admin_pool))
             .route("/admin/pool/rotate", post(admin_pool_rotate))
+            // Go's GUI rotates the egress proxy; the Rust pool is the same
+            // single shared egress set, so the diagnostic aliases share one
+            // handler and one explicit provider-scoped refusal.
+            .route("/admin/rotate", post(admin_pool_rotate))
+            .route("/admin/proxy/rotate", post(admin_pool_rotate))
             .route("/admin/reload-book", post(admin_reload_book))
-            .route("/admin/bypass", get(admin_bypass_unavailable))
-            .route("/admin/bypass/run", post(admin_bypass_unavailable))
-            .route("/admin/bypass/apply", post(admin_bypass_unavailable))
-            .route("/admin/bypass/reset", post(admin_bypass_unavailable))
+            .route("/admin/status", get(admin_status))
+            .route("/admin/stats", get(admin_stats))
+            .route("/admin/health", get(admin_health))
+            .route("/admin/health/test", post(admin_health_test))
+            .route("/admin/usage", get(admin_usage))
+            .route("/admin/daily", get(admin_daily))
+            .route("/admin/requests", get(admin_requests))
+            .route("/admin/requests/{id}", get(admin_request_detail))
+            .route("/admin/proxies", get(admin_proxies))
+            .route("/admin/config", get(admin_config))
+            .route("/admin/reload", post(admin_reload_unavailable))
+            .route("/admin/modules", get(admin_modules_unavailable))
+            .route(
+                "/admin/modules/{name}/{action}",
+                post(admin_module_action_unavailable),
+            )
+            .route(
+                "/admin/actions/{action}",
+                post(admin_module_action_unavailable),
+            )
+            .route("/admin/deepai/login", post(admin_deepai_unavailable))
+            .route(
+                "/admin/opencode/config-merge",
+                post(admin_opencode_merge_unavailable),
+            )
+            .route(
+                "/admin/proxy/connect",
+                post(admin_proxy_control_unavailable),
+            )
+            .route(
+                "/admin/proxy/disconnect",
+                post(admin_proxy_control_unavailable),
+            )
+            .route("/admin/bypass", get(admin_bypass_state))
+            .route("/admin/bypass/run", post(admin_bypass_run))
+            .route("/admin/bypass/apply", post(admin_bypass_apply))
+            .route("/admin/bypass/reset", post(admin_bypass_reset))
             .route("/healthz", get(|| async { "ok" }))
             .layer(middleware::from_fn(echo_request_id))
             .with_state(self.clone())
@@ -1873,18 +1917,223 @@ fn admin_guard(gw: &Gateway, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
+/// Parsed query string for the admin diagnostics. The gateway takes `Request`
+/// (not a typed extractor) so the admin guard runs before any parameter error
+/// can leak through a default rejection response.
+fn admin_query(req: &Request) -> HashMap<String, String> {
+    let Some(query) = req.uri().query() else {
+        return HashMap::new();
+    };
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (admin_percent_decode(key), admin_percent_decode(value))
+        })
+        .collect()
+}
+
+fn admin_percent_decode(raw: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                match (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push(high * 16 + low);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn admin_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let typ = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    admin_json(
+        status,
+        &json!({
+            "error": {
+                "message": message.into(),
+                "type": typ,
+                "code": code,
+            }
+        }),
+    )
+}
+
+/// Stable structured refusal for a Go subsystem this build does not carry.
+/// `replacement` names the live Rust route that does the work when the Go
+/// handler was relocated rather than dropped.
+fn admin_unavailable(
+    code: &str,
+    message: impl Into<String>,
+    replacement: Option<&str>,
+) -> Response {
+    let mut error = json!({
+        "message": message.into(),
+        "type": "server_error",
+        "code": code,
+    });
+    if let Some(replacement) = replacement {
+        error["replacement"] = json!(replacement);
+    }
+    admin_json(StatusCode::NOT_IMPLEMENTED, &json!({"error": error}))
+}
+
+fn admin_query_u32(
+    params: &HashMap<String, String>,
+    key: &str,
+    default: u32,
+) -> Result<u32, Response> {
+    match params
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        None => Ok(default),
+        Some(raw) => raw.parse().map_err(|_| {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("query parameter {key} must be a non-negative integer"),
+            )
+        }),
+    }
+}
+
+fn admin_store_required(gw: &Gateway) -> Result<(), Response> {
+    if gw.store.is_some() {
+        Ok(())
+    } else {
+        Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "SQLite ledger is not configured; the requested journal has no rows to report",
+        ))
+    }
+}
+
+/// The egress journal stores the pool's raw proxy string, which can carry
+/// userinfo. The admin view strips it on read; the same `redact_url` rule the
+/// request journal uses.
+fn admin_redact_egress(mut data: serde_json::Value) -> serde_json::Value {
+    if let Some(rows) = data.get_mut("rows").and_then(|value| value.as_array_mut()) {
+        for row in rows {
+            if let Some(proxy) = row.get("proxy").and_then(|value| value.as_str()) {
+                let redacted = crate::ledger::redact_url(proxy);
+                row["proxy"] = json!(redacted);
+            }
+        }
+    }
+    data
+}
+
+/// Newest request-journal rows exposed by `/admin/pool`. Go keeps a
+/// 200-entry process ring and returns the newest 40; the Rust journal is the
+/// SQLite request table, so the same bound is a query limit.
+const ADMIN_RECENT_CALLS: u32 = 40;
+
+/// One completed turn as the admin surface exposes it. Credentials never
+/// appear: the journal redacts upstream records on write, and the proxy URL
+/// is passed through the same `redact_url` on read in case a row predates
+/// that rule.
+fn admin_recent_call(row: &rr_store::RequestRow) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "rid": &row.rid,
+        "ts": &row.ts,
+        "model": &row.model,
+        "provider": &row.provider,
+        "status": &row.status,
+        "http_status": row.http_status,
+        "duration_ms": row.duration_ms,
+        "proxy": crate::ledger::redact_url(&row.proxy),
+        "error": &row.error,
+        "prompt_tokens": row.prompt_tokens,
+        "completion_tokens": row.completion_tokens,
+    })
+}
+
+/// Newest completed turns from the process request journal, newest first.
+/// `request_logs` orders by descending id and is bounded by the query limit;
+/// the `take` keeps the response bounded even if a store ignores it. A read
+/// failure is logged and yields an empty tail instead of failing the whole
+/// diagnostic endpoint.
+fn admin_recent_calls(gw: &Gateway) -> Vec<serde_json::Value> {
+    let Some(store) = &gw.store else {
+        return Vec::new();
+    };
+    match store.request_logs(ADMIN_RECENT_CALLS) {
+        Ok(rows) => rows
+            .iter()
+            .take(ADMIN_RECENT_CALLS as usize)
+            .map(admin_recent_call)
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "admin pool: request journal read failed");
+            Vec::new()
+        }
+    }
+}
+
 async fn admin_pool(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
+    let recent_calls = admin_recent_calls(&gw);
     let Some(pool) = &gw.pool else {
+        let (configured, total) = {
+            let state = gw
+                .pool_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.configured, state.view.total)
+        };
+        let detail = if configured {
+            format!("no live pool API: {total} static lane(s) configured")
+        } else {
+            "pool is not configured".to_string()
+        };
         return admin_json(
             StatusCode::OK,
-            &json!({"pool": null, "recent_calls": [], "detail": "pool is not configured"}),
+            &json!({"pool": null, "recent_calls": recent_calls, "detail": detail}),
         );
     };
     match pool.status_json().await {
-        Ok(value) => admin_json(StatusCode::OK, &json!({"pool": value, "recent_calls": []})),
+        Ok(value) => admin_json(
+            StatusCode::OK,
+            &json!({"pool": value, "recent_calls": recent_calls}),
+        ),
         Err(err) => error_response(&GatewayError::Upstream {
             status: 502,
             message: err,
@@ -1899,11 +2148,10 @@ async fn admin_pool_rotate(State(gw): State<Arc<Gateway>>, req: Request) -> Resp
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
-    let provider = req
-        .uri()
-        .query()
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("provider=")))
-        .unwrap_or("")
+    let provider = admin_query(&req)
+        .remove("provider")
+        .unwrap_or_default()
+        .trim()
         .to_string();
     if !provider.is_empty() {
         return admin_json(
@@ -1938,35 +2186,535 @@ async fn admin_pool_rotate(State(gw): State<Arc<Gateway>>, req: Request) -> Resp
     )
 }
 
+impl Gateway {
+    /// Live refresh of the egress pool state behind `POST /admin/reload-book`.
+    ///
+    /// Go's endpoint re-reads a file-backed egress book into the live CLI
+    /// transport. This build has no such file: wrouter owns the live lanes
+    /// and the gateway only holds their cached panel view. The refresh
+    /// therefore reads the current v2 pool snapshot, updates that view, and
+    /// reports the pool's own up-lane count. It is read-only on the pool
+    /// (snapshot, not rotate/redraw), so in-flight turns keep their leases.
+    pub async fn refresh_live_pool(&self) -> Result<usize, String> {
+        let Some(pool) = &self.pool else {
+            return Err("no pool configured".into());
+        };
+        match pool.snapshot().await {
+            Ok(out) => {
+                let up = out.view.up;
+                if let Some(store) = &self.store {
+                    let lanes: Vec<rr_common::Lane> = out
+                        .view
+                        .lanes
+                        .iter()
+                        .map(crate::ui_api::lane_view_to_common)
+                        .collect();
+                    store.replace_lanes(&lanes, 0);
+                }
+                let mut state = self
+                    .pool_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.view = out.view;
+                state.warning = out.warning;
+                state.configured = true;
+                Ok(up)
+            }
+            Err(err) => {
+                let mut state = self
+                    .pool_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.warning = Some(format!("pool refresh failed: {err}"));
+                state.configured = true;
+                Err(err)
+            }
+        }
+    }
+}
+
 async fn admin_reload_book(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
-    // The Rust daemon does not hold a file-backed lane book: wrouter owns the
-    // live lanes behind `/api/v1/pool`. Reload is a pool redraw, not a file
-    // re-read, so report honestly instead of pretending lanes were reloaded.
+    if gw.pool.is_none() {
+        let (configured, total) = {
+            let state = gw
+                .pool_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.configured, state.view.total)
+        };
+        // A static lane list is configuration, not a live pool: there is no
+        // endpoint to re-read or probe, and claiming a successful reload (or
+        // a 502 for a deliberately static setup) would be dishonest.
+        let detail = if configured {
+            format!("no live pool API: {total} static lane(s) configured; liveness is not probed")
+        } else {
+            "no pool configured".to_string()
+        };
+        return admin_json(
+            StatusCode::OK,
+            &json!({"reloaded": false, "lanes": null, "detail": detail}),
+        );
+    }
+    match gw.refresh_live_pool().await {
+        Ok(lanes) => admin_json(StatusCode::OK, &json!({"reloaded": true, "lanes": lanes})),
+        Err(err) => error_response(&GatewayError::Upstream {
+            status: 502,
+            message: format!("pool refresh failed: {err}"),
+            retry_after: None,
+            attempts: 0,
+            retry_ms: 0,
+        }),
+    }
+}
+
+/// Go GUI `Status`: the same secret-free daemon summary the panel snapshot
+/// carries, without the rest of the snapshot.
+async fn admin_status(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_json(StatusCode::OK, &json!(gw.status()))
+}
+
+/// Go GUI stats: persisted totals plus the in-process 5-minute window.
+async fn admin_stats(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_json(StatusCode::OK, &json!(gw.gateway_stats()))
+}
+
+/// Liveness plus the honest module answer. The Go build serves this from the
+/// module SDK listener (`GET /health`); the Rust gateway has no hub/module
+/// server, so the module half is reported as unavailable instead of zeroed.
+async fn admin_health(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let status = gw.status();
     admin_json(
         StatusCode::OK,
         &json!({
-            "reloaded": false,
-            "lanes": null,
-            "detail": "no file-backed live book in rust-router; use POST /api/v1/pool/redraw on wrouter"
+            "ok": true,
+            "daemon": status.daemon,
+            "version": status.version,
+            "uptime_s": status.uptime_s,
+            "gateway": status.gateway,
+            "config": status.config,
+            "admin_configured": status.admin_configured,
+            "hub": {
+                "configured": status.hub_configured,
+                "online": status.hub_online,
+            },
+            "pool": status.pool,
+            "module_api": {
+                "available": false,
+                "detail": "the Go module SDK (/health, /actions/{name}) is not ported; no hub registration or action mux runs in this process",
+            },
         }),
     )
 }
 
-async fn admin_bypass_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+/// Go GUI `HealthCheck(provider)`: a bounded live `GET /models` per provider,
+/// served by the same cached implementation as the panel action. An empty
+/// provider list is a successful empty sweep, not a fake healthy claim.
+async fn admin_health_test(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
+    let provider = admin_query(&req).remove("provider").unwrap_or_default();
+    let result = gw
+        .run_action(ui_api::UiAction::Healthcheck { provider })
+        .await;
+    if result.ok {
+        return admin_json(StatusCode::OK, &result.data);
+    }
+    let message = result.message;
+    if message.contains("unknown provider") {
+        admin_error(StatusCode::NOT_FOUND, "not_found", message)
+    } else {
+        admin_error(StatusCode::BAD_GATEWAY, "healthcheck_failed", message)
+    }
+}
+
+/// Go GUI `UsageAnalytics`: the SQLite aggregate over 90 or 365 days. The
+/// narrower window is deliberate: those are the two rollups the store
+/// implementation computes.
+async fn admin_usage(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let mut days = match admin_query_u32(&admin_query(&req), "days", 90) {
+        Ok(days) => days,
+        Err(response) => return response,
+    };
+    if days == 0 {
+        days = 90;
+    }
+    if days != 90 && days != 365 {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "bad_days",
+            "days must be 90 or 365; the Go 1..730 window is not implemented by this store",
+        );
+    }
+    if let Err(response) = admin_store_required(&gw) {
+        return response;
+    }
+    let result = gw
+        .run_action(ui_api::UiAction::UsageAnalytics { days })
+        .await;
+    if result.ok {
+        admin_json(StatusCode::OK, &result.data)
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "usage_query_failed",
+            result.message,
+        )
+    }
+}
+
+/// Go GUI `DailyUsage`: the per-day rollup over an arbitrary 1..730 window
+/// (the action clamps it).
+async fn admin_daily(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let days = match admin_query_u32(&admin_query(&req), "days", 90) {
+        Ok(days) => days,
+        Err(response) => return response,
+    };
+    if let Err(response) = admin_store_required(&gw) {
+        return response;
+    }
+    let result = gw.run_action(ui_api::UiAction::DailyUsage { days }).await;
+    if result.ok {
+        admin_json(StatusCode::OK, &result.data)
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "daily_query_failed",
+            result.message,
+        )
+    }
+}
+
+/// Go GUI `Logs`/`LogsByQuery`: the request journal, newest first. `q` and
+/// `query` are accepted for the two Go spellings.
+async fn admin_requests(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let params = admin_query(&req);
+    let limit = match admin_query_u32(&params, "limit", 100) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let offset = match admin_query_u32(&params, "offset", 0) {
+        Ok(offset) => offset,
+        Err(response) => return response,
+    };
+    if let Err(response) = admin_store_required(&gw) {
+        return response;
+    }
+    let result = gw
+        .run_action(ui_api::UiAction::QueryRequests {
+            limit,
+            offset,
+            model: params.get("model").cloned().unwrap_or_default(),
+            status: params.get("status").cloned().unwrap_or_default(),
+            since: params.get("since").cloned().unwrap_or_default(),
+            q: params
+                .get("q")
+                .or_else(|| params.get("query"))
+                .cloned()
+                .unwrap_or_default(),
+        })
+        .await;
+    if result.ok {
+        admin_json(StatusCode::OK, &result.data)
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "request_query_failed",
+            result.message,
+        )
+    }
+}
+
+/// Go GUI `LogByID`: one full journal row for the inspector.
+async fn admin_request_detail(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let raw = req
+        .uri()
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let id: i64 = match raw.parse() {
+        Ok(id) if id > 0 => id,
+        _ => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "request id must be a positive integer",
+            )
+        }
+    };
+    if let Err(response) = admin_store_required(&gw) {
+        return response;
+    }
+    let result = gw.run_action(ui_api::UiAction::RequestDetail { id }).await;
+    let ui_api::ActionResult {
+        ok, message, data, ..
+    } = result;
+    if ok {
+        let row = data.get("row").unwrap_or(&data);
+        admin_json(StatusCode::OK, row)
+    } else if message.contains("not found") {
+        admin_error(StatusCode::NOT_FOUND, "not_found", message)
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "request_detail_failed",
+            message,
+        )
+    }
+}
+
+/// Go GUI `ProxiesLogs`: normalized egress events, newest first.
+async fn admin_proxies(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let params = admin_query(&req);
+    let limit = match admin_query_u32(&params, "limit", 100) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    if let Err(response) = admin_store_required(&gw) {
+        return response;
+    }
+    let result = gw
+        .run_action(ui_api::UiAction::QueryEgress {
+            limit,
+            since: params.get("since").cloned().unwrap_or_default(),
+        })
+        .await;
+    if result.ok {
+        admin_json(StatusCode::OK, &admin_redact_egress(result.data))
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "egress_query_failed",
+            result.message,
+        )
+    }
+}
+
+/// Go GUI `GetConfig`: the redacted YAML of the file the daemon started
+/// from. No built-in defaults are presented as a file.
+async fn admin_config(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let result = gw.run_action(ui_api::UiAction::ConfigGet).await;
+    if result.ok {
+        admin_json(StatusCode::OK, &result.data)
+    } else {
+        admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            result.message,
+        )
+    }
+}
+
+/// Go GUI `ReloadConfig` is truthful in the Go build: globals need a restart.
+/// The Rust gateway keeps that contract and says exactly what is and is not
+/// hot-reloadable.
+async fn admin_reload_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_unavailable(
+        "config_reload_unavailable",
+        "global config hot-reload is not implemented: provider/model edits apply live, but listen, auth and data-root changes require a daemon restart; GET /admin/config reports the redacted file when the daemon was started from one",
+        None,
+    )
+}
+
+/// Go module SDK `GET /health` and the GUI Modules panel have no Rust
+/// replacement: no hub registration, action mux or module lifecycle exists.
+async fn admin_modules_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_unavailable(
+        "module_api_unavailable",
+        "the Go module SDK is not ported: arouter has no hub registration, /actions mux, or modules start/stop/auto control; no module state is reported",
+        None,
+    )
+}
+
+async fn admin_module_action_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    let path = req.uri().path().trim_start_matches('/').to_string();
+    admin_unavailable(
+        "module_api_unavailable",
+        format!(
+            "{path} is unavailable: the Go module SDK/action mux is not ported; the gateway serves OpenAI-compatible traffic and its own /admin diagnostics only"
+        ),
+        None,
+    )
+}
+
+/// Go GUI `DeepAILogin` mints a provider key through a browser/social login.
+/// No browser session or credential store exists here, so nothing is minted.
+async fn admin_deepai_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_unavailable(
+        "deepai_login_unavailable",
+        "DeepAI social login is not ported: the Go GUI opened a browser session and minted provider keys; the Rust gateway has no browser/credential path and will not fake one. Configure the provider key through the panel/action surface",
+        Some("POST /api/v1/ui/actions (upsert_provider / add_provider_keys)"),
+    )
+}
+
+/// Go GUI `OpenCodeConfigMerge` rewrites an external agent's config file.
+/// The gateway writes only its own config and data root.
+async fn admin_opencode_merge_unavailable(
+    State(gw): State<Arc<Gateway>>,
+    req: Request,
+) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_unavailable(
+        "opencode_config_merge_unavailable",
+        "OpenCode config merge is not ported: the Go GUI rewrote an external agent's config file; the Rust gateway does not modify files outside its own config/data root",
+        None,
+    )
+}
+
+/// Go GUI `ProxyConnect`/`ProxyDisconnect` control the embedded WARP engine.
+/// In the Rust stack the wrouter daemon owns that control plane, so the
+/// gateway points at the live replacement instead of pretending to connect.
+async fn admin_proxy_control_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_unavailable(
+        "proxy_control_external",
+        "the gateway does not own the WARP engine: proxy connect/disconnect is a wrouter control-plane action, not a gateway action",
+        Some("wrouter POST /api/v1/connect or /api/v1/disconnect"),
+    )
+}
+
+/// Manual emergency bypass: read the current sweep state (catalog, active
+/// identity, lanes and verdict rows).
+async fn admin_bypass_state(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_action_response(gw.bypass_state_action())
+}
+
+/// Start one manual bypass sweep. The body carries the run options; the
+/// response is the initial running state, poll `/admin/bypass` for rows.
+async fn admin_bypass_run(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Body {
+        fresh: u32,
+        model: String,
+        all_params: bool,
+        base_only: bool,
+        current_only: bool,
+    }
+    let body = match to_bytes(req.into_body(), 1 << 20).await {
+        Ok(body) => body,
+        Err(_) => return admin_bad_request("bypass run body is too large"),
+    };
+    let body: Body = if body.is_empty() {
+        Body::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(err) => return admin_bad_request(&format!("invalid bypass run body: {err}")),
+        }
+    };
+    admin_action_response(
+        gw.bypass_run_options_action(crate::bypass_sweep::BypassOptions {
+            fresh: body.fresh,
+            model: body.model,
+            all_params: body.all_params,
+            base_only: body.base_only,
+            current_only: body.current_only,
+        }),
+    )
+}
+
+/// Adopt one tested variant (`id` = the row's `variant`).
+async fn admin_bypass_apply(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Body {
+        id: String,
+    }
+    let body = match to_bytes(req.into_body(), 1 << 20).await {
+        Ok(body) => body,
+        Err(_) => return admin_bad_request("bypass apply body is too large"),
+    };
+    let body: Body = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(err) => return admin_bad_request(&format!("invalid bypass apply body: {err}")),
+    };
+    if body.id.trim().is_empty() {
+        return admin_bad_request("bypass apply needs a variant id");
+    }
+    admin_action_response(gw.bypass_apply_action(body.id.trim()))
+}
+
+/// Drop the persisted override and return to the built-in gate identity.
+async fn admin_bypass_reset(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_action_response(gw.bypass_reset_action())
+}
+
+fn admin_action_response(result: crate::ui_api::ActionResult) -> Response {
+    let status = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    admin_json(status, &json!(result))
+}
+
+fn admin_bad_request(message: &str) -> Response {
     admin_json(
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::BAD_REQUEST,
         &json!({
-            "error": {
-                "message": "manual bypass enumeration is not implemented in rust-router; it needs the captured CLI template, UA/param permutations and a validating sweep",
-                "type": "server_error",
-                "code": "not_implemented"
-            }
+            "ok": false,
+            "error": {"message": message, "type": "invalid_request_error", "code": "bad_request"}
         }),
     )
 }
@@ -2064,5 +2812,39 @@ mod tests {
             read_body(small).await,
             BodyRead::Body(bytes) if bytes.len() == 1024
         ));
+    }
+
+    #[test]
+    fn admin_recent_call_redacts_proxy_credentials_and_keeps_contract_fields() {
+        let row = rr_store::RequestRow {
+            id: 7,
+            ts: "2026-12-11T10:00:00Z".into(),
+            rid: "rid-7".into(),
+            model: "journal-model".into(),
+            provider: "journal-provider".into(),
+            status: "error".into(),
+            http_status: 429,
+            duration_ms: 12,
+            proxy: "http://user:pass@127.0.0.1:8080?token=sk-live-secret".into(),
+            error: "free usage limit".into(),
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            ..Default::default()
+        };
+        let value = admin_recent_call(&row);
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["rid"], "rid-7");
+        assert_eq!(value["ts"], "2026-12-11T10:00:00Z");
+        assert_eq!(value["model"], "journal-model");
+        assert_eq!(value["provider"], "journal-provider");
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["http_status"], 429);
+        assert_eq!(value["duration_ms"], 12);
+        assert_eq!(value["prompt_tokens"], 3);
+        assert_eq!(value["completion_tokens"], 4);
+        let proxy = value["proxy"].as_str().unwrap();
+        assert!(proxy.contains("[redacted]"), "{proxy}");
+        assert!(!proxy.contains("pass"), "{proxy}");
+        assert!(!value.to_string().contains("sk-live-secret"));
     }
 }

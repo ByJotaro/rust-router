@@ -540,10 +540,18 @@ async fn admin_routes_require_admin_and_report_pool_honestly() {
     assert_eq!(rotate["rotated"], false);
     let _ = headers;
 
+    // Bypass is implemented; this stand has no gate provider, so a run is
+    // rejected synchronously instead of starting a dead background job.
     let (status, body) = post_path(s.gateway, "/admin/bypass/run", json!({})).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let doc: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(doc["error"]["code"], "not_implemented");
+    assert!(
+        doc["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no gate provider"),
+        "{doc}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

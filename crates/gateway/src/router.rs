@@ -30,6 +30,10 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
+use crate::bypass::{
+    rename_schema_props, rename_tool_call_args, rewrap_sse_tool_args, BypassKit, BypassStore,
+};
+use crate::bypass_sweep::BypassRuntime;
 use crate::error::GatewayError;
 use crate::ledger::{redact_upstream, Ledger, UpstreamRecord};
 use crate::pool_client::{PoolClient, PoolLane};
@@ -42,6 +46,11 @@ const DEFAULT_ATTEMPTS: u32 = 4;
 /// so four attempts miss a serving group in about a third of turns. Twelve
 /// redraw+retry rounds cost a few seconds and cover the group space.
 const GATE_ATTEMPTS_DEFAULT: u32 = 12;
+/// The live CLI transport never derives this path from `base_url`: the gate
+/// admits only `/inference/openai/v1/chat/completions`. A Go config whose
+/// base is `https://opencode.ai/inference/v1` must not turn into
+/// `/inference/v1/chat/completions`.
+const GATE_CHAT_PATH: &str = "/inference/openai/v1/chat/completions";
 const MAX_REDIRECTS: u32 = 3;
 /// Fallback chains are operator data, so keep a hard depth and a seen set:
 /// two models that fall back to each other must terminate instead of
@@ -121,6 +130,10 @@ pub struct Config {
     /// Bearer token for the pool control API.
     #[serde(default)]
     pub pool_token: Option<String>,
+    /// Pool wire version: `v1` (default) or `v2` TTL leases. Mirrors the Go
+    /// provider `transport.pool_api`; unknown values stay on v1.
+    #[serde(default)]
+    pub pool_api: String,
     /// Static lane entries, used only when `pool_url` is absent.
     #[serde(default)]
     pub pool_static: Vec<String>,
@@ -149,6 +162,10 @@ pub struct Config {
     /// `X-AiRouter-*` response headers (Go default: enabled).
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Warnings produced while importing a Go config (unknown or unimplemented
+    /// keys). Exposed on the UI status frame so a silent key drop is visible.
+    #[serde(default)]
+    pub config_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -169,6 +186,7 @@ impl Default for Config {
             ledger: String::new(),
             pool_url: None,
             pool_token: None,
+            pool_api: String::new(),
             pool_static: Vec::new(),
             model_aliases: default_model_aliases(),
             retired_models: default_retired_models(),
@@ -176,6 +194,7 @@ impl Default for Config {
             resilience: ResilienceConfig::default(),
             routing: RoutingConfig::default(),
             telemetry: TelemetryConfig::default(),
+            config_warnings: Vec::new(),
         }
     }
 }
@@ -358,6 +377,7 @@ impl Config {
             ledger: String::new(),
             pool_url: None,
             pool_token: None,
+            pool_api: String::new(),
             prices: Default::default(),
             pool_static: Vec::new(),
             model_aliases: default_model_aliases(),
@@ -366,6 +386,7 @@ impl Config {
             resilience: ResilienceConfig::default(),
             routing: RoutingConfig::default(),
             telemetry: TelemetryConfig::default(),
+            config_warnings: Vec::new(),
         }
     }
 
@@ -448,6 +469,21 @@ pub struct ProviderConfig {
     /// Models this provider must never serve, even if `models` is a wildcard.
     #[serde(default)]
     pub disabled_models: Vec<String>,
+    /// Go `model_map`: the id this fallback provider publishes for a pinned
+    /// model id it does not share. Used only when this provider is named in a
+    /// primary's `fallbacks` list.
+    #[serde(default)]
+    pub model_map: BTreeMap<String, String>,
+    /// Go `fallbacks`: provider names to try, in order, when this provider's
+    /// pinned turn fails with a retryable verdict. The target id comes from
+    /// the fallback provider's `model_map`.
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+    /// Go `key_proxies`: key hash -> egress proxy. Preserved verbatim for a
+    /// Go config round-trip; the Rust gate path leases its egress from the
+    /// pool instead, and direct providers carry one static proxy.
+    #[serde(default)]
+    pub key_proxies: BTreeMap<String, String>,
     /// Per-model reasoning effort enforced as a floor (Go `model_reasoning`).
     #[serde(default)]
     pub model_reasoning: BTreeMap<String, String>,
@@ -538,6 +574,10 @@ impl UpstreamResponse {
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
+/// `(conversation, proxy, public IP)` -> `(session id, expiry ms)`.
+type GateSessionKey = (String, String, String);
+type GateSessionPin = (String, i64);
+
 pub struct Router {
     cfg: Config,
     /// Live provider list. Starts as the config list (or the persisted panel
@@ -558,6 +598,10 @@ pub struct Router {
     /// Gate clients keyed by provider name. Built lazily for `transport: gate`
     /// providers; tests may inject a plain-TCP client with [`Router::with_gate_client`].
     gate_clients: Mutex<HashMap<String, Arc<rr_gate::GateClient>>>,
+    /// Synthetic gate sessions pinned per `(conversation, proxy, public IP)`.
+    /// Re-minting for every attempt forces a cold prompt prefill and spends a
+    /// fresh identity on a lane that already admitted the conversation.
+    gate_sessions: Mutex<HashMap<GateSessionKey, GateSessionPin>>,
     /// In-flight gate turns per pool lane. A refused lane leaves the pick set
     /// at once but is only redrawn after its last stream ends: redrawing on
     /// arrival would cut other turns that already own that egress.
@@ -571,6 +615,11 @@ pub struct Router {
     breaker_policy: rr_control::BreakerConfig,
     /// Monotonic tick for `round-robin` and the weighted/p2c tie-break.
     routing_tick: AtomicU64,
+    /// Persisted manual bypass identity (UA / tool-kit rename) shared by the
+    /// live gate path and the panel.
+    pub(crate) bypass: BypassStore,
+    /// One background sweep slot per router.
+    pub(crate) bypass_runtime: BypassRuntime,
 }
 
 /// One round of candidate resolution: the primary model first, then each
@@ -622,42 +671,6 @@ impl LaneUseGuard {
                     },
                 );
             }
-        }
-    }
-
-    /// Async form used on retry paths: waits for the redraw so the next
-    /// acquire cannot race the repair. `Drop` stays the fallback for early
-    /// returns and for streamed bodies, where awaiting is impossible.
-    async fn finish(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        let redraw = {
-            let mut lanes = self
-                .tracker
-                .lanes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(activity) = lanes.get_mut(&self.lane_id) else {
-                return;
-            };
-            activity.active = activity.active.saturating_sub(1);
-            if activity.active == 0 && activity.redraw_pending {
-                lanes.remove(&self.lane_id);
-                true
-            } else {
-                false
-            }
-        };
-        if !redraw {
-            return;
-        }
-        let Some(pool) = self.pool.clone() else {
-            return;
-        };
-        for error in pool.repair_lane(&self.lane_id).await {
-            tracing::warn!(error = %error, lane = %self.lane_id, "deferred lane redraw failed");
         }
     }
 }
@@ -976,6 +989,7 @@ impl Router {
         // earlier run replace the mock provider table.
         let overlay_path = (!cfg.mock && !cfg.data_root.trim().is_empty())
             .then(|| std::path::Path::new(cfg.data_root.trim()).join("providers.yaml"));
+        let bypass = BypassStore::new(cfg.data_root.trim());
         let mut overlay_warning = None;
         let mut providers = cfg.providers.clone();
         if let Some(path) = &overlay_path {
@@ -1009,11 +1023,14 @@ impl Router {
             runtimes: Mutex::new(HashMap::new()),
             pool: None,
             gate_clients: Mutex::new(HashMap::new()),
+            gate_sessions: Mutex::new(HashMap::new()),
             lane_activity: Arc::new(LaneTracker::default()),
             breakers: Mutex::new(HashMap::new()),
             lockout,
             breaker_policy,
             routing_tick: AtomicU64::new(1),
+            bypass,
+            bypass_runtime: BypassRuntime::default(),
         }
     }
 
@@ -1115,6 +1132,51 @@ impl Router {
         }
     }
 
+    /// A session id pinned to `(conversation, proxy, public IP)` for 45 min.
+    /// `Retry-After` on the gate is a day window, but a pinned id is what
+    /// keeps prompt-cache affinity; it is retired only on a day-scale
+    /// refusal for this exact pair.
+    fn gate_session(&self, conversation: &str, proxy: &Option<String>, public_ip: &str) -> String {
+        const TTL_MS: i64 = 45 * 60 * 1000;
+        let now = unix_ms();
+        let key = (
+            conversation.to_string(),
+            proxy.clone().unwrap_or_default(),
+            public_ip.to_string(),
+        );
+        let mut pins = self
+            .gate_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((session, expires)) = pins.get(&key) {
+            if *expires > now {
+                return session.clone();
+            }
+        }
+        if pins.len() > 512 {
+            pins.retain(|_, (_, expires)| *expires > now);
+        }
+        let seed = format!(
+            "opencode|{conversation}|{}|{public_ip}",
+            proxy.as_deref().unwrap_or("direct")
+        );
+        let session = rr_gate::mint_session(&seed, now);
+        pins.insert(key, (session.clone(), now.saturating_add(TTL_MS)));
+        session
+    }
+
+    fn retire_gate_session(&self, conversation: &str, proxy: &Option<String>, public_ip: &str) {
+        let key = (
+            conversation.to_string(),
+            proxy.clone().unwrap_or_default(),
+            public_ip.to_string(),
+        );
+        self.gate_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+    }
+
     /// Count a gate turn on `lane_id`. The guard performs any redraw the
     /// request asks for only after every turn on that lane has ended.
     fn lane_use(&self, lane_id: &str) -> LaneUseGuard {
@@ -1134,7 +1196,18 @@ impl Router {
         }
     }
 
-    fn providers_snapshot(&self) -> Vec<ProviderConfig> {
+    /// Whether a gate turn currently owns `lane_id`. A fresh redraw while a
+    /// stream is live would reset that answer.
+    pub(crate) fn lane_busy(&self, lane_id: &str) -> bool {
+        self.lane_activity
+            .lanes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(lane_id)
+            .is_some_and(|activity| activity.active > 0)
+    }
+
+    pub(crate) fn providers_snapshot(&self) -> Vec<ProviderConfig> {
         self.providers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1372,7 +1445,10 @@ impl Router {
         self
     }
 
-    fn gate_client(&self, provider: &ProviderConfig) -> Result<Arc<rr_gate::GateClient>, String> {
+    pub(crate) fn gate_client(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<Arc<rr_gate::GateClient>, String> {
         if let Some(client) = self
             .gate_clients
             .lock()
@@ -1655,6 +1731,42 @@ impl Router {
         out
     }
 
+    /// Go provider-name fallback for a pinned turn: the first named provider
+    /// that maps the pinned id through `model_map` (or publishes the same id)
+    /// and allows it. Only retryable verdicts qualify, exactly like Go's
+    /// `fallbackTarget`.
+    fn provider_fallback(
+        &self,
+        failed: &ProviderConfig,
+        model: &str,
+        err: Option<&GatewayError>,
+    ) -> Option<(ProviderConfig, String)> {
+        if !fallback_worthy(err) || failed.fallbacks.is_empty() {
+            return None;
+        }
+        let providers = self.providers_snapshot();
+        for name in &failed.fallbacks {
+            let Some(fb) = providers
+                .iter()
+                .find(|p| p.name == *name && p.name != failed.name)
+            else {
+                continue;
+            };
+            let target = fb
+                .model_map
+                .get(model)
+                .cloned()
+                .or_else(|| fb.allows(model).then(|| model.to_string()));
+            let Some(target) = target else {
+                continue;
+            };
+            if fb.allows(&target) {
+                return Some((fb.clone(), target));
+            }
+        }
+        None
+    }
+
     pub async fn call(
         &self,
         id: &str,
@@ -1676,6 +1788,10 @@ impl Router {
             });
         }
         let started = Instant::now();
+        // Prompt-cache affinity: the first system/user pair is stable while
+        // the conversation grows, so it names the conversation without
+        // depending on the per-request id.
+        let gate_conversation = gate_conversation_key(&body, requested_model);
         let mut attempts = 0u32;
         let mut last_err: Option<GatewayError> = None;
         let mut plans: VecDeque<CallPlan> = VecDeque::new();
@@ -1758,6 +1874,16 @@ impl Router {
                         ok: false,
                     });
                     let mut upstream_body = upstream_body.clone();
+                    // Only the gated opencode lane carries the manual identity
+                    // rename. Direct providers stay byte-identical.
+                    let bypass_kit = provider.uses_gate().then(|| self.bypass.kit());
+                    if let Some(kit) = bypass_kit.as_ref() {
+                        if let std::borrow::Cow::Owned(bytes) =
+                            rename_schema_props(&upstream_body, kit)
+                        {
+                            upstream_body = Bytes::from(bytes);
+                        }
+                    }
                     if responses_lane {
                         match rr_responses::chat_request_to_responses(&upstream_body) {
                             Ok(value) => {
@@ -1803,11 +1929,25 @@ impl Router {
                             Some("http") => 80,
                             _ => 443,
                         });
-                        let path = uri
-                            .path_and_query()
-                            .map(|p| p.as_str())
-                            .unwrap_or("/")
-                            .to_string();
+                        let force_gate_path = provider.uses_gate() && !responses_lane;
+                        let path = if force_gate_path {
+                            GATE_CHAT_PATH.to_string()
+                        } else {
+                            uri.path_and_query()
+                                .map(|p| p.as_str())
+                                .unwrap_or("/")
+                                .to_string()
+                        };
+                        let request_url = if force_gate_path {
+                            format!(
+                                "{}://{}{}",
+                                uri.scheme_str().unwrap_or("https"),
+                                uri.authority().map(|a| a.as_str()).unwrap_or(""),
+                                path
+                            )
+                        } else {
+                            url.clone()
+                        };
                         let client = match self.gate_client(&provider) {
                             Ok(client) => client,
                             Err(e) => {
@@ -1827,15 +1967,24 @@ impl Router {
                                     Some(proxy)
                                 }
                                 Err(e) => {
-                                    last_err = Some(GatewayError::Upstream {
-                                        status: 503,
-                                        message: format!(
-                                            "no usable egress: pool acquire failed: {e}"
-                                        ),
-                                        retry_after: None,
-                                        attempts,
-                                        retry_ms: started.elapsed().as_millis() as u64,
-                                    });
+                                    // A refusal already recorded upstream is the
+                                    // turn's real verdict. Replacing it with a
+                                    // synthetic 503 here made a walled sweep look
+                                    // like a router bug and hid the gate's 429
+                                    // (measured by the exhausted-lanes judge).
+                                    // Only a first-attempt acquire failure is an
+                                    // egress verdict of its own.
+                                    if last_err.is_none() {
+                                        last_err = Some(GatewayError::Upstream {
+                                            status: 503,
+                                            message: format!(
+                                                "no usable egress: pool acquire failed: {e}"
+                                            ),
+                                            retry_after: None,
+                                            attempts,
+                                            retry_ms: started.elapsed().as_millis() as u64,
+                                        });
+                                    }
                                     break;
                                 }
                             }
@@ -1858,14 +2007,26 @@ impl Router {
                         } else {
                             canonical_gate_body(&upstream_body, true)
                         };
-                        let gate_headers =
-                            gate_headers(&host, &gate_seed(&proxy, attempt), gate_body.len());
+                        let gate_ua = self.bypass.active_ua();
+                        let public_ip = lease
+                            .as_ref()
+                            .map(|lane| lane.public_ip.clone())
+                            .unwrap_or_default();
+                        let gate_session =
+                            self.gate_session(&gate_conversation, &proxy, &public_ip);
+                        let gate_headers = gate_headers(
+                            &host,
+                            &gate_seed(&proxy, attempt),
+                            gate_body.len(),
+                            &gate_ua,
+                            Some(&gate_session),
+                        );
                         let wait_ms = acquire_started
                             .map(|at| at.elapsed().as_millis() as i64)
                             .unwrap_or(0);
                         let mut record = UpstreamRecord {
                             provider: provider.name.clone(),
-                            url: url.clone(),
+                            url: request_url.clone(),
                             model: plan_model.clone(),
                             attempt,
                             headers: gate_headers
@@ -1888,7 +2049,7 @@ impl Router {
 
                         let shape_ok = rr_gate::gated_shape_complete(&gate_body, true);
                         let request = rr_gate::GateRequest::new(
-                            proxy,
+                            proxy.clone(),
                             host,
                             port,
                             "POST",
@@ -1923,7 +2084,7 @@ impl Router {
                                     resp.headers.get("retry-after").map(str::to_string);
                                 let mut body = resp.body;
                                 if (200..300).contains(&status) {
-                                    let payload = if stream {
+                                    let mut payload = if stream {
                                         let guard = lease.take().map(|lane| {
                                             LeaseGuard::new(
                                                 self.pool.clone().expect("lease without pool"),
@@ -2003,11 +2164,55 @@ impl Router {
                                             // for a non-stream OpenAI client instead of
                                             // handing `text/event-stream` to code that
                                             // asked for one JSON object.
-                                            raw = sse_to_completion(&raw, &plan_model);
+                                            raw = match sse_to_completion(&raw, &plan_model) {
+                                                Ok(bytes) => bytes,
+                                                Err(err) => {
+                                                    Self::record_key_health(
+                                                        &provider.name,
+                                                        key.map(String::as_str),
+                                                        0,
+                                                        None,
+                                                    );
+                                                    self.record_provider(
+                                                        &provider.name,
+                                                        false,
+                                                        provider_started.elapsed(),
+                                                    );
+                                                    return Err(GatewayError::Transport(err));
+                                                }
+                                            };
                                             content_type = "application/json".to_string();
                                         }
                                         UpstreamBody::Bytes(raw)
                                     };
+                                    // Reverse-rename wire argument keys back to
+                                    // the client's names. Chat gate responses only;
+                                    // Responses payloads are converted first below.
+                                    if let Some(kit) = bypass_kit.as_ref() {
+                                        if !responses_lane && !kit.reverse.is_empty() {
+                                            payload = match payload {
+                                                UpstreamBody::Stream(stream) => {
+                                                    UpstreamBody::Stream(rewrap_sse_tool_args(
+                                                        stream,
+                                                        &kit.reverse,
+                                                    ))
+                                                }
+                                                UpstreamBody::Bytes(bytes) => {
+                                                    match rename_tool_call_args(
+                                                        &bytes,
+                                                        &kit.reverse,
+                                                    ) {
+                                                        std::borrow::Cow::Owned(bytes) => {
+                                                            UpstreamBody::Bytes(Bytes::from(bytes))
+                                                        }
+                                                        std::borrow::Cow::Borrowed(_) => {
+                                                            UpstreamBody::Bytes(bytes)
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                        }
+                                    }
                                     Self::record_key_health(
                                         &provider.name,
                                         key.map(String::as_str),
@@ -2028,7 +2233,7 @@ impl Router {
                                         &primary_model,
                                     );
                                     if responses_lane {
-                                        return Ok(finish_responses_attempt(
+                                        let mut response = finish_responses_attempt(
                                             provider.name.clone(),
                                             plan_model.clone(),
                                             status,
@@ -2038,7 +2243,11 @@ impl Router {
                                             payload,
                                             stream,
                                         )
-                                        .await);
+                                        .await;
+                                        if let Some(kit) = bypass_kit.as_ref() {
+                                            response = rewrite_gate_response(response, kit);
+                                        }
+                                        return Ok(response);
                                     }
                                     if provider.uses_gate()
                                         && !stream
@@ -2071,6 +2280,7 @@ impl Router {
                                 let classified = classification.or_else(|| {
                                     rr_gate::classify(status, &headers_for_class, &raw, shape_ok)
                                 });
+                                let refusal = classified.as_ref().map(|verdict| verdict.refusal);
                                 let session_burn = classified.as_ref().is_some_and(|c| {
                                     matches!(
                                         c.kind,
@@ -2078,7 +2288,16 @@ impl Router {
                                             | rr_common::GateErrorKind::Group
                                     )
                                 });
-                                let message = upstream_message(status, &raw);
+                                let short_window =
+                                    matches!(refusal, Some(rr_gate::Refusal::ShortWindow));
+                                let shape_gate =
+                                    matches!(refusal, Some(rr_gate::Refusal::ShapeGate));
+                                let short_wait = classified
+                                    .as_ref()
+                                    .and_then(|verdict| verdict.retry_after_s)
+                                    .unwrap_or(1)
+                                    .clamp(1, 10);
+                                let message = go_upstream_message(&provider.name, status, &raw);
                                 Self::record_key_health(
                                     &provider.name,
                                     key.map(String::as_str),
@@ -2094,32 +2313,50 @@ impl Router {
                                     attempts,
                                     retry_ms: started.elapsed().as_millis() as u64,
                                 });
-                                if session_burn {
-                                    if let (Some(lane), Some(pool)) = (lease.as_ref(), &self.pool) {
-                                        if let Err(e) = pool.mark_429(&lane.id, 60).await {
-                                            tracing::warn!(error = %e, "pool mark after session refusal failed");
-                                        }
-                                    }
-                                    if let Some(guard) = lane_use.as_ref() {
-                                        guard.request_redraw();
-                                    }
+                                // A shape refusal is a verdict on the request,
+                                // not on the egress: never mark or redraw the
+                                // lane, and do not replay the same body.
+                                if shape_gate {
                                     if let Some(lane) = lease.take() {
                                         self.release_lane(lane).await;
                                     }
-                                    if let Some(mut guard) = lane_use.take() {
-                                        guard.finish().await;
-                                    }
+                                    drop(lane_use.take());
                                     tracing::warn!(
-                                    status,
-                                    attempt,
-                                    "gate session/group refusal: draining lane, deferred redraw, retrying the same body"
-                                );
-                                    if attempt + 1 < max_attempts {
-                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                        status,
+                                        attempt,
+                                        "gate shape refusal: returning the verdict without blaming the lane"
+                                    );
+                                    break;
+                                }
+                                // A <=10 s rolling window is not an egress
+                                // burn. Release the lease (the next acquire may
+                                // choose the same lane again) and wait the named
+                                // window instead of marking and redrawing.
+                                if short_window {
+                                    if let Some(lane) = lease.take() {
+                                        self.release_lane(lane).await;
                                     }
+                                    drop(lane_use.take());
+                                    tracing::info!(
+                                        status,
+                                        attempt,
+                                        wait_s = short_wait,
+                                        "gate short-window refusal: retrying after the named delay"
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(short_wait)).await;
                                     continue;
                                 }
-                                if status == 429 {
+                                // Day-scale/session verdict: retire the pinned
+                                // conversation identity, put the lane on a short
+                                // cooldown and schedule its repair asynchronously.
+                                // Waiting for `finish()` here made every refusal
+                                // pay the full redraw latency.
+                                if session_burn || status == 429 {
+                                    self.retire_gate_session(
+                                        &gate_conversation,
+                                        &proxy,
+                                        &public_ip,
+                                    );
                                     if let (Some(lane), Some(pool)) = (lease.as_ref(), &self.pool) {
                                         if let Err(e) = pool.mark_429(&lane.id, 60).await {
                                             tracing::warn!(error = %e, lane = %lane.id, "pool mark 429 failed");
@@ -2128,13 +2365,24 @@ impl Router {
                                     if let Some(guard) = lane_use.as_ref() {
                                         guard.request_redraw();
                                     }
+                                    if let Some(lane) = lease.take() {
+                                        self.release_lane(lane).await;
+                                    }
+                                    drop(lane_use.take());
+                                    tracing::warn!(
+                                        status,
+                                        attempt,
+                                        "gate day-scale refusal: session retired, lane redraw scheduled"
+                                    );
+                                    if attempt + 1 < max_attempts {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                    continue;
                                 }
                                 if let Some(lane) = lease.take() {
                                     self.release_lane(lane).await;
                                 }
-                                if let Some(mut guard) = lane_use.take() {
-                                    guard.finish().await;
-                                }
+                                drop(lane_use.take());
                                 if terminal_gate {
                                     self.record_provider(
                                         &provider.name,
@@ -2175,15 +2423,13 @@ impl Router {
                                         tracing::warn!(error = %mark, lane = %lane.id, "pool mark failure failed");
                                     }
                                 }
-                                if let Some(guard) = lane_use.as_ref() {
-                                    guard.request_redraw();
-                                }
                                 if let Some(lane) = lease.take() {
                                     self.release_lane(lane).await;
                                 }
-                                if let Some(mut guard) = lane_use.take() {
-                                    guard.finish().await;
-                                }
+                                // A connect/read failure is not a burned
+                                // identity: mark the lane unhealthy and move on.
+                                // Requesting a redraw here was pure churn.
+                                drop(lane_use.take());
                                 last_err = Some(GatewayError::Transport(e.to_string()));
                                 if attempt + 1 < max_attempts {
                                     tokio::time::sleep(Duration::from_millis(
@@ -2345,7 +2591,26 @@ impl Router {
                             .ok()
                             .and_then(Result::ok)
                             .unwrap_or_default();
-                            let message = upstream_message(status, &raw);
+                            // Go returns statuses outside its error set
+                            // (401/403/404/408/429/524 and 5xx) as the
+                            // upstream response itself: a 400/422 body reaches
+                            // the client unchanged. Error-wrapping those made
+                            // the shape differ from the oracle.
+                            let passthrough =
+                                !(matches!(status, 401 | 403 | 404 | 408 | 429 | 524)
+                                    || (500..=599).contains(&status));
+                            if passthrough {
+                                return Ok(UpstreamResponse {
+                                    provider: provider.name.clone(),
+                                    model: plan_model.clone(),
+                                    status,
+                                    headers: response_headers,
+                                    content_type,
+                                    retry_after,
+                                    body: UpstreamBody::Bytes(raw),
+                                });
+                            }
+                            let message = go_upstream_message(&provider.name, status, &raw);
                             Self::record_key_health(
                                 &provider.name,
                                 key.map(String::as_str),
@@ -2400,6 +2665,27 @@ impl Router {
                                 ))
                                 .await;
                             }
+                        }
+                    }
+                }
+                if plan_depth + 1 < MAX_FALLBACK_DEPTH {
+                    if let Some((fb, target)) =
+                        self.provider_fallback(&provider, &plan_model, last_err.as_ref())
+                    {
+                        if !tried.contains(&(fb.name.clone(), target.clone())) {
+                            tracing::info!(
+                                primary = %provider.name,
+                                fallback = %fb.name,
+                                primary_model = %plan_model,
+                                fallback_model = %target,
+                                "provider fallback selected by model_map"
+                            );
+                            plans.push_back(CallPlan {
+                                requested: target.clone(),
+                                model: target,
+                                candidates: vec![fb],
+                                depth: plan_depth + 1,
+                            });
                         }
                     }
                 }
@@ -2604,10 +2890,28 @@ fn canonical_gate_body(body: &[u8], stream: bool) -> Bytes {
         .unwrap_or_else(|_| Bytes::from(shaped))
 }
 
+/// Reverse-rename argument keys in one already-built gate response. Only the
+/// gated lane calls this; direct providers never see it.
+fn rewrite_gate_response(mut response: UpstreamResponse, kit: &BypassKit) -> UpstreamResponse {
+    if kit.reverse.is_empty() {
+        return response;
+    }
+    response.body = match response.body {
+        UpstreamBody::Stream(stream) => {
+            UpstreamBody::Stream(rewrap_sse_tool_args(stream, &kit.reverse))
+        }
+        UpstreamBody::Bytes(bytes) => match rename_tool_call_args(&bytes, &kit.reverse) {
+            std::borrow::Cow::Owned(bytes) => UpstreamBody::Bytes(Bytes::from(bytes)),
+            std::borrow::Cow::Borrowed(_) => UpstreamBody::Bytes(bytes),
+        },
+    };
+    response
+}
+
 /// Reassemble one gate SSE turn into a non-stream OpenAI completion. Only the
 /// fields an OpenAI client needs are synthesized; text, reasoning, tool-call
 /// arguments and usage are copied from the wire.
-fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
+fn sse_to_completion(raw: &[u8], model: &str) -> Result<Bytes, String> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls: Vec<serde_json::Value> = Vec::new();
@@ -2616,6 +2920,7 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
     let mut id = String::new();
     let mut created = 0u64;
     let mut saw_chunk = false;
+    let mut terminal = false;
 
     for line in raw.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -2624,6 +2929,7 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
         };
         let data = data.strip_prefix(b" ").unwrap_or(data);
         if data == b"[DONE]" {
+            terminal = true;
             continue;
         }
         let Ok(chunk) = serde_json::from_slice::<serde_json::Value>(data) else {
@@ -2656,6 +2962,7 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
         {
             if !reason.is_empty() {
                 finish_reason = reason.to_string();
+                terminal = true;
             }
         }
         let Some(delta) = choice.get("delta") else {
@@ -2715,7 +3022,53 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
     }
 
     if !saw_chunk {
-        return Bytes::from(raw.to_vec());
+        // A non-SSE body is not this function's shape; return it untouched so
+        // the caller's content-type handling stays honest.
+        return Ok(Bytes::from(raw.to_vec()));
+    }
+    if !terminal {
+        return Err(
+            "gate stream ended without finish_reason or [DONE]; refusing to report a partial turn"
+                .to_string(),
+        );
+    }
+    // Go `aggregateChatSSE`: validate accumulated arguments, synthesize a
+    // missing id, backfill empty arguments, and never announce an executable
+    // call whose JSON is truncated. A dropped call turns the verdict into
+    // `length` so the client retries instead of executing garbage.
+    let mut valid_calls = Vec::with_capacity(calls.len());
+    for (index, call) in calls.into_iter().enumerate() {
+        let name = call["function"]["name"].as_str().unwrap_or("").trim();
+        if name.is_empty() {
+            if finish_reason == "tool_calls" {
+                finish_reason = "length".to_string();
+            }
+            continue;
+        }
+        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+        let args = if raw_args.is_empty() { "{}" } else { raw_args };
+        if serde_json::from_str::<serde_json::Value>(args).is_err() {
+            finish_reason = "length".to_string();
+            continue;
+        }
+        let id = call["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("call_{index}"));
+        let typ = call["type"]
+            .as_str()
+            .filter(|typ| !typ.is_empty())
+            .unwrap_or("function");
+        valid_calls.push(serde_json::json!({
+            "id": id,
+            "type": typ,
+            "function": {"name": name, "arguments": args}
+        }));
+    }
+    let calls = valid_calls;
+    if finish_reason == "tool_calls" && calls.is_empty() {
+        finish_reason = "length".to_string();
     }
     let mut message = serde_json::json!({
         "role": "assistant",
@@ -2741,13 +3094,15 @@ fn sse_to_completion(raw: &[u8], model: &str) -> Bytes {
     if let Some(usage) = usage {
         body["usage"] = usage;
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_else(|_| raw.to_vec()))
+    Ok(Bytes::from(
+        serde_json::to_vec(&body).unwrap_or_else(|_| raw.to_vec()),
+    ))
 }
 
 /// The IPv6 /64 of a lease address. The pool reports `group64` when it knows
 /// it; otherwise the first four hextets of an IPv6 public address are the
 /// group by definition. IPv4 (including anycast) yields None.
-fn ipv6_group64(address: &str) -> Option<String> {
+pub(crate) fn ipv6_group64(address: &str) -> Option<String> {
     let address = address.trim().split('/').next().unwrap_or("").trim();
     let address = address
         .strip_prefix('[')
@@ -3098,26 +3453,91 @@ fn apply_reasoning_policy(body: &Bytes, effort: &str) -> Bytes {
         .unwrap_or_else(|_| body.clone())
 }
 
-fn gate_headers(host: &str, seed: &str, body_len: usize) -> rr_net::Headers {
+fn gate_headers(
+    host: &str,
+    seed: &str,
+    body_len: usize,
+    user_agent: &str,
+    session: Option<&str>,
+) -> rr_net::Headers {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let session = rr_gate::mint_session(seed, unix_ms);
+    let session = session
+        .map(str::to_owned)
+        .unwrap_or_else(|| rr_gate::mint_session(seed, unix_ms));
     let request = rr_gate::mint_cli_id("msg_", seed, unix_ms);
-    rr_gate::opencode_cli_headers(
-        host,
-        rr_gate::OPENCODE_UA_2X,
-        Some(&request),
-        Some(&session),
-        body_len,
-    )
+    rr_gate::opencode_cli_headers(host, user_agent, Some(&request), Some(&session), body_len)
+}
+
+/// Stable conversation identity for gate-session pinning. The first system
+/// and first user message do not change while a chat grows, so two turns of
+/// the same conversation share a session even though their bodies differ.
+fn gate_conversation_key(body: &Bytes, requested_model: &str) -> String {
+    let mut seed = String::with_capacity(96);
+    seed.push_str(requested_model);
+    seed.push('\u{1f}');
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        let mut have_system = false;
+        let mut have_user = false;
+        if let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) {
+            for message in messages {
+                let role = message
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if role == "system" && !have_system {
+                    seed.push_str(&value_text(message.get("content")));
+                    seed.push('\u{1f}');
+                    have_system = true;
+                } else if role == "user" && !have_user {
+                    seed.push_str(&value_text(message.get("content")));
+                    have_user = true;
+                    break;
+                }
+            }
+        }
+        if !have_user && seed.len() <= requested_model.len() + 1 {
+            // Unknown shape: hash the whole body rather than pinning every
+            // such request to one shared identity.
+            seed.push_str(&String::from_utf8_lossy(body));
+        }
+    }
+    format!("{:016x}", fnv1a64(seed.as_bytes()))
+}
+
+fn value_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| part.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn gate_seed(proxy: &Option<String>, attempt: u32) -> String {
-    // The request/session pair must be fresh for every attempt: a day-scale
-    // refusal is a verdict on the pair, and reusing it would spend the whole
-    // retry budget on one burned identity.
+    // Only the per-request `msg_*` id is minted from this seed; the session id
+    // is pinned by `(conversation, proxy, public IP)` in `gate_session`, so a
+    // retry on the same lane keeps prompt-cache affinity while a different
+    // egress gets a different identity.
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!(
@@ -3156,7 +3576,7 @@ fn mask_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn endpoint_url(base: &str, path: &str) -> String {
+pub(crate) fn endpoint_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
@@ -3193,6 +3613,38 @@ async fn read_full(body: hyper::body::Incoming) -> Result<Bytes, String> {
 
 /// Best-effort human message from an upstream error body. OpenAI-shaped
 /// errors name themselves; anything else is passed through trimmed.
+/// Go wraps every upstream verdict as `provider <name>: <status text> [<excerpt>]`
+/// (`internal/route/route.go`). The panel and the judge compare that string, so
+/// keep the shape instead of returning the bare upstream message.
+fn go_upstream_message(provider: &str, status: u16, raw: &[u8]) -> String {
+    let excerpt = upstream_message(status, raw);
+    let text = status_text(status);
+    if excerpt.is_empty() || excerpt == format!("upstream returned HTTP {status}") {
+        format!("provider {provider}: {text}")
+    } else {
+        let excerpt: String = excerpt.chars().take(512).collect();
+        format!("provider {provider}: {text} [{excerpt}]")
+    }
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Request Entity Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Upstream Error",
+    }
+}
+
 fn upstream_message(status: u16, raw: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
         if let Some(msg) = v
@@ -3263,6 +3715,49 @@ mod tests {
             proxy: None,
             ..ProviderConfig::default()
         }
+    }
+
+    #[test]
+    fn gate_conversation_key_survives_growth_and_separates_chats() {
+        let first = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"one"}]}"#,
+        );
+        let grown = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"one"},{"role":"assistant","content":"a"},{"role":"user","content":"two"}]}"#,
+        );
+        let other = Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"other"}]}"#,
+        );
+        assert_eq!(
+            gate_conversation_key(&first, "m"),
+            gate_conversation_key(&grown, "m")
+        );
+        assert_ne!(
+            gate_conversation_key(&first, "m"),
+            gate_conversation_key(&other, "m")
+        );
+    }
+
+    #[test]
+    fn gate_session_is_pinned_per_egress_and_retirable() {
+        let r = router_with(vec![]);
+        let lane = Some("http://127.0.0.1:9401".to_string());
+        let a = r.gate_session("conv", &lane, "2a09:bac5::1");
+        assert_eq!(a, r.gate_session("conv", &lane, "2a09:bac5::1"));
+        let other_lane = Some("http://127.0.0.1:9402".to_string());
+        assert_ne!(a, r.gate_session("conv", &other_lane, "2a09:bac5::1"));
+        assert_ne!(a, r.gate_session("other", &lane, "2a09:bac5::1"));
+        r.retire_gate_session("conv", &lane, "2a09:bac5::1");
+        assert!(r
+            .gate_sessions
+            .lock()
+            .unwrap()
+            .get(&(
+                "conv".into(),
+                "http://127.0.0.1:9401".into(),
+                "2a09:bac5::1".into()
+            ))
+            .is_none());
     }
 
     #[test]
@@ -3416,6 +3911,75 @@ mod tests {
             Ok(_) => panic!("expected an upstream error"),
             Err(err) => err,
         }
+    }
+
+    #[derive(Default)]
+    struct BodyLog(std::sync::Mutex<Vec<serde_json::Value>>);
+
+    async fn serving_upstream(
+        axum::extract::State(log): axum::extract::State<Arc<BodyLog>>,
+        body: Bytes,
+    ) -> impl axum::response::IntoResponse {
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        log.0.lock().unwrap().push(doc);
+        axum::Json(serde_json::json!({
+            "id": "chat_fb",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "FALLBACK_OK"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }))
+    }
+
+    #[tokio::test]
+    async fn provider_fallback_uses_model_map_for_the_pinned_id() {
+        use axum::routing::post;
+
+        let primary_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let primary_addr = failing_upstream(primary_calls.clone()).await;
+        let log = Arc::new(BodyLog::default());
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(serving_upstream))
+            .with_state(log.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut primary = failing_provider("primary", "m", primary_addr);
+        primary.fallbacks = vec!["backup".into()];
+        let mut backup = prov("backup", &["mb"]);
+        backup.base_url = format!("http://{fallback_addr}/v1");
+        backup.model_map.insert("m".into(), "mb".into());
+        let cfg = Config {
+            providers: vec![primary, backup],
+            resilience: ResilienceConfig {
+                breaker: BreakerPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+                lockout: LockoutPolicy {
+                    max_failures: -1,
+                    ..Default::default()
+                },
+            },
+            ..Config::default()
+        };
+        let router = Router::new(cfg, Arc::new(crate::ledger::NoopLedger));
+        let body = Bytes::from_static(
+            br#"{"model":"primary/m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let served = router
+            .call("rid-fb", "primary/m", body, false)
+            .await
+            .unwrap();
+        let bytes = served.body.collect().await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["choices"][0]["message"]["content"], "FALLBACK_OK");
+        assert_eq!(primary_calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+        let seen = log.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["model"], "mb", "the mapped id must be on the wire");
     }
 
     #[tokio::test]
@@ -3842,7 +4406,7 @@ mod tests {
             "\n\n",
             "data: [DONE]\n\n",
         );
-        let out = sse_to_completion(raw.as_bytes(), "m");
+        let out = sse_to_completion(raw.as_bytes(), "m").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         let message = &value["choices"][0]["message"];
         assert_eq!(message["content"], "ok");
@@ -3855,6 +4419,51 @@ mod tests {
         );
         assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(value["usage"]["prompt_tokens"], 5);
+    }
+
+    #[test]
+    fn truncated_gate_stream_is_an_error_not_a_partial_completion() {
+        let raw = concat!(
+            r#"data: {"choices":[{"delta":{"content":"par"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":"tial"}}]}"#,
+            "\n\n",
+        );
+        let err = sse_to_completion(raw.as_bytes(), "m").unwrap_err();
+        assert!(err.contains("without finish_reason"), "{err}");
+    }
+
+    #[test]
+    fn destream_drops_invalid_args_and_reports_length() {
+        let raw = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let out = sse_to_completion(raw.as_bytes(), "m").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(value["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(value["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn destream_backfills_empty_args_and_synthesizes_id() {
+        let raw = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_time"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let out = sse_to_completion(raw.as_bytes(), "m").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let call = &value["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(call["id"], "call_0");
+        assert_eq!(call["function"]["name"], "get_time");
+        assert_eq!(call["function"]["arguments"], "{}");
+        assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
     }
     #[tokio::test]
     async fn per_key_counters_record_the_key_that_was_used() {

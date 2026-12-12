@@ -172,19 +172,12 @@ impl ResponseContext {
             store: req.store.unwrap_or(true),
             reasoning: echo_reasoning(req.reasoning.as_ref()),
             metadata: echo_metadata(req.metadata.as_ref()),
-            text: echo_text(req.text.as_ref()),
-            truncation: req
-                .truncation
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("disabled")
-                .to_string(),
-            user: req
-                .user
-                .as_deref()
-                .map(|s| Value::String(s.to_string()))
-                .unwrap_or(Value::Null),
+            // Go ignores the request `text`/`truncation`/`user` fields when
+            // building the envelope: `text` is always the default text
+            // format, `truncation` is always "disabled" and `user` is null.
+            text: json!({"format": {"type": "text"}}),
+            truncation: "disabled".to_string(),
+            user: Value::Null,
             previous_response_id: req
                 .previous_response_id
                 .as_deref()
@@ -196,31 +189,77 @@ impl ResponseContext {
 }
 
 /// Render a Responses content value (string, parts array, or message object)
-/// as plain text. Used for `instructions` and tool outputs.
+/// as plain text, mirroring Go's `responsesContentToText`.
 pub(crate) fn flatten_text(value: &Value) -> String {
-    let mut out = String::new();
-    flatten_text_into(value, &mut out);
-    out
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(_) => content_text_and_images(value).0,
+        Value::Object(obj) => match obj.get("content") {
+            Some(inner) => content_text_and_images(inner).0,
+            None => String::new(),
+        },
+        _ => String::new(),
+    }
 }
 
-fn flatten_text_into(value: &Value, out: &mut String) {
-    match value {
-        Value::String(s) => out.push_str(s),
+/// Responses item content (string or parts array) as chat text + image parts,
+/// mirroring Go's `responsesItemContent`. Non-object array entries are
+/// skipped; `input_file` flattens to `file_data` or `file_url`; images become
+/// `{"type":"image_url","image_url":{"url":...}}` without a `detail` field.
+pub(crate) fn content_text_and_images(raw: &Value) -> (String, Vec<Value>) {
+    match raw {
+        Value::String(s) => (s.clone(), Vec::new()),
         Value::Array(parts) => {
+            let mut text = String::new();
+            let mut images = Vec::new();
             for part in parts {
-                flatten_text_into(part, out);
+                let Some(obj) = part.as_object() else {
+                    continue;
+                };
+                let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                match typ {
+                    "input_text" | "output_text" => {
+                        if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    "input_image" => {
+                        if let Some(url) = obj
+                            .get("image_url")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            images.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": url},
+                            }));
+                        }
+                    }
+                    "input_file" => {
+                        if let Some(data) = obj
+                            .get("file_data")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            text.push_str(data);
+                        } else if let Some(url) = obj
+                            .get("file_url")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            text.push_str(url);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                }
             }
+            (text, images)
         }
-        Value::Object(obj) => {
-            if let Some(s) = obj.get("text").and_then(Value::as_str) {
-                out.push_str(s);
-                return;
-            }
-            if let Some(inner) = obj.get("content") {
-                flatten_text_into(inner, out);
-            }
-        }
-        _ => {}
+        _ => (String::new(), Vec::new()),
     }
 }
 
@@ -228,14 +267,8 @@ fn echo_instructions(raw: Option<&Value>) -> Value {
     match raw {
         None | Some(Value::Null) => Value::Null,
         Some(Value::String(s)) => Value::String(s.clone()),
-        Some(other) => {
-            let text = flatten_text(other);
-            if text.is_empty() {
-                Value::Null
-            } else {
-                Value::String(text)
-            }
-        }
+        // Go flattens any other shape (an empty result stays "").
+        Some(other) => Value::String(flatten_text(other)),
     }
 }
 
@@ -269,9 +302,11 @@ fn echo_reasoning(raw: Option<&Value>) -> Value {
 }
 
 fn echo_tools(raw: Option<&Value>) -> Value {
+    // Go echoes any valid non-null JSON value verbatim and only defaults an
+    // absent/null tools field to an empty array.
     match raw {
-        Some(Value::Array(items)) => Value::Array(items.clone()),
-        _ => Value::Array(Vec::new()),
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(value) => value.clone(),
     }
 }
 
@@ -286,13 +321,6 @@ fn echo_metadata(raw: Option<&Value>) -> Value {
     match raw {
         Some(Value::Object(obj)) => Value::Object(obj.clone()),
         _ => Value::Object(Default::default()),
-    }
-}
-
-fn echo_text(raw: Option<&Value>) -> Value {
-    match raw {
-        Some(Value::Object(obj)) if !obj.is_empty() => Value::Object(obj.clone()),
-        _ => json!({"format": {"type": "text"}}),
     }
 }
 

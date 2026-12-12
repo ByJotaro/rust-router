@@ -27,7 +27,8 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Value, AdapterError> {
         .ok_or_else(|| AdapterError::invalid("field 'messages' is required"))?;
 
     let mut input: Vec<Value> = Vec::new();
-    let mut last_call_id: Option<String> = None;
+    let mut pending_call_id: Option<String> = None;
+    let mut call_gen_count = 0usize;
     for (index, message) in messages.iter().enumerate() {
         let Some(msg) = message.as_object() else {
             return Err(AdapterError::invalid(format!(
@@ -35,14 +36,26 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Value, AdapterError> {
             )));
         };
         let role = get_str(msg, "role").unwrap_or("user");
-        if role == "tool" || role == "function" {
+        if role == "tool" {
             let text = flatten_text(msg.get("content").unwrap_or(&Value::Null));
-            let call_id = get_str(msg, "tool_call_id")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| last_call_id.clone())
-                .unwrap_or_else(|| format!("call_in_{index}"));
+            let mut call_id = match get_str(msg, "tool_call_id").filter(|s| !s.is_empty()) {
+                Some(id) => id.to_string(),
+                None => pending_call_id.clone().unwrap_or_default(),
+            };
+            if call_id.is_empty() {
+                // Go synthesizes a matching function_call before a lone
+                // tool result, keyed by the current input length.
+                call_id = format!("call_gen_{}", input.len());
+                let name = get_str(msg, "name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool");
+                input.push(json!({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": "{}",
+                }));
+            }
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id,
@@ -55,15 +68,9 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Value, AdapterError> {
         let tool_calls = msg.get("tool_calls").and_then(Value::as_array);
 
         if role == "assistant" {
-            if let Some(content) = content {
-                input.push(json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": content,
-                }));
-            }
+            // Go emits function_call items before the assistant text.
             if let Some(calls) = tool_calls {
-                for (call_index, call) in calls.iter().enumerate() {
+                for call in calls {
                     let Some(call_obj) = call.as_object() else {
                         continue;
                     };
@@ -76,21 +83,33 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Value, AdapterError> {
                         .and_then(|f| f.get("arguments"))
                         .map(stringify_arguments)
                         .unwrap_or_default();
-                    let call_id = call_obj
+                    let call_id = match call_obj
                         .get("id")
                         .and_then(Value::as_str)
-                        .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("call_in_{index}_{call_index}"));
+                    {
+                        Some(id) => id.to_string(),
+                        None => {
+                            let id = format!("call_gen_{call_gen_count}");
+                            call_gen_count += 1;
+                            id
+                        }
+                    };
                     input.push(json!({
                         "type": "function_call",
                         "call_id": call_id,
                         "name": name,
                         "arguments": arguments,
                     }));
-                    last_call_id = Some(call_id);
+                    pending_call_id = Some(call_id);
                 }
+            }
+            if let Some(content) = content {
+                input.push(json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": content,
+                }));
             }
             continue;
         }
@@ -199,18 +218,10 @@ fn responses_content(raw: Option<&Value>) -> Option<Value> {
                             })
                             .unwrap_or_default();
                         if !url.is_empty() {
-                            let mut item = Map::new();
-                            item.insert("type".into(), Value::String("input_image".into()));
-                            item.insert("image_url".into(), Value::String(url.to_string()));
-                            if let Some(detail) = image
-                                .and_then(Value::as_object)
-                                .and_then(|o| o.get("detail"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                item.insert("detail".into(), Value::String(detail.to_string()));
-                            }
-                            non_text.push(Value::Object(item));
+                            non_text.push(json!({
+                                "type": "input_image",
+                                "image_url": url,
+                            }));
                         }
                     }
                     "file" => {

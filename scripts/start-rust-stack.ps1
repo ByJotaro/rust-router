@@ -137,7 +137,9 @@ if ($StopLegacy) {
             if (-not $WhatIf) { Remove-ItemProperty -Path $runKey -Name 'ai-router' -ErrorAction SilentlyContinue }
         }
         $scriptPath = Join-Path $PSScriptRoot 'start-rust-stack.ps1'
-        $rustRun = "wscript.exe //B //Nologo `"D:\omp_watch\run_hidden.vbs`" `"powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -NoPanel`""
+        $hidden = Join-Path $PSScriptRoot 'run_hidden.vbs'
+        if (-not (Test-Path -LiteralPath $hidden)) { throw "missing $hidden" }
+        $rustRun = "wscript.exe //B //Nologo `"$hidden`" `"powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -NoPanel`""
         $record.run['rust-router-stack'] = $rustRun
         Write-Host 'registering Rust stack user autostart'
         if (-not $WhatIf) { Set-ItemProperty -Path $runKey -Name 'rust-router-stack' -Value $rustRun -Type String }

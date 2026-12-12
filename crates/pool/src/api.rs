@@ -574,14 +574,9 @@ fn status_snapshot(state: &AppState) -> StatusBody {
     } else {
         http_addr
     };
-    let active_account_id = if active_account_id.is_empty() {
-        egress
-            .as_ref()
-            .and_then(|lane| lane.account.clone())
-            .unwrap_or_default()
-    } else {
-        active_account_id
-    };
+    // Go `service.go` reports the persisted account id (or empty); a lane's
+    // internal identity directory is not an account id and must never leak
+    // into the operator contract as a filesystem path.
     StatusBody {
         connected,
         active_account_id,
@@ -965,18 +960,11 @@ async fn swap_ip_common(state: &AppState) -> Result<(String, usize), Response> {
                     // accounts and only drew a new `/64` per lane.
                     let redrawn = match state.pool.rotate(5) {
                         Ok(count) if count > 0 => count,
-                        Ok(_) => {
-                            let message =
-                                "account changed but no managed lane is serving to reconnect"
-                                    .to_string();
-                            state.control.record_activity(
-                                "accounts.swap_ip",
-                                format!("active={id}"),
-                                false,
-                                &message,
-                            );
-                            return Err(error_response(StatusCode::CONFLICT, "Conflict", message));
-                        }
+                        // Go SwapIP succeeds when the tunnel is not running:
+                        // the active identity changes and the next connect
+                        // uses it. An enabled pool with zero serving lanes is
+                        // the same state, not a failed swap.
+                        Ok(_) => 0,
                         // A disabled pool has no serving lanes to redraw; the
                         // account change still applies to the next enable.
                         Err(err) if err.kind == PoolErrorKind::PoolDisabled => 0,
@@ -1801,6 +1789,7 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
 mod tests {
     use super::*;
     use crate::driver::{LaneDriver, LaneRuntime, MockDriver, ProbeInfo};
+    use crate::lane::LaneSeed;
     use crate::manager::{LaneTemplate, PoolOptions};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
@@ -2149,6 +2138,131 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "Conflict");
+    }
+
+    #[tokio::test]
+    async fn v1_redraw_one_lane_replaces_only_that_address_and_keeps_size() {
+        let (app, manager) = test_app();
+        let before = manager.snapshot().lanes;
+        assert_eq!(before.len(), 4);
+        let target = before[1].id.clone();
+        let old_ip = before[1].public_ip.clone();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/redraw",
+            Some("test-token"),
+            Some(&format!("{{\"id\":\"{target}\"}}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["redrawn"], true);
+        assert_eq!(body["slot"], 1);
+        assert_eq!(body["id"], target);
+        assert!(
+            !body["public_ip"].as_str().unwrap_or("").is_empty(),
+            "the answer must name the fresh address: {body}"
+        );
+
+        let after = manager.snapshot();
+        assert_eq!(after.lanes.len(), before.len(), "redraw must not resize the pool");
+        assert_eq!(after.up, 4, "the redrawn lane must come back up");
+        let fresh = after.lanes.iter().find(|lane| lane.id == target).unwrap();
+        assert_ne!(fresh.public_ip, old_ip, "the old address must be gone");
+        for lane in after.lanes.iter().filter(|lane| lane.id != target) {
+            let prior = before.iter().find(|old| old.id == lane.id).unwrap();
+            assert_eq!(
+                lane.public_ip, prior.public_ip,
+                "lane {} must not be touched",
+                lane.id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_release_unknown_is_conflict_like_go() {
+        let (app, _) = test_app();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/release",
+            Some("test-token"),
+            Some("{\"lease_id\":\"does-not-exist\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown lease"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_acquire_without_a_healthy_lane_is_conflict_not_an_invented_lane() {
+        let (app, manager) = test_app();
+        for lane in manager.snapshot().lanes {
+            manager.mark_429(&lane.id, 3600).unwrap();
+        }
+        let (status, body) =
+            call(&app, "POST", "/api/v1/pool/acquire", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no healthy"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_redraw_refuses_a_static_lane() {
+        let options = PoolOptions {
+            enabled: true,
+            size: 1,
+            rotate_stagger_ms: 0,
+            seeds: vec![LaneSeed::static_lane(
+                "static-a",
+                "127.0.0.1:28000",
+                "127.0.0.1:28050",
+                None,
+                None,
+            )],
+            template: Some(LaneTemplate {
+                id_prefix: "lane-".into(),
+                base_socks: 28010,
+                base_http: 28060,
+            }),
+            ..PoolOptions::default()
+        };
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        let app = router(manager.clone(), "test-token");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/redraw",
+            Some("test-token"),
+            Some("{\"id\":\"static-a\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("static backend"),
+            "{body}"
+        );
+        let snap = manager.snapshot();
+        assert_eq!(snap.lanes.len(), 2, "redraw must not drop a lane");
+        assert!(
+            snap.lanes.iter().any(|lane| lane.id == "static-a"),
+            "the static lane must remain in the pool"
+        );
     }
 
     #[tokio::test]

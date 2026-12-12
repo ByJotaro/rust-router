@@ -39,6 +39,8 @@ struct PoolMock {
     acquires: AtomicUsize,
     lane1: String,
     lane2: String,
+    marks: Mutex<Vec<(String, u64)>>,
+    acquire_fail_after: AtomicUsize,
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -52,6 +54,14 @@ async fn pool_acquire(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Re
     }
     let n = st.acquires.fetch_add(1, Ordering::SeqCst);
     st.events.lock().unwrap().push(format!("acquire-{n}"));
+    let limit = st.acquire_fail_after.load(Ordering::SeqCst);
+    if limit > 0 && n >= limit {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": {"message": "no healthy pool backend"}})),
+        )
+            .into_response();
+    }
     let (proxy, lease, ip) = if n == 0 {
         (&st.lane1, "lease-1", "10.0.0.1")
     } else {
@@ -84,6 +94,21 @@ async fn pool_release(
     axum::Json(json!({"released": true})).into_response()
 }
 
+async fn pool_mark(State(st): State<Arc<PoolMock>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let lane = value["lane_id"].as_str().unwrap_or("").to_string();
+    let retry_after = value["retry_after_s"].as_u64().unwrap_or(0);
+    st.marks.lock().unwrap().push((lane.clone(), retry_after));
+    st.events
+        .lock()
+        .unwrap()
+        .push(format!("mark429:{lane}:{retry_after}"));
+    axum::Json(json!({"marked": true})).into_response()
+}
+
 async fn pool_redraw(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Response {
     if !authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
@@ -106,6 +131,9 @@ struct UpstreamMock {
     calls: AtomicU32,
     bodies: Mutex<Vec<Vec<u8>>>,
     auth: Mutex<Vec<String>>,
+    always_429: bool,
+    terminal_403: bool,
+    terminal_400: bool,
 }
 
 async fn upstream_chat(
@@ -122,7 +150,23 @@ async fn upstream_chat(
             .unwrap_or("")
             .to_string(),
     );
-    if call == 0 {
+    if st.terminal_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": {"message": "account gate: free tier exhausted"}
+            })),
+        )
+            .into_response();
+    }
+    if st.terminal_400 {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {"message": "invalid tool schema"}})),
+        )
+            .into_response();
+    }
+    if st.always_429 || call == 0 {
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(json!({
@@ -197,6 +241,64 @@ async fn spawn_connect_proxy(upstream: SocketAddr) -> SocketAddr {
     addr
 }
 
+async fn spawn_gate_stack(
+    upstream_state: Arc<UpstreamMock>,
+    acquire_fail_after: usize,
+) -> (SocketAddr, Arc<PoolMock>) {
+    let upstream = spawn_app(
+        AxumRouter::new()
+            .route(
+                "/inference/openai/v1/chat/completions",
+                post(upstream_chat),
+            )
+            .route("/v1/chat/completions", post(upstream_chat))
+            .with_state(upstream_state),
+    )
+    .await;
+    let lane1 = spawn_connect_proxy(upstream).await;
+    let lane2 = spawn_connect_proxy(upstream).await;
+    let pool_state = Arc::new(PoolMock {
+        lane1: format!("http://{lane1}"),
+        lane2: format!("http://{lane2}"),
+        acquire_fail_after: AtomicUsize::new(acquire_fail_after),
+        ..Default::default()
+    });
+    let pool_addr = spawn_app(
+        AxumRouter::new()
+            .route("/api/v1/pool/acquire", post(pool_acquire))
+            .route("/api/v1/pool/release", post(pool_release))
+            .route("/api/v2/pool/mark", post(pool_mark))
+            .route("/api/v1/pool/redraw", post(pool_redraw))
+            .route("/api/v1/pool/rotate", post(pool_rotate))
+            .with_state(pool_state.clone()),
+    )
+    .await;
+    let cfg = Config {
+        data_root: temp_dir("pool-gate-helper").to_string_lossy().into_owned(),
+        pool_url: Some(format!("http://{pool_addr}")),
+        pool_token: Some(POOL_TOKEN.into()),
+        providers: vec![ProviderConfig {
+            name: "gate".into(),
+            base_url: format!("http://{upstream}/v1"),
+            models: vec!["gate-test".into()],
+            api_keys: vec![PROVIDER_KEY.into()],
+            transport: "gate".into(),
+            proxy: None,
+            ..ProviderConfig::default()
+        }],
+        ..Default::default()
+    };
+    let ledger = Arc::new(MemoryLedger::new());
+    let router = Router::new(cfg.clone(), ledger.clone())
+        .with_gate_client("gate", Arc::new(GateClient::new(Arc::new(PlainTcp))))
+        .with_pool(PoolClient::new(
+            format!("http://{pool_addr}"),
+            Some(POOL_TOKEN.into()),
+        ));
+    let gateway = Gateway::new_with_router(cfg, ledger, None, router);
+    (spawn_app(gateway.app()).await, pool_state)
+}
+
 async fn post_chat(addr: SocketAddr, body: &[u8]) -> (u16, Bytes) {
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
@@ -229,6 +331,9 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
     let upstream_state = Arc::new(UpstreamMock::default());
     let upstream = spawn_app(
         AxumRouter::new()
+            // The gate transport always writes the live CLI path; base_url
+            // supplies only scheme/authority, never the path.
+            .route("/inference/openai/v1/chat/completions", post(upstream_chat))
             .route("/v1/chat/completions", post(upstream_chat))
             .with_state(upstream_state.clone()),
     )
@@ -244,6 +349,7 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
         AxumRouter::new()
             .route("/api/v1/pool/acquire", post(pool_acquire))
             .route("/api/v1/pool/release", post(pool_release))
+            .route("/api/v2/pool/mark", post(pool_mark))
             .route("/api/v1/pool/redraw", post(pool_redraw))
             .route("/api/v1/pool/rotate", post(pool_rotate))
             .with_state(pool_state.clone()),
@@ -286,12 +392,18 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
         events,
         vec![
             "acquire-0".to_string(),
+            "mark429:lane-1:60".to_string(),
             "release:lease-1".to_string(),
             "redraw".to_string(),
             "acquire-1".to_string(),
             "release:lease-2".to_string(),
         ],
         "lease lifecycle: {events:?}"
+    );
+    assert_eq!(
+        *pool_state.marks.lock().unwrap(),
+        vec![("lane-1".to_string(), 60)],
+        "a day-scale 429 must cool the lane for seconds, never park the provider for the day"
     );
 
     let bodies = upstream_state.bodies.lock().unwrap().clone();
@@ -319,6 +431,75 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
         }
     }
     assert_eq!(seen, 2, "two upstream attempts in the ledger");
+}
+
+#[tokio::test]
+async fn exhausted_lanes_return_the_gate_429_not_a_synthetic_503() {
+    let upstream_state = Arc::new(UpstreamMock {
+        always_429: true,
+        ..Default::default()
+    });
+    // Two usable lanes, then the pool honestly reports no egress. The turn is
+    // still the gate's 429: replacing it with a synthetic 503 hides the real
+    // verdict and makes the client retry a wall as if it were a transport bug.
+    let (gateway_addr, pool_state) = spawn_gate_stack(upstream_state.clone(), 2).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(
+        status, 429,
+        "pool exhaustion after two refusals must surface the gate's 429: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert_eq!(
+        upstream_state.calls.load(Ordering::SeqCst),
+        2,
+        "only the two available lanes may be tried"
+    );
+    let marks = pool_state.marks.lock().unwrap().clone();
+    assert_eq!(
+        marks,
+        vec![("lane-1".to_string(), 60), ("lane-2".to_string(), 60)],
+        "each refused lane gets the short cooldown"
+    );
+}
+
+#[tokio::test]
+async fn terminal_gate_403_is_passed_through_without_burning_a_lane() {
+    let upstream_state = Arc::new(UpstreamMock {
+        terminal_403: true,
+        ..Default::default()
+    });
+    let (gateway_addr, pool_state) = spawn_gate_stack(upstream_state.clone(), 0).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(upstream_state.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        pool_state.marks.lock().unwrap().is_empty(),
+        "a policy verdict is not an egress burn"
+    );
+    assert_eq!(
+        pool_state.acquires.load(Ordering::SeqCst),
+        1,
+        "a terminal verdict must not be retried on another lane"
+    );
+}
+
+#[tokio::test]
+async fn terminal_gate_400_is_passed_through_unchanged() {
+    let upstream_state = Arc::new(UpstreamMock {
+        terminal_400: true,
+        ..Default::default()
+    });
+    let (gateway_addr, pool_state) = spawn_gate_stack(upstream_state.clone(), 0).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(upstream_state.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pool_state.acquires.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

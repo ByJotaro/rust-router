@@ -45,24 +45,48 @@ pub struct SnapshotOutcome {
 pub struct PoolClient {
     base: String,
     token: Option<String>,
+    /// `v1` (legacy per-request lease) or `v2` (TTL lease table). The live
+    /// Go config names it `pool_api`; v2 is additive and leaves every other
+    /// control-plane call on v1.
+    api: String,
     client: HttpClient,
 }
 
 impl PoolClient {
     pub fn new(base: impl Into<String>, token: Option<String>) -> Arc<Self> {
-        Self::with_timeout(base, token, Duration::from_secs(10))
+        Self::new_with_api(base, token, "v1")
+    }
+
+    pub fn new_with_api(
+        base: impl Into<String>,
+        token: Option<String>,
+        api: impl Into<String>,
+    ) -> Arc<Self> {
+        Self::with_timeout(base, token, Duration::from_secs(10), api)
     }
 
     pub fn with_timeout(
         base: impl Into<String>,
         token: Option<String>,
         _timeout: Duration,
+        api: impl Into<String>,
     ) -> Arc<Self> {
+        let api = api.into();
         Arc::new(Self {
             base: base.into().trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.trim().is_empty()),
+            api: if api.trim().eq_ignore_ascii_case("v2") {
+                "v2".into()
+            } else {
+                "v1".into()
+            },
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
+    }
+
+    /// Wire version this client was built with (`v1` or `v2`).
+    pub fn api(&self) -> &str {
+        &self.api
     }
 
     pub fn base(&self) -> &str {
@@ -117,6 +141,9 @@ impl PoolClient {
     }
 
     pub async fn acquire(&self) -> Result<PoolLane, String> {
+        if self.api == "v2" {
+            return self.acquire_v2().await;
+        }
         let (status, body) = self.call("POST", "/api/v1/pool/acquire", None).await?;
         if !(200..300).contains(&status) {
             return Err(format!(
@@ -141,7 +168,83 @@ impl PoolClient {
         })
     }
 
+    /// v2 acquire: the pool mints a TTL lease and returns the same fields
+    /// under a different envelope. Empty batches and a zero lease id are
+    /// errors, never a silent fallback to another egress.
+    async fn acquire_v2(&self) -> Result<PoolLane, String> {
+        let body = Bytes::from(json!({"n": 1, "owner": "arouter"}).to_string());
+        let (status, body) = self
+            .call("POST", "/api/v2/pool/acquire", Some(body))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "acquire v2 HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Batch {
+            #[serde(default)]
+            leases: Vec<Lease>,
+        }
+        #[derive(Deserialize)]
+        struct Lease {
+            #[serde(default)]
+            lease_id: String,
+            #[serde(default)]
+            backend_id: String,
+            #[serde(default)]
+            proxy_url: String,
+            #[serde(default)]
+            public_ip: String,
+            #[serde(default)]
+            country: String,
+            #[serde(default)]
+            anycast: bool,
+            #[serde(default)]
+            account: Option<String>,
+        }
+        let batch: Batch = serde_json::from_slice(&body)
+            .map_err(|e| format!("acquire v2 response is not a lease batch: {e}"))?;
+        let lease = batch
+            .leases
+            .into_iter()
+            .next()
+            .ok_or_else(|| "acquire v2 returned no leases".to_string())?;
+        if lease.proxy_url.trim().is_empty() || lease.lease_id.trim().is_empty() {
+            return Err("acquire v2 response has an empty proxy_url or lease_id".into());
+        }
+        let id = if lease.backend_id.trim().is_empty() {
+            lease.lease_id.clone()
+        } else {
+            lease.backend_id
+        };
+        Ok(PoolLane {
+            id,
+            lease_id: lease.lease_id,
+            proxy_url: lease.proxy_url,
+            group64: crate::router::ipv6_group64(&lease.public_ip),
+            public_ip: lease.public_ip,
+            country: lease.country,
+            anycast: lease.anycast,
+            account: lease.account,
+        })
+    }
+
     pub async fn release(&self, lease_id: &str) -> Result<(), String> {
+        if self.api == "v2" {
+            let body = Bytes::from(json!({"lease_ids": [lease_id]}).to_string());
+            let (status, resp) = self
+                .call("POST", "/api/v2/pool/release", Some(body))
+                .await?;
+            if (200..300).contains(&status) {
+                return Ok(());
+            }
+            return Err(format!(
+                "release v2 HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
         let body = Bytes::from(json!({"lease_id": lease_id}).to_string());
         let (status, resp) = self
             .call("POST", "/api/v1/pool/release", Some(body))
@@ -157,7 +260,12 @@ impl PoolClient {
     }
 
     pub async fn rotate(&self) -> Result<(), String> {
-        let (status, body) = self.call("POST", "/api/v1/pool/rotate", None).await?;
+        let (path, body) = if self.api == "v2" {
+            ("/api/v2/pool/rotate", Some(Bytes::from_static(b"{}")))
+        } else {
+            ("/api/v1/pool/rotate", None)
+        };
+        let (status, body) = self.call("POST", path, body).await?;
         if (200..300).contains(&status) {
             Ok(())
         } else {

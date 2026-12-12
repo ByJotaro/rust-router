@@ -6,8 +6,10 @@
 //! gate transport and pool crates.
 
 pub mod bypass;
+pub mod bypass_sweep;
 pub mod combos;
 pub mod config_edit;
+pub mod deepai;
 pub mod error;
 pub mod ledger;
 pub mod mock;

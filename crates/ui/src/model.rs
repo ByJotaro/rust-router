@@ -1045,6 +1045,22 @@ pub enum UiAction {
         id: String,
     },
     BypassReset,
+    /// One bounded chat completion through the live router (Go `API.Test`).
+    ModelTest {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        max_tokens: u32,
+    },
+    /// DeepAI browser sign-in: mint one api-key through the loopback callback.
+    DeepAILogin {
+        #[serde(default)]
+        provider: String,
+    },
 }
 
 impl UiAction {
@@ -1087,6 +1103,8 @@ impl UiAction {
             Self::BypassRun { .. } => "bypass_run",
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
+            Self::ModelTest { .. } => "model_test",
+            Self::DeepAILogin { .. } => "deepai_login",
         }
     }
 

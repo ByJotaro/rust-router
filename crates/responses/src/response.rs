@@ -31,23 +31,41 @@ impl Usage {
         }
         let input = get_int(usage.as_object()?, "prompt_tokens").unwrap_or(0);
         let output = get_int(usage.as_object()?, "completion_tokens").unwrap_or(0);
-        let mut total = get_int(usage.as_object()?, "total_tokens").unwrap_or(0);
-        if total == 0 {
-            total = input.saturating_add(output);
+        let total = get_int(usage.as_object()?, "total_tokens").unwrap_or(0);
+        // Go's Usage unmarshal: flat `cache_read` first, then
+        // prompt_tokens_details.cached_tokens (even 0), then Anthropic's
+        // cache_read_input_tokens when positive.
+        let mut cached = get_int(usage.as_object()?, "cache_read").unwrap_or(0);
+        // Go assigns the nested value whenever the details object is present
+        // (an object without the key means 0), then lets a positive Anthropic
+        // cache_read_input_tokens override it.
+        if usage
+            .get("prompt_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            cached = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(json_int)
+                .unwrap_or(0);
         }
-        let mut cached = usage
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(json_int)
-            .unwrap_or(0);
-        if cached == 0 {
-            cached = get_int(usage.as_object()?, "cache_read_input_tokens").unwrap_or(0);
+        let anthropic_cached = get_int(usage.as_object()?, "cache_read_input_tokens").unwrap_or(0);
+        if anthropic_cached > 0 {
+            cached = anthropic_cached;
         }
-        let mut reasoning = usage
-            .pointer("/completion_tokens_details/reasoning_tokens")
-            .and_then(json_int)
-            .unwrap_or(0);
-        if reasoning == 0 {
-            reasoning = get_int(usage.as_object()?, "reasoning_tokens").unwrap_or(0);
+        let flat_reasoning = get_int(usage.as_object()?, "reasoning_tokens").unwrap_or(0);
+        let mut reasoning = flat_reasoning;
+        if usage
+            .get("completion_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            reasoning = usage
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(json_int)
+                .unwrap_or(0);
+        }
+        // Go's flat positive reasoning_tokens wins over the details object.
+        if flat_reasoning > 0 {
+            reasoning = flat_reasoning;
         }
         Some(Self {
             input_tokens: input,
@@ -258,10 +276,10 @@ pub fn chat_completion_to_response(
     let value: Value = serde_json::from_slice(body).map_err(AdapterError::json)?;
     let obj = value.as_object();
 
-    let created_at = obj
-        .and_then(|o| get_int(o, "created"))
-        .filter(|v| *v > 0)
-        .unwrap_or_else(ids::now_unix);
+    let created_at = match obj.and_then(|o| get_int(o, "created")) {
+        Some(created) if created != 0 => created,
+        _ => ids::now_unix(),
+    };
     let chat_id = obj.and_then(|o| get_str(o, "id")).unwrap_or_default();
     let response_id = if chat_id.starts_with("resp_") {
         chat_id.to_string()
@@ -290,29 +308,16 @@ pub fn chat_completion_to_response(
     }
 
     let choices = obj.and_then(|o| o.get("choices")).and_then(Value::as_array);
-    let Some(choice) = choices.and_then(|c| c.first()) else {
-        let detail = ErrorDetail::new(
-            "upstream_error",
-            "server_error",
-            "chat completion has no choices",
-        );
-        return Ok(envelope(
-            ctx,
-            &response_id,
-            created_at,
-            "failed",
-            Vec::new(),
-            Usage::from_chat_body(&value).as_ref(),
-            Some(&detail),
-            None,
-        ));
-    };
-
-    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let choice = choices.and_then(|c| c.first());
+    let message = choice
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let (text, refusal) = extract_text(&message);
     let calls = extract_tool_calls(&message);
+    // Go leaves a choice-less body as a completed response with empty output.
     let finish_reason = choice
-        .get("finish_reason")
+        .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("stop");
 
@@ -333,27 +338,24 @@ pub fn chat_completion_to_response(
             error = Some(ErrorDetail::new(
                 "server_error",
                 "server_error",
-                "upstream finish_reason=error",
+                "upstream error",
             ));
         }
         _ => {}
     }
 
     let usage = Usage::from_chat_body(&value);
-    let mut output = Vec::with_capacity(calls.len() + 1);
-    if !text.is_empty() || !refusal.is_empty() {
+    // Go orders function_call items before the message item and always marks
+    // items completed (the envelope carries incomplete/failed status).
+    let mut output = calls;
+    if !text.trim().is_empty() || !refusal.is_empty() {
         output.push(message_item(
             &ids::message_id(),
             &text,
             &refusal,
-            if status == "completed" {
-                "completed"
-            } else {
-                "incomplete"
-            },
+            "completed",
         ));
     }
-    output.extend(calls);
 
     let mut response = envelope(
         ctx,
@@ -441,23 +443,20 @@ fn extract_tool_calls(message: &Value) -> Vec<Value> {
         let name = function
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("tool");
+            .unwrap_or("");
         let arguments = match function.and_then(|f| f.get("arguments")) {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Null) | None => String::new(),
-            Some(other) => other.to_string(),
+            _ => String::new(),
         };
         let call_id = obj
             .get("id")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(ids::call_id);
+        // Go uses the call id as the function_call item id too.
         out.push(function_call_item(
-            &ids::function_call_id(),
+            &call_id,
             &call_id,
             name,
             &arguments,

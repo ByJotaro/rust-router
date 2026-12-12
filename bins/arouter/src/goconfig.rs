@@ -6,7 +6,7 @@
 //! pretending parity.
 
 use rr_gateway::{Config, PriceConfig, ProviderConfig, VirtualKeyConfig};
-use rr_store::config::{ArouterConfig, ProviderConf};
+use rr_store::config::{unknown_key_warnings, ArouterConfig, ProviderConf};
 
 #[derive(Debug)]
 pub struct Converted {
@@ -21,18 +21,23 @@ pub struct Converted {
 /// schema; malformed native configs still surface their own error when the Go
 /// schema cannot parse them either.
 pub fn load(path: &std::path::Path) -> Result<Converted, String> {
-    match Config::load(path) {
-        Ok(config) => Ok(Converted {
+    let unknowns = unknown_key_warnings(path);
+    let mut converted = match Config::load(path) {
+        Ok(config) => Converted {
             config,
             warnings: Vec::new(),
-        }),
-        Err(native_err) => match ArouterConfig::load(path) {
-            Ok(go) => Ok(convert(&go)),
-            Err(go_err) => Err(format!(
-                "config is neither native Rust nor Go ai-router:\n  native: {native_err}\n  go: {go_err}"
-            )),
         },
-    }
+        Err(native_err) => match ArouterConfig::load(path) {
+            Ok(go) => convert(&go),
+            Err(go_err) => {
+                return Err(format!(
+                    "config is neither native Rust nor Go ai-router:\n  native: {native_err}\n  go: {go_err}"
+                ))
+            }
+        },
+    };
+    converted.warnings.extend(unknowns);
+    Ok(converted)
 }
 
 pub fn convert(go: &ArouterConfig) -> Converted {
@@ -42,6 +47,7 @@ pub fn convert(go: &ArouterConfig) -> Converted {
     let mut prices = std::collections::HashMap::new();
     let mut pool_url = None;
     let mut pool_token = None;
+    let mut pool_api = String::new();
 
     for (name, p) in &go.providers {
         providers.push(convert_provider(name, p, &mut warnings));
@@ -52,20 +58,17 @@ pub fn convert(go: &ArouterConfig) -> Converted {
             if pool_token.is_none() && !p.transport.token.trim().is_empty() {
                 pool_token = Some(p.transport.token.clone());
             }
+            if pool_api.is_empty() {
+                pool_api = if p.transport.pool_api.trim().eq_ignore_ascii_case("v2") {
+                    "v2".into()
+                } else {
+                    "v1".into()
+                };
+            }
         }
-        if !p.model_map.is_empty() {
+        if !p.disabled_keys.is_empty() {
             warnings.push(format!(
-                "provider {name}: model_map is not supported by the Rust runtime; upstream ids stay unchanged"
-            ));
-        }
-        if !p.fallback.is_empty() {
-            warnings.push(format!(
-                "provider {name}: fallbacks are not applied by the Rust runtime"
-            ));
-        }
-        if !p.key_proxies.is_empty() || !p.disabled_keys.is_empty() {
-            warnings.push(format!(
-                "provider {name}: per-key proxy/disabled-key policy is not applied"
+                "provider {name}: disabled_keys is not applied by the Rust runtime"
             ));
         }
         if p.cost_per_1m_in > 0.0 || p.cost_per_1m_out > 0.0 {
@@ -130,6 +133,7 @@ pub fn convert(go: &ArouterConfig) -> Converted {
         ledger: String::new(),
         pool_url,
         pool_token,
+        pool_api,
         pool_static: Vec::new(),
         routing: rr_gateway::RoutingConfig {
             strategy: go.routing.strategy.clone(),
@@ -154,11 +158,6 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         warnings.push(format!(
             "provider {name}: transport.mode={} is not supported; using direct HTTP",
             p.transport.mode
-        ));
-    }
-    if gate && p.transport.pool_api == "v2" {
-        warnings.push(format!(
-            "provider {name}: pool_api=v2 leases are not implemented; using the v1 acquire API"
         ));
     }
     let proxy = if !p.egress.trim().is_empty() {
@@ -211,6 +210,9 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         base_url: p.base_url.clone(),
         models,
         api_keys: keys,
+        model_map: p.model_map.clone(),
+        fallbacks: p.fallback.clone(),
+        key_proxies: p.key_proxies.clone(),
         transport: transport.to_string(),
         proxy,
         auth_mode: p.auth_mode.clone(),
@@ -398,6 +400,45 @@ providers:
         assert_eq!(price.cost_per_1m_in, 1.5);
         assert_eq!(price.cost_per_1m_out, 2.5);
         assert!(!out.warnings.iter().any(|w| w.contains("cost accounting")));
+    }
+
+    #[test]
+    fn carries_model_map_provider_fallbacks_and_v2_pool() {
+        let yaml = r#"
+providers:
+  opencode:
+    type: openai-compatible
+    base_url: https://opencode.ai/inference/v1
+    api_keys: [public]
+    models: [m]
+    model_map:
+      m: mb
+    fallbacks: [backup]
+    key_proxies:
+      public: http://127.0.0.1:1
+    transport:
+      mode: pool
+      api_url: http://127.0.0.1:18787
+      pool_api: v2
+  backup:
+    type: openai-compatible
+    base_url: https://api.example/v1
+    api_keys: [sk-test]
+    models: [mb]
+"#;
+        let go = ArouterConfig::from_yaml(yaml).unwrap();
+        let out = convert(&go);
+        assert_eq!(out.config.pool_api, "v2");
+        let opencode = &out.config.providers[0];
+        assert_eq!(opencode.model_map.get("m").map(String::as_str), Some("mb"));
+        assert_eq!(opencode.fallbacks, vec!["backup".to_string()]);
+        assert_eq!(
+            opencode.key_proxies.get("public").map(String::as_str),
+            Some("http://127.0.0.1:1")
+        );
+        assert!(!out.warnings.iter().any(|w| w.contains("model_map")));
+        assert!(!out.warnings.iter().any(|w| w.contains("fallbacks")));
+        assert!(!out.warnings.iter().any(|w| w.contains("v2 leases")));
     }
 
     #[test]

@@ -20,8 +20,8 @@ use crate::model::{
 };
 use crate::pool_api::{
     ActiveResult, ActivityEntry, ConnView, ConnectResult, ConnectionsBody, DeletedResult,
-    DisconnectResult, JobAccepted, ModeResult, PoolApi, PoolError, PoolRotateResult, RotateResult,
-    ScanResult, SwapIpResult,
+    DisconnectResult, JobAccepted, ModeResult, OpenedDir, PoolApi, PoolError, PoolRotateResult,
+    RotateResult, ScanResult, SwapIpResult,
 };
 
 const DEMO_EPOCH_MS: i64 = 1_796_947_200_000; // 2026-12-11T00:00:00Z
@@ -175,6 +175,74 @@ impl UiApi for DemoApi {
                 } else {
                     ActionResult::err(format!("provider {name} not found"))
                 }
+            }
+            UiAction::ModelTest {
+                provider, model, ..
+            } => {
+                let ok = st.snapshot.providers.iter().any(|p| &p.name == provider);
+                let status = if ok { 200 } else { 404 };
+                let preview = if ok {
+                    format!("pong from {model}")
+                } else {
+                    String::new()
+                };
+                let error = if ok {
+                    String::new()
+                } else {
+                    format!("unknown provider {provider:?}")
+                };
+                if ok {
+                    DemoApi::push_log(
+                        &mut st,
+                        LogLevel::Info,
+                        "model_test",
+                        format!("{provider}/{model}: HTTP 200"),
+                    );
+                    ActionResult::ok(format!("{provider}/{model}: HTTP 200 in 42 ms")).with_data(
+                        serde_json::json!({
+                            "provider": provider,
+                            "requested_provider": provider,
+                            "model": model,
+                            "requested_model": model,
+                            "status": status,
+                            "ok": true,
+                            "ms": 42,
+                            "content_preview": preview,
+                            "usage": {"total_tokens": 7},
+                            "error": "",
+                        }),
+                    )
+                } else {
+                    ActionResult::err(format!("model test returned HTTP {status}")).with_data(
+                        serde_json::json!({
+                            "provider": "",
+                            "requested_provider": provider,
+                            "model": model,
+                            "requested_model": model,
+                            "status": status,
+                            "ok": false,
+                            "ms": 3,
+                            "content_preview": preview,
+                            "usage": null,
+                            "error": error,
+                        }),
+                    )
+                }
+            }
+            UiAction::DeepAILogin { provider } => {
+                DemoApi::push_log(
+                    &mut st,
+                    LogLevel::Info,
+                    "deepai",
+                    format!("{provider}: sign-in window opened (demo)"),
+                );
+                ActionResult::ok(format!("{provider}: key sk-demo…1234 added (demo)")).with_data(
+                    serde_json::json!({
+                        "provider": provider,
+                        "username": "demo",
+                        "key": "sk-demo…1234",
+                    }),
+                )
             }
             UiAction::RevokeKey { name } => {
                 if let Some(k) = st.snapshot.keys.iter_mut().find(|k| &k.name == name) {
@@ -1235,6 +1303,12 @@ impl PoolApi for DemoPoolApi {
         st.status.latency_ms = 0;
         Ok(DisconnectResult {
             status: "disconnected".to_owned(),
+        })
+    }
+
+    fn open_config_dir(&self) -> Result<OpenedDir, PoolError> {
+        Ok(OpenedDir {
+            opened: "demo://wrouter/config".to_owned(),
         })
     }
 

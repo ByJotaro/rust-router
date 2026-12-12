@@ -91,7 +91,9 @@ fn request_text_maps_to_chat() {
     assert_eq!(chat["messages"][1]["content"], "Say hi.");
     assert_eq!(chat["max_completion_tokens"], 64);
     assert_eq!(chat["temperature"], 0.2);
-    assert_eq!(chat["metadata"]["trace"], "req-text");
+    // Go shapes metadata on the Response envelope, not the chat body.
+    assert!(chat.get("metadata").is_none());
+    assert!(chat.get("user").is_none());
 }
 
 #[test]
@@ -419,6 +421,78 @@ fn stream_split_tool_arguments_are_joined_exactly() {
     assert_eq!(item["name"], "get_weather");
     assert_eq!(item["arguments"], "{\"city\":\"Paris\"}");
     assert_eq!(item["call_id"], "call_x");
+}
+
+#[test]
+fn stream_split_tool_name_is_not_emitted_until_complete() {
+    use std::collections::HashSet;
+    let sse = concat!(
+        "data: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1730000004,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r\",\"type\":\"function\",\"function\":{\"name\":\"read\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1730000004,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"_file\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request)
+        .unwrap()
+        .with_allowed_tools(Some(HashSet::from(["read_file".to_string()])));
+    let mut events = event_list(&stream.push(sse.as_bytes()));
+    events.extend(event_list(&stream.finish()));
+    let added = find(&events, "response.output_item.added");
+    assert_eq!(added["item"]["name"], "read_file");
+    let deltas: String = events
+        .iter()
+        .filter(|(name, _)| name == "response.function_call_arguments.delta")
+        .map(|(_, event)| event["delta"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(deltas, "{\"path\":\"x\"}");
+    assert!(!events
+        .iter()
+        .any(|(_, event)| { event["item"].get("name").and_then(Value::as_str) == Some("read") }));
+    let completed = find(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["name"], "read_file",
+        "the completed item must carry the full name"
+    );
+}
+
+#[test]
+fn stream_declared_filter_drops_a_prefix_name_with_arguments() {
+    use std::collections::HashSet;
+    let sse = concat!(
+        "data: {\"id\":\"c4\",\"object\":\"chat.completion.chunk\",\"created\":1730000005,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request)
+        .unwrap()
+        .with_allowed_tools(Some(HashSet::from(["read_file".to_string()])));
+    let mut events = event_list(&stream.push(sse.as_bytes()));
+    events.extend(event_list(&stream.finish()));
+    assert!(!events.iter().any(|(name, _)| {
+        name == "response.output_item.added" || name == "response.function_call_arguments.delta"
+    }));
+    let completed = find(&events, "response.completed");
+    assert!(completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn stream_error_keeps_usage_from_the_same_frame() {
+    let raw = concat!(
+        "data: {\"error\":{\"message\":\"boom\",\"code\":\"server_error\"},",
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request).unwrap();
+    let mut frames = stream.push(raw.as_bytes());
+    frames.extend(stream.finish());
+    let events = event_list(&frames);
+    let failed = find(&events, "response.failed");
+    assert_eq!(failed["response"]["usage"]["input_tokens"], 4);
+    assert_eq!(failed["response"]["usage"]["output_tokens"], 1);
+    assert_eq!(failed["response"]["usage"]["total_tokens"], 5);
 }
 
 #[test]
@@ -835,4 +909,593 @@ fn stream_garbage_bytes_do_not_panic() {
     frames.extend(stream.finish());
     assert!(!frames.is_empty());
     assert!(stream.is_terminal());
+}
+
+fn translate_value(value: &Value) -> Value {
+    json(
+        &translate_request(
+            &serde_json::to_vec(value).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn request_instructions_accept_every_go_shape() {
+    // Array-form instructions flatten input_text/input_file text and ignore
+    // image parts; an object reads its `content`; a scalar is ignored
+    // instead of rejecting the request.
+    let array = json!({
+        "model": "m",
+        "instructions": [
+            {"type": "input_text", "text": "A"},
+            {"type": "input_file", "file_data": "B"},
+            {"type": "input_image", "image_url": "data:x"}
+        ],
+        "input": "hi"
+    });
+    let chat = translate_value(&array);
+    assert_eq!(chat["messages"][0]["role"], "system");
+    assert_eq!(chat["messages"][0]["content"], "AB");
+
+    let object = json!({
+        "model": "m",
+        "instructions": {"content": [{"type": "input_text", "text": "C"}]},
+        "input": "hi"
+    });
+    let chat = translate_value(&object);
+    assert_eq!(chat["messages"][0]["content"], "C");
+
+    let scalar = json!({"model": "m", "instructions": 42, "input": "hi"});
+    let chat = translate_value(&scalar);
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(chat["messages"][0]["role"], "user");
+}
+
+#[test]
+fn request_content_parts_follow_go_item_shape() {
+    let request = json!({
+        "model": "m",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "a"},
+                {"type": "output_text", "text": "b"},
+                {"type": "text", "text": "c"},
+                {"type": "input_image", "image_url": "https://img", "detail": "high"},
+                {"type": "input_file", "file_data": "d"},
+                {"type": "input_file", "file_url": "e"},
+                {"type": "input_file", "file_id": "ignored"},
+                {"type": "future_part", "text": "g"}
+            ]
+        }]
+    });
+    let chat = translate_value(&request);
+    let content = chat["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0], json!({"type": "text", "text": "abcdeg"}));
+    // Go drops input_image.detail.
+    assert_eq!(
+        content[1],
+        json!({"type": "image_url", "image_url": {"url": "https://img"}})
+    );
+}
+
+#[test]
+fn request_roles_and_assistant_content_match_go() {
+    let request = json!({
+        "model": "m",
+        "input": [
+            {"role": "developer", "content": "dev"},
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "function", "content": "legacy"},
+            {"role": "future_role", "content": "other"}
+        ]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(roles, vec!["system", "system", "assistant", "user", "user"]);
+    assert_eq!(messages[2]["content"], "answer");
+}
+
+#[test]
+fn request_easy_and_typed_message_items() {
+    let request = json!({
+        "model": "m",
+        "input": [
+            {"role": "user", "content": "easy"},
+            {"type": "message", "role": "assistant", "content": "typed"}
+        ]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "easy");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "typed");
+}
+
+#[test]
+fn request_function_calls_are_separate_assistant_messages() {
+    let request = json!({
+        "model": "m",
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "alpha", "arguments": "{}"},
+            {"type": "function_call", "name": "beta", "arguments": {"not": "a string"}},
+            {"type": "function_call"}
+        ]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for message in messages {
+        assert_eq!(message["role"], "assistant");
+        assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+        assert!(message.get("content").is_none());
+    }
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "c1");
+    assert_eq!(messages[1]["tool_calls"][0]["id"], "call_in_1");
+    assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], "");
+    assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "tool");
+}
+
+#[test]
+fn request_function_call_output_uses_name_and_array_parts() {
+    let request = json!({
+        "model": "m",
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "ok"},
+                {"type": "input_file", "file_data": "fd"},
+                {"type": "input_image", "image_url": "ignored"}
+            ]},
+            {"type": "function_call_output", "output": "loose"}
+        ]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["role"], "tool");
+    assert_eq!(messages[1]["content"], "okfd");
+    assert_eq!(messages[1]["tool_call_id"], "c1");
+    assert_eq!(messages[1]["name"], "read");
+    assert_eq!(messages[2]["tool_call_id"], "call_in_2");
+    assert!(messages[2].get("name").is_none());
+}
+
+#[test]
+fn request_reasoning_item_reference_and_unknown_items() {
+    let request = json!({
+        "model": "m",
+        "input": [
+            {"type": "reasoning", "summary": []},
+            {"type": "item_reference", "id": "item_1"},
+            {"type": "computer_call", "content": "clicked"}
+        ]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "clicked");
+}
+
+#[test]
+fn request_tools_flatten_and_passthrough_match_go() {
+    let request = json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [
+            {"type": "function", "name": "flat"},
+            {"type": "function", "function": {"name": "nested", "description": "N", "parameters": {"type": "object", "properties": {}}, "strict": true}},
+            {"type": "web_search"},
+            {"type": "function"},
+            {"type": "function", "name": "top", "description": "T", "parameters": null}
+        ]
+    });
+    let chat = translate_value(&request);
+    let tools = chat["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[0]["function"]["name"], "flat");
+    assert_eq!(tools[0]["function"]["description"], "flat");
+    assert_eq!(
+        tools[0]["function"]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(tools[1]["function"]["name"], "nested");
+    assert_eq!(tools[1]["function"]["description"], "N");
+    assert_eq!(tools[1]["function"]["strict"], true);
+    assert_eq!(tools[2], json!({"type": "web_search"}));
+    assert_eq!(tools[3]["function"]["name"], "top");
+    assert_eq!(tools[3]["function"]["description"], "T");
+
+    // A non-array tools value passes through verbatim; a non-object array
+    // entry makes Go return the whole raw value unchanged.
+    let object_tools = json!({"model": "m", "input": "hi", "tools": {"type": "web_search"}});
+    assert_eq!(
+        translate_value(&object_tools)["tools"],
+        json!({"type": "web_search"})
+    );
+    let bad_entry = json!({"model": "m", "input": "hi", "tools": [42]});
+    assert_eq!(translate_value(&bad_entry)["tools"], json!([42]));
+
+    let empty = json!({"model": "m", "input": "hi", "tools": []});
+    assert_eq!(translate_value(&empty)["tools"], json!([]));
+
+    // Go's []map decode turns null into an empty map (dropped), but a scalar
+    // entry fails the decode and leaves the raw array untouched.
+    let null_entry = json!({"model": "m", "input": "hi", "tools": [
+        null, {"type": "function", "name": "kept"}
+    ]});
+    let tools = &translate_value(&null_entry)["tools"];
+    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "kept");
+
+    // Go's responsesToolsEcho returns any valid non-null value verbatim.
+    let scalar = json!({"model": "m", "input": "hi", "tools": 42});
+    let parsed = parse_request(&serde_json::to_vec(&scalar).unwrap()).unwrap();
+    assert_eq!(ResponseContext::from_request(&parsed).tools, json!(42));
+}
+
+#[test]
+fn request_tool_choice_follows_go_gating() {
+    let allowed = json!({
+        "model": "m",
+        "input": "hi",
+        "tool_choice": {
+            "type": "allowed_tools",
+            "allowed_tools": [{"type": "function", "name": "f"}],
+            "mode": "auto"
+        }
+    });
+    let chat = translate_value(&allowed);
+    assert_eq!(
+        chat["tool_choice"],
+        json!({"type": "allowed_tools", "allowed_tools": [{"type": "function", "name": "f"}]})
+    );
+
+    let object_auto = json!({"model": "m", "input": "hi", "tool_choice": {"type": "auto"}});
+    assert!(translate_value(&object_auto).get("tool_choice").is_none());
+
+    let nested_function = json!({
+        "model": "m",
+        "input": "hi",
+        "tool_choice": {"type": "function", "function": {"name": "f"}}
+    });
+    assert!(translate_value(&nested_function)
+        .get("tool_choice")
+        .is_none());
+
+    let flat_function = json!({
+        "model": "m",
+        "input": "hi",
+        "tool_choice": {"type": "function", "name": "f"}
+    });
+    assert_eq!(
+        translate_value(&flat_function)["tool_choice"],
+        json!({"type": "function", "function": {"name": "f"}})
+    );
+
+    for choice in ["auto", "none", "required"] {
+        let request = json!({"model": "m", "input": "hi", "tool_choice": choice});
+        assert_eq!(translate_value(&request)["tool_choice"], choice);
+    }
+}
+
+#[test]
+fn request_reasoning_object_always_carries_summary() {
+    let summary_only = json!({
+        "model": "m",
+        "input": "hi",
+        "reasoning": {"summary": "auto"}
+    });
+    let chat = translate_value(&summary_only);
+    assert!(chat.get("reasoning_effort").is_none());
+    assert_eq!(chat["reasoning"], json!({"summary": "auto"}));
+
+    let effort_only = json!({
+        "model": "m",
+        "input": "hi",
+        "reasoning": {"effort": "high"}
+    });
+    let chat = translate_value(&effort_only);
+    assert_eq!(chat["reasoning_effort"], "high");
+    assert_eq!(chat["reasoning"], json!({"effort": "high", "summary": ""}));
+
+    let string_form = json!({"model": "m", "input": "hi", "reasoning": "low"});
+    let chat = translate_value(&string_form);
+    assert_eq!(chat["reasoning_effort"], "low");
+    assert_eq!(chat["reasoning"], json!({"effort": "low"}));
+
+    // A non-string member makes Go's struct decode fail for the whole block.
+    let wrong_type = json!({
+        "model": "m",
+        "input": "hi",
+        "reasoning": {"effort": "high", "summary": 3}
+    });
+    let chat = translate_value(&wrong_type);
+    assert!(chat.get("reasoning_effort").is_none());
+    assert!(chat.get("reasoning").is_none());
+}
+
+#[test]
+fn request_max_output_tokens_metadata_user_echo() {
+    let request = json!({
+        "model": "m",
+        "input": "hi",
+        "max_output_tokens": 0,
+        "metadata": {"trace": "t"},
+        "user": "u",
+        "text": {"format": {"type": "json_schema"}},
+        "truncation": "auto"
+    });
+    let chat = translate_value(&request);
+    assert_eq!(chat["max_completion_tokens"], 0);
+    assert!(chat.get("metadata").is_none());
+    assert!(chat.get("user").is_none());
+
+    let parsed = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+    let ctx = ResponseContext::from_request(&parsed);
+    assert_eq!(ctx.user, Value::Null);
+    assert_eq!(ctx.text, json!({"format": {"type": "text"}}));
+    assert_eq!(ctx.truncation, "disabled");
+    assert_eq!(ctx.metadata, json!({"trace": "t"}));
+    assert_eq!(ctx.max_output_tokens, Some(0));
+}
+
+#[test]
+fn response_tool_items_precede_message_and_share_call_ids() {
+    let body = json!({
+        "id": "chatcmpl-mix",
+        "created": 1730000100,
+        "model": "m",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "done",
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "b", "arguments": "{\"x\":1}"}}
+                ]
+            },
+            "finish_reason": "length"
+        }]
+    });
+    let request = parse_request(&fixture("request_text.json")).unwrap();
+    let ctx = ResponseContext::from_request(&request);
+    let response =
+        rr_responses::chat_completion_to_response(&serde_json::to_vec(&body).unwrap(), &ctx)
+            .unwrap();
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(
+        response["incomplete_details"],
+        json!({"reason": "max_output_tokens"})
+    );
+    let output = response["output"].as_array().unwrap();
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[0]["type"], "function_call");
+    assert_eq!(output[0]["id"], "call_a");
+    assert_eq!(output[0]["call_id"], "call_a");
+    assert_eq!(output[0]["status"], "completed");
+    assert_eq!(output[1]["id"], "call_b");
+    assert_eq!(output[2]["type"], "message");
+    assert_eq!(output[2]["status"], "completed");
+}
+
+#[test]
+fn response_no_choices_is_completed_empty_like_go() {
+    let body = json!({"id": "x", "model": "m", "choices": []});
+    let request = parse_request(&fixture("request_text.json")).unwrap();
+    let ctx = ResponseContext::from_request(&request);
+    let response =
+        rr_responses::chat_completion_to_response(&serde_json::to_vec(&body).unwrap(), &ctx)
+            .unwrap();
+    assert_eq!(response["status"], "completed");
+    assert_eq!(response["output"], json!([]));
+    assert_eq!(response["error"], Value::Null);
+}
+
+#[test]
+fn response_finish_error_uses_go_detail() {
+    let body = json!({
+        "id": "x",
+        "model": "m",
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "error"}]
+    });
+    let request = parse_request(&fixture("request_text.json")).unwrap();
+    let ctx = ResponseContext::from_request(&request);
+    let response =
+        rr_responses::chat_completion_to_response(&serde_json::to_vec(&body).unwrap(), &ctx)
+            .unwrap();
+    assert_eq!(response["status"], "failed");
+    assert_eq!(
+        response["error"],
+        json!({"code": "server_error", "message": "upstream error"})
+    );
+}
+
+#[test]
+fn stream_empty_completion_emits_empty_message_item() {
+    let raw = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request).unwrap();
+    let mut frames = stream.push(raw.as_bytes());
+    frames.extend(stream.finish());
+    let events = event_list(&frames);
+    assert_eq!(
+        names(&events),
+        vec![
+            "response.created",
+            "response.in_progress",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    let completed = find(&events, "response.completed");
+    assert_eq!(completed["response"]["output"][0]["content"][0]["text"], "");
+}
+
+#[test]
+fn stream_function_call_item_uses_call_id_and_completed_status() {
+    let events = run_stream(&fixture("stream_split_tool.sse"), usize::MAX);
+    let added = find(&events, "response.output_item.added");
+    assert_eq!(added["item"]["id"], "call_x");
+    assert_eq!(added["item"]["call_id"], "call_x");
+    let done = find(&events, "response.output_item.done");
+    assert_eq!(done["item"]["status"], "completed");
+    let completed = find(&events, "response.completed");
+    assert_eq!(completed["response"]["output"][0]["id"], "call_x");
+}
+
+#[test]
+fn stream_content_filter_incomplete_reports_max_output_tokens() {
+    let raw = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"},\"finish_reason\":\"content_filter\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request).unwrap();
+    let mut frames = stream.push(raw.as_bytes());
+    frames.extend(stream.finish());
+    let events = event_list(&frames);
+    let incomplete = find(&events, "response.incomplete");
+    assert_eq!(
+        incomplete["response"]["incomplete_details"],
+        json!({"reason": "max_output_tokens"})
+    );
+    assert_eq!(incomplete["response"]["output"][0]["status"], "completed");
+}
+
+#[test]
+fn inverse_assistant_calls_precede_text_and_synthesize_lone_output() {
+    let chat = json!({
+        "model": "m",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "thinking",
+                "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "", "content": "ok"}
+        ]
+    });
+    let responses =
+        json(&rr_responses::translate_chat_request(&serde_json::to_vec(&chat).unwrap()).unwrap());
+    let input = responses["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["type"], "function_call");
+    assert_eq!(input[0]["call_id"], "call_gen_0");
+    assert_eq!(input[1]["type"], "message");
+    assert_eq!(input[1]["content"], "thinking");
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["call_id"], "call_gen_0");
+
+    let lone = json!({
+        "model": "m",
+        "messages": [{"role": "tool", "name": "read", "content": "ok"}]
+    });
+    let responses =
+        json(&rr_responses::translate_chat_request(&serde_json::to_vec(&lone).unwrap()).unwrap());
+    let input = responses["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["type"], "function_call");
+    assert_eq!(input[0]["call_id"], "call_gen_0");
+    assert_eq!(input[0]["name"], "read");
+    assert_eq!(input[1]["call_id"], "call_gen_0");
+}
+
+#[test]
+fn response_content_filter_maps_to_incomplete_like_go() {
+    let body = json!({
+        "id": "x",
+        "model": "m",
+        "choices": [{"message": {"role": "assistant", "content": "part"}, "finish_reason": "content_filter"}]
+    });
+    let request = parse_request(&fixture("request_text.json")).unwrap();
+    let ctx = ResponseContext::from_request(&request);
+    let response =
+        rr_responses::chat_completion_to_response(&serde_json::to_vec(&body).unwrap(), &ctx)
+            .unwrap();
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(
+        response["incomplete_details"],
+        json!({"reason": "content_filter"})
+    );
+}
+
+#[test]
+fn response_usage_details_follow_go_unmarshal_order() {
+    let body = json!({
+        "id": "x",
+        "model": "m",
+        "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 0,
+            "cache_read": 7,
+            "reasoning_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+        }
+    });
+    let request = parse_request(&fixture("request_text.json")).unwrap();
+    let ctx = ResponseContext::from_request(&request);
+    let response =
+        rr_responses::chat_completion_to_response(&serde_json::to_vec(&body).unwrap(), &ctx)
+            .unwrap();
+    // Go keeps total_tokens as sent (no derived sum), takes cached_tokens
+    // from the flat cache_read when details are absent, maps a present
+    // details object even when its key is missing, and lets a positive flat
+    // reasoning_tokens value override the details counter.
+    assert_eq!(response["usage"]["total_tokens"], 0);
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        7
+    );
+    assert_eq!(
+        response["usage"]["output_tokens_details"]["reasoning_tokens"],
+        5
+    );
+
+    let empty_details = json!({
+        "id": "x",
+        "model": "m",
+        "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5,
+            "cache_read": 7,
+            "prompt_tokens_details": {},
+            "completion_tokens_details": {}
+        }
+    });
+    let response = rr_responses::chat_completion_to_response(
+        &serde_json::to_vec(&empty_details).unwrap(),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        0
+    );
+    assert_eq!(
+        response["usage"]["output_tokens_details"]["reasoning_tokens"],
+        0
+    );
 }

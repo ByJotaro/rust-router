@@ -219,6 +219,9 @@ impl ProviderInput {
             disabled_models: existing
                 .map(|p| p.disabled_models.clone())
                 .unwrap_or_default(),
+            model_map: existing.map(|p| p.model_map.clone()).unwrap_or_default(),
+            fallbacks: existing.map(|p| p.fallbacks.clone()).unwrap_or_default(),
+            key_proxies: existing.map(|p| p.key_proxies.clone()).unwrap_or_default(),
             model_reasoning: existing
                 .map(|p| p.model_reasoning.clone())
                 .unwrap_or_default(),

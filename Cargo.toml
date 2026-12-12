@@ -17,6 +17,7 @@ members = [
   "bins/panel",
   "bins/mockup",
   "bins/gate-probe",
+  "bins/port-audit",
 ]
 
 [workspace.package]

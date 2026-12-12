@@ -1,0 +1,50 @@
+{
+  "id": "POOL-LEASE-REDRAW",
+  "kind": "pool",
+  "priority": "P0",
+  "upstream": {
+    "file": "internal/pool/pool.go",
+    "symbol": "Manager.Acquire / Manager.RedrawOne",
+    "lines": "860-930,1124-1180"
+  },
+  "rust": {
+    "file": "crates/pool/src/manager.rs",
+    "symbol": "Manager.acquire / Manager.redraw",
+    "lines": "851-1000,1504-1570"
+  },
+  "contract": "A v1 lease is a confirmation handle, not an exclusive worker lock: acquire returns one serving lane with an id and address, release of a known id confirms and release of an unknown id is a 409 (as the pinned Go handler does). Redraw replaces exactly one managed lane with a fresh address while preserving the pool size; a static lane, unknown selector or busy rotate is refused with the Go handler's 409, and a failed replacement rolls back without shrinking.",
+  "inputs": [
+    "pool of N up lanes with distinct /64 groups where possible",
+    "POST /api/v1/pool/acquire",
+    "POST /api/v1/pool/release for a known and an unknown id",
+    "POST /api/v1/pool/redraw {slot|port|id}"
+  ],
+  "outputs": [
+    "acquire returns one lane with an id and address",
+    "distinct-/64 pick across a round; no duplicate group before the round resets",
+    "release known => released; release unknown => 409 unknown lease",
+    "redraw => exactly one managed slot changed, old address gone, pool size unchanged",
+    "redraw on a static lane => 409 static backend (the managed lane stays)"
+  ],
+  "errors": [
+    "no healthy lane => 409, not an invented lane",
+    "unknown selector => 409 as documented by the Go v1 handler",
+    "busy rotate/redraw => 409"
+  ],
+  "state": [
+    "lane leases and owners",
+    "per-lane address and /64 group",
+    "pool epoch"
+  ],
+  "probe": "port/judge/cases/pool/lease-redraw.toml",
+  "status": "contract",
+  "evidence": [
+    "port/reports/POOL-LEASE-REDRAW.json (oracle exit 0, rust exit 0, mutation static-guard-off caught)",
+    "crates/pool/src/api.rs::tests::v1_redraw_one_lane_replaces_only_that_address_and_keeps_size",
+    "crates/pool/src/api.rs::tests::v1_release_unknown_is_conflict_like_go",
+    "crates/pool/src/api.rs::tests::v1_acquire_without_a_healthy_lane_is_conflict_not_an_invented_lane",
+    "crates/pool/src/api.rs::tests::v1_redraw_refuses_a_static_lane",
+    "Go oracle: internal/pool tests pinned in port/UPSTREAM.lock"
+  ],
+  "divergence": "none; the contract wording was corrected to the pinned Go v1 handler (non-exclusive v1 leases and 409-family refusals, no 503 on these paths)"
+}

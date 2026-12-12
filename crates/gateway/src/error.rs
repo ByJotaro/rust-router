@@ -60,11 +60,11 @@ impl GatewayError {
         };
         let retry = |ra: &Option<String>| retry_after_s(ra);
         match self {
-            GatewayError::NoCandidates { model } => GateError {
+            GatewayError::NoCandidates { .. } => GateError {
                 kind: GateErrorKind::Shape,
                 status: 404,
                 retry_after_s: None,
-                body: format!("no provider serves model: {model}"),
+                body: "no provider serves model".to_string(),
                 lane_id: None,
             },
             GatewayError::ModelLocked { model } => GateError {
@@ -209,9 +209,7 @@ impl GatewayError {
 
     pub fn message(&self) -> String {
         match self {
-            GatewayError::NoCandidates { model } => {
-                format!("no provider serves model: {model}")
-            }
+            GatewayError::NoCandidates { .. } => "no provider serves model".to_string(),
             GatewayError::ModelLocked { model } => {
                 format!("model {model} is locked after repeated failures")
             }

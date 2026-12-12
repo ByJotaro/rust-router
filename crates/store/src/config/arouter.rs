@@ -636,3 +636,157 @@ impl ArouterConfig {
         Ok(next)
     }
 }
+
+/// Names of YAML keys the Go schema does not define (including nested ones).
+///
+/// `serde` ignores unknown fields by default, exactly like Go's yaml.v3, so a
+/// typo silently changes behaviour unless it is reported. The templates come
+/// from the Rust defaults: every key they contain is known; a mapping absent
+/// from the template is either a free-form map (headers, model_map) or an
+/// unknown key. `providers` and `keys` are dynamic collections and get their
+/// element templates explicitly.
+pub fn unknown_key_warnings(path: &Path) -> Vec<String> {
+    let Ok(text) = read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+        return Vec::new();
+    };
+    let Ok(top) = serde_yaml::to_value(ArouterConfig::default()) else {
+        return Vec::new();
+    };
+    let Ok(mut provider_tpl) = serde_yaml::to_value(ProviderConf::default()) else {
+        return Vec::new();
+    };
+    if let (serde_yaml::Value::Mapping(map), Ok(canary)) = (
+        &mut provider_tpl,
+        serde_yaml::to_value(CanaryConf::default()),
+    ) {
+        map.insert(serde_yaml::Value::String("canary".into()), canary);
+    }
+    let key_tpl = serde_yaml::to_value(KeyConf::default()).unwrap_or(serde_yaml::Value::Null);
+    let serde_yaml::Value::Mapping(input) = value else {
+        return Vec::new();
+    };
+    let serde_yaml::Value::Mapping(known) = top else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, value) in &input {
+        let Some(name) = key.as_str() else { continue };
+        match name {
+            "providers" => {
+                if let serde_yaml::Value::Mapping(providers) = value {
+                    for (provider, body) in providers {
+                        if let Some(provider) = provider.as_str() {
+                            collect_unknown(
+                                body,
+                                &provider_tpl,
+                                &format!("providers.{provider}"),
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+            }
+            "keys" => {
+                if let serde_yaml::Value::Sequence(keys) = value {
+                    for (index, body) in keys.iter().enumerate() {
+                        collect_unknown(body, &key_tpl, &format!("keys[{index}]"), &mut out);
+                    }
+                }
+            }
+            _ => match known.get(key) {
+                Some(template) => collect_unknown(value, template, name, &mut out),
+                None => out.push(name.to_string()),
+            },
+        }
+    }
+    out
+}
+
+fn collect_unknown(
+    input: &serde_yaml::Value,
+    template: &serde_yaml::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    // Empty mappings are free-form maps (`headers`, `model_map`, `key_proxies`):
+    // their keys are data, not schema fields.
+    if matches!(template, serde_yaml::Value::Mapping(template) if template.is_empty()) {
+        return;
+    }
+    match (input, template) {
+        (serde_yaml::Value::Mapping(input), serde_yaml::Value::Mapping(template)) => {
+            for (key, value) in input {
+                let Some(name) = key.as_str() else { continue };
+                let child = format!("{path}.{name}");
+                match template.get(key) {
+                    Some(template) => collect_unknown(value, template, &child, out),
+                    None => out.push(child),
+                }
+            }
+        }
+        (serde_yaml::Value::Sequence(input), serde_yaml::Value::Sequence(template)) => {
+            if let Some(template) = template.first() {
+                for (index, value) in input.iter().enumerate() {
+                    collect_unknown(value, template, &format!("{path}[{index}]"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod unknown_key_tests {
+    use super::*;
+
+    fn warnings_for(yaml: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, yaml).expect("write config");
+        unknown_key_warnings(&path)
+    }
+
+    #[test]
+    fn names_top_level_and_nested_unknown_keys() {
+        let warnings = warnings_for(
+            r#"
+server: {host: 127.0.0.1, port: 19031}
+providers:
+  mock:
+    type: openai
+    base_url: http://127.0.0.1:19100/v1
+    models: [mock-model]
+    mystery_key: 1
+    headers: {X-Foo: bar}
+unknown_top: 1
+"#,
+        );
+        assert!(
+            warnings.iter().any(|w| w == "unknown_top"),
+            "top-level key must be named: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w == "providers.mock.mystery_key"),
+            "nested provider key must be named: {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("headers")),
+            "free-form maps must not be reported: {warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("base_url") || w.contains("models")),
+            "known keys must not be reported: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_yaml_yields_no_warning_list() {
+        let warnings = warnings_for("server: [\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}

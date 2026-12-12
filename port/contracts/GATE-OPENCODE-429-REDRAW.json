@@ -1,0 +1,51 @@
+{
+  "id": "GATE-OPENCODE-429-REDRAW",
+  "kind": "transport",
+  "priority": "P0",
+  "upstream": {
+    "file": "internal/route/transport_cli.go",
+    "symbol": "cliSweep.RoundTrip",
+    "lines": "1653-2100"
+  },
+  "rust": {
+    "file": "crates/gateway/src/router.rs",
+    "symbol": "request_redraw",
+    "lines": "651-700"
+  },
+  "contract": "A day-scale 429 from the opencode free tier spends the (session, egress) pair, not the fleet: the refused lane is put on a 60 s cooldown, its conversation session is retired, and a redraw is scheduled after its last in-flight stream ends; requests continue on other live lanes, and no provider-wide wall parks the router until midnight.",
+  "inputs": [
+    "canonical opencode free-tier request (body, session, headers, TLS shape)",
+    "lane set with at least one live lane",
+    "429 FreeUsageLimitError with Retry-After >= 1800s",
+    "429 FreeUsageLimitError with Retry-After < 1800s",
+    "pool with two lanes, then no healthy lane"
+  ],
+  "outputs": [
+    "next request dispatched to a different lane that has not refused",
+    "one redraw for the refused lane after its in-flight streams end",
+    "short cooldown (60 s) instead of a day-scale park",
+    "200 returned whenever any live lane still serves the canonical shape"
+  ],
+  "errors": [
+    "429 after every tried lane refused in the same turn",
+    "pool exhaustion after those refusals keeps the upstream 429, not a synthetic 503",
+    "403/400 upstream is passed through unchanged, never converted to 200"
+  ],
+  "state": [
+    "lane book keyed by lane id",
+    "/64 group book keyed by IPv6 prefix",
+    "session binding keyed by conversation and egress",
+    "no global provider wall state"
+  ],
+  "probe": "port/judge/cases/gate/429-redraw.toml",
+  "status": "contract",
+  "evidence": [
+    "port/reports/GATE-OPENCODE-429-REDRAW.json (oracle exit 0, rust exit 0, mutation restore-synthetic-503 caught)",
+    "crates/gateway/tests/pool_gate_loop.rs::day_scale_429_releases_repairs_and_retries_the_same_body",
+    "crates/gateway/tests/pool_gate_loop.rs::exhausted_lanes_return_the_gate_429_not_a_synthetic_503",
+    "crates/gateway/tests/pool_gate_loop.rs::terminal_gate_403_is_passed_through_without_burning_a_lane",
+    "crates/gateway/tests/pool_gate_loop.rs::terminal_gate_400_is_passed_through_unchanged",
+    "Go oracle: internal/route transport_cli tests pinned in port/UPSTREAM.lock"
+  ],
+  "divergence": "implementation timing is our 60 s mark + deferred redraw; the observable verdicts, lane walk and session retirement match the Go oracle"
+}

@@ -4,15 +4,18 @@
 //!
 //! * `instructions` becomes one leading `system` message;
 //! * string `input` becomes one `user` message;
-//! * input messages become chat messages, `function_call` items become
-//!   assistant `tool_calls` (consecutive calls share one assistant message),
-//!   `function_call_output` items become `tool` messages;
+//! * input messages become chat messages, each `function_call` item becomes
+//!   its own assistant `tool_calls` message (Go shape), and
+//!   `function_call_output` items become `tool` messages carrying the pending
+//!   call's name;
 //! * every other item type (including `item_reference`) is read as a message,
 //!   the same default branch Go uses; an item with no content is skipped;
 //! * `input_file` content parts flatten to prompt text (`file_data`, else
 //!   `file_url`) instead of a chat `type:"file"` part upstreams reject;
 //! * `previous_response_id` and `store` are echoed on the Response envelope
 //!   but never resolved to stored items (stateless, Go semantics);
+//! * `metadata` and `user` shape only the Response envelope, never the chat
+//!   body (Go `responsesInToChat`);
 //! * flat Responses tools become nested chat tools; non-function tools pass
 //!   through untouched;
 //! * `max_output_tokens` becomes `max_completion_tokens` (or `max_tokens`
@@ -23,15 +26,12 @@
 use serde_json::{json, Map, Value};
 
 use crate::error::AdapterError;
-use crate::model::{flatten_text, ChatRequestOptions, ResponsesRequest};
+use crate::model::{content_text_and_images, flatten_text, ChatRequestOptions, ResponsesRequest};
 
 #[derive(Default)]
 struct InputState {
-    /// Index of the assistant message that may still receive tool calls.
-    append_to: Option<usize>,
     pending_call_id: Option<String>,
     pending_name: Option<String>,
-    last_call_id: Option<String>,
 }
 
 /// Convert a validated Responses request into a Chat Completions body.
@@ -39,14 +39,12 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
     let mut messages: Vec<Value> = Vec::new();
 
     if let Some(instr) = req.instructions.as_ref().filter(|v| !v.is_null()) {
+        // Go accepts a string or any other shape: non-strings are flattened
+        // through `responsesContentToText` (an object reads its `content`),
+        // and an unrenderable shape contributes nothing instead of failing.
         let text = match instr {
             Value::String(s) => s.clone(),
-            Value::Array(_) => flatten_text(instr),
-            _ => {
-                return Err(AdapterError::invalid(
-                    "field 'instructions' must be a string or an array of content parts",
-                ))
-            }
+            other => flatten_text(other),
         };
         if !text.trim().is_empty() {
             messages.push(json!({"role": "system", "content": text}));
@@ -100,12 +98,9 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
         Value::Bool(opts.force_stream || req.stream()),
     );
 
+    // Go forwards `max_output_tokens` verbatim (pointer non-nil => present);
+    // the provider, not the adapter, decides what value is acceptable.
     if let Some(max) = req.max_output_tokens {
-        if max <= 0 {
-            return Err(AdapterError::invalid(
-                "field 'max_output_tokens' must be positive",
-            ));
-        }
         body.insert(opts.max_tokens_field.key().into(), json!(max));
     }
     if let Some(t) = req.temperature {
@@ -114,10 +109,10 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
     if let Some(p) = req.top_p {
         body.insert("top_p".into(), json!(p));
     }
+    // Go inserts `tools` whenever the request carries a non-null value, even
+    // an empty array or an unknown non-array shape (passed through verbatim).
     if let Some(tools) = tools_to_chat(req.tools.as_ref())? {
-        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-            body.insert("tools".into(), tools);
-        }
+        body.insert("tools".into(), tools);
     }
     if let Some(choice) = tool_choice_to_chat(req.tool_choice.as_ref()) {
         body.insert("tool_choice".into(), choice);
@@ -125,14 +120,8 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
     if let Some(parallel) = req.parallel_tool_calls {
         body.insert("parallel_tool_calls".into(), Value::Bool(parallel));
     }
-    if let Some(user) = req.user.as_deref().filter(|s| !s.is_empty()) {
-        body.insert("user".into(), Value::String(user.to_string()));
-    }
-    if let Some(Value::Object(meta)) = req.metadata.as_ref() {
-        if !meta.is_empty() {
-            body.insert("metadata".into(), Value::Object(meta.clone()));
-        }
-    }
+    // `metadata` and `user` shape the Response envelope only; Go never puts
+    // them in the chat body.
     let (effort, reasoning) = reasoning_to_chat(req.reasoning.as_ref());
     if let Some(effort) = effort {
         body.insert("reasoning_effort".into(), Value::String(effort));
@@ -168,7 +157,7 @@ fn push_input_item(
         // forward-compatible item types. An `item_reference` carries no
         // content on a stateless gateway, so the empty-content guard in
         // `push_message_item` skips it instead of failing the turn.
-        _ => push_message_item(messages, state, obj, index),
+        _ => push_message_item(messages, state, obj),
     }
 }
 
@@ -176,106 +165,48 @@ fn push_message_item(
     messages: &mut Vec<Value>,
     state: &mut InputState,
     obj: &Map<String, Value>,
-    index: usize,
 ) -> Result<(), AdapterError> {
     let raw_role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
     let role = match raw_role {
         "assistant" => "assistant",
-        "tool" | "function" => "tool",
+        "tool" => "tool",
         "system" | "developer" => "system",
         "user" => "user",
         _ => "user",
     };
 
     if role == "tool" {
+        // Go's default branch for a role:"tool" item takes only the pending
+        // call id; an item-level tool_call_id/call_id is not consulted, and
+        // it never synthesizes a missing assistant call.
         let text = output_text(obj.get("content"));
-        let call_id = obj
-            .get("tool_call_id")
-            .or_else(|| obj.get("call_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| state.pending_call_id.clone())
-            .or_else(|| state.last_call_id.clone())
-            .unwrap_or_else(|| format!("call_in_{index}"));
-        ensure_call_for_output(messages, state, &call_id, obj, index);
+        let call_id = state.pending_call_id.take().unwrap_or_default();
         messages.push(json!({
             "role": "tool",
             "content": text,
             "tool_call_id": call_id,
         }));
-        state.append_to = None;
-        state.pending_call_id = None;
-        state.pending_name = None;
         return Ok(());
     }
 
-    let content = chat_content(obj.get("content"));
-    let Some(content) = content else {
-        // Assistant messages may legally carry no content (tool-call turns);
-        // an empty user/system message is not an upstream turn, so skip it.
+    let raw_content = obj.get("content").unwrap_or(&Value::Null);
+    let (text, images) = content_text_and_images(raw_content);
+    if text.trim().is_empty() && images.is_empty() {
+        // Empty user/system messages are not upstream turns; Go skips them.
         return Ok(());
-    };
+    }
 
-    if role == "assistant" {
-        if let Some(idx) = state.append_to {
-            if let Some(existing) = messages.get_mut(idx) {
-                if existing.get("role").and_then(Value::as_str) == Some("assistant") {
-                    merge_assistant_content(existing, content);
-                    return Ok(());
-                }
-            }
+    if images.is_empty() {
+        messages.push(json!({"role": role, "content": text}));
+    } else {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !text.trim().is_empty() {
+            parts.push(json!({"type": "text", "text": text}));
         }
-        let msg = json!({"role": "assistant", "content": content});
-        messages.push(msg);
-        state.append_to = Some(messages.len() - 1);
-        return Ok(());
+        parts.extend(images);
+        messages.push(json!({"role": role, "content": parts}));
     }
-
-    messages.push(json!({"role": role, "content": content}));
-    state.append_to = None;
     Ok(())
-}
-
-fn merge_assistant_content(message: &mut Value, content: Value) {
-    if let Some(obj) = message.as_object_mut() {
-        match (obj.get_mut("content"), content) {
-            (Some(Value::Null), content) => {
-                obj.insert("content".into(), content);
-            }
-            (Some(Value::String(existing)), Value::String(new_text)) => {
-                if existing.is_empty() {
-                    *existing = new_text;
-                } else if !new_text.is_empty() {
-                    existing.push('\n');
-                    existing.push_str(&new_text);
-                }
-            }
-            (Some(Value::String(existing)), Value::Array(parts)) => {
-                let mut out = Vec::with_capacity(parts.len() + 1);
-                if !existing.is_empty() {
-                    out.push(json!({"type": "text", "text": existing.clone()}));
-                }
-                out.extend(parts);
-                obj.insert("content".into(), Value::Array(out));
-            }
-            (Some(Value::Array(existing)), Value::String(new_text)) => {
-                if !new_text.is_empty() {
-                    existing.push(json!({"type": "text", "text": new_text}));
-                }
-            }
-            (Some(Value::Array(existing)), Value::Array(mut parts)) => {
-                existing.append(&mut parts);
-            }
-            (Some(existing), content) => {
-                *existing = content;
-            }
-            (None, content) => {
-                obj.insert("content".into(), content);
-            }
-        }
-    }
 }
 
 fn push_function_call_item(
@@ -284,63 +215,34 @@ fn push_function_call_item(
     obj: &Map<String, Value>,
     index: usize,
 ) -> Result<(), AdapterError> {
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool")
-        .to_string();
-    let call_id = obj
+    let name = match obj.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => name,
+        _ => "tool",
+    };
+    let call_id = match obj
         .get("call_id")
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("call_in_{index}"));
+    {
+        Some(id) => id.to_string(),
+        None => format!("call_in_{index}"),
+    };
     let arguments = arguments_text(obj.get("arguments"));
 
-    let tool_call = json!({
-        "id": call_id,
-        "type": "function",
-        "function": {"name": name, "arguments": arguments},
-    });
+    // Go emits one assistant message per function_call item (no merging of
+    // consecutive calls) and adds no `content` key at all.
+    messages.push(json!({
+        "role": "assistant",
+        "tool_calls": [{
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }],
+    }));
 
-    let attach_at = state
-        .append_to
-        .filter(|idx| {
-            messages
-                .get(*idx)
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("assistant")
-        })
-        .unwrap_or_else(|| {
-            messages.push(json!({"role": "assistant", "content": null, "tool_calls": []}));
-            messages.len() - 1
-        });
-
-    if let Some(message) = messages.get_mut(attach_at) {
-        if let Some(obj) = message.as_object_mut() {
-            if !obj.contains_key("content") {
-                obj.insert("content".into(), Value::Null);
-            }
-            let calls = obj
-                .entry("tool_calls")
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(list) = calls.as_array_mut() {
-                list.push(tool_call);
-            } else {
-                *calls = json!([tool_call]);
-            }
-        }
-    }
-    state.append_to = Some(attach_at);
-
-    state.pending_call_id = Some(call_id.clone());
-    state.pending_name = Some(name);
-    state.last_call_id = Some(call_id);
+    state.pending_call_id = Some(call_id);
+    state.pending_name = Some(name.to_string());
     Ok(())
 }
 
@@ -350,195 +252,46 @@ fn push_function_call_output_item(
     obj: &Map<String, Value>,
     index: usize,
 ) -> Result<(), AdapterError> {
-    let call_id = obj
+    let mut call_id = match obj
         .get("call_id")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| state.pending_call_id.clone())
-        .or_else(|| state.last_call_id.clone())
-        .unwrap_or_else(|| format!("call_in_{index}"));
-    ensure_call_for_output(messages, state, &call_id, obj, index);
-    messages.push(json!({
-        "role": "tool",
-        "content": output_text(obj.get("output")),
-        "tool_call_id": call_id,
-    }));
-    state.append_to = None;
+    {
+        Some(id) => id.to_string(),
+        None => state.pending_call_id.clone().unwrap_or_default(),
+    };
+    if call_id.is_empty() {
+        call_id = format!("call_in_{index}");
+    }
+    let text = output_text(obj.get("output"));
+    let mut message = Map::new();
+    message.insert("role".into(), Value::String("tool".into()));
+    message.insert("content".into(), Value::String(text));
+    message.insert("tool_call_id".into(), Value::String(call_id));
+    // Go attaches the pending function name to the tool result, then clears
+    // the pending call id; it never invents an assistant call for a lone
+    // function_call_output item.
+    if let Some(name) = state.pending_name.take().filter(|name| !name.is_empty()) {
+        message.insert("name".into(), Value::String(name));
+    }
+    messages.push(Value::Object(message));
     state.pending_call_id = None;
-    state.pending_name = None;
     Ok(())
 }
 
-/// A tool result must follow an assistant tool call in chat completions.
-/// When the client omitted the call (omp does), synthesize the matching call
-/// item instead of producing an invalid message sequence.
-fn ensure_call_for_output(
-    messages: &mut Vec<Value>,
-    state: &mut InputState,
-    call_id: &str,
-    obj: &Map<String, Value>,
-    _index: usize,
-) {
-    let pending_matches = state.pending_call_id.as_deref() == Some(call_id)
-        || state.last_call_id.as_deref() == Some(call_id);
-    if pending_matches || has_tool_call(messages, call_id) {
-        return;
-    }
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool");
-    let msg = json!({
-        "role": "assistant",
-        "content": null,
-        "tool_calls": [{
-            "id": call_id,
-            "type": "function",
-            "function": {"name": name, "arguments": "{}"},
-        }],
-    });
-    messages.push(msg);
-    state.last_call_id = Some(call_id.to_string());
-}
-
-fn has_tool_call(messages: &[Value], call_id: &str) -> bool {
-    messages.iter().any(|message| {
-        message
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .any(|call| call.get("id").and_then(Value::as_str) == Some(call_id))
-            })
-            .unwrap_or(false)
-    })
-}
-
 fn arguments_text(raw: Option<&Value>) -> String {
+    // Go decodes `arguments` as a string; any other JSON type becomes "".
     match raw {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
+        _ => String::new(),
     }
 }
 
 fn output_text(raw: Option<&Value>) -> String {
     match raw {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(_)) => flatten_text(raw.unwrap_or(&Value::Null)),
-        Some(Value::Object(obj)) => {
-            if obj.contains_key("text") || obj.contains_key("content") {
-                flatten_text(&Value::Object(obj.clone()))
-            } else {
-                Value::Object(obj.clone()).to_string()
-            }
-        }
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
-    }
-}
-
-/// Map Responses message content (string or parts) to a chat message content.
-fn chat_content(raw: Option<&Value>) -> Option<Value> {
-    match raw {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            if s.trim().is_empty() {
-                None
-            } else {
-                Some(Value::String(s.clone()))
-            }
-        }
-        Some(Value::Array(parts)) => {
-            let mut text = String::new();
-            let mut non_text: Vec<Value> = Vec::new();
-            for part in parts {
-                let Some(obj) = part.as_object() else {
-                    continue;
-                };
-                let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                match typ {
-                    "input_text" | "output_text" | "text" => {
-                        if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                            text.push_str(t);
-                        }
-                    }
-                    "input_image" => {
-                        if let Some(url) = obj.get("image_url").and_then(Value::as_str) {
-                            if !url.is_empty() {
-                                let mut image_url = serde_json::Map::new();
-                                image_url.insert("url".into(), Value::String(url.to_string()));
-                                if let Some(detail) = obj.get("detail").and_then(Value::as_str) {
-                                    if !detail.is_empty() {
-                                        image_url
-                                            .insert("detail".into(), Value::String(detail.into()));
-                                    }
-                                }
-                                non_text.push(json!({
-                                    "type": "image_url",
-                                    "image_url": Value::Object(image_url),
-                                }));
-                            }
-                        }
-                    }
-                    "input_file" => {
-                        // Go flattens a file attachment into prompt text
-                        // (`responsesItemContent`): inline `file_data`, else
-                        // `file_url`. `file_id`/`filename` alone carry no
-                        // content and are dropped. Chat `type:"file"` parts
-                        // are rejected by upstreams, so never emit one.
-                        let inline = obj.get("file_data").and_then(Value::as_str).unwrap_or("");
-                        if !inline.is_empty() {
-                            text.push_str(inline);
-                        } else if let Some(url) = obj
-                            .get("file_url")
-                            .and_then(Value::as_str)
-                            .filter(|u| !u.is_empty())
-                        {
-                            text.push_str(url);
-                        }
-                    }
-                    _ => {
-                        if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                            text.push_str(t);
-                        }
-                    }
-                }
-            }
-            if non_text.is_empty() {
-                if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(Value::String(text))
-                }
-            } else {
-                let mut out = Vec::with_capacity(non_text.len() + 1);
-                if !text.trim().is_empty() {
-                    out.push(json!({"type": "text", "text": text}));
-                }
-                out.extend(non_text);
-                Some(Value::Array(out))
-            }
-        }
-        Some(Value::Object(obj)) => {
-            if let Some(inner) = obj.get("content") {
-                chat_content(Some(inner))
-            } else if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(Value::String(text.to_string()))
-                }
-            } else {
-                None
-            }
-        }
-        Some(_) => None,
+        Some(value) => content_text_and_images(value).0,
+        None => String::new(),
     }
 }
 
@@ -546,14 +299,20 @@ fn tools_to_chat(raw: Option<&Value>) -> Result<Option<Value>, AdapterError> {
     let raw = match raw {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(items)) => items,
-        Some(_) => return Err(AdapterError::invalid("field 'tools' must be an array")),
+        // Go passes an unknown tools shape through verbatim instead of
+        // rejecting the turn.
+        Some(other) => return Ok(Some(other.clone())),
     };
+    // Go decodes into `[]map[string]any`: a JSON null becomes an empty map
+    // (and is dropped for having no name), while any other non-object entry
+    // fails the decode and Go returns the whole raw value unchanged.
+    if raw.iter().any(|tool| !tool.is_object() && !tool.is_null()) {
+        return Ok(Some(Value::Array(raw.clone())));
+    }
     let mut out = Vec::with_capacity(raw.len());
-    for (index, tool) in raw.iter().enumerate() {
+    for tool in raw {
         let Some(obj) = tool.as_object() else {
-            return Err(AdapterError::invalid(format!(
-                "tools[{index}] must be an object"
-            )));
+            continue;
         };
         let typ = obj
             .get("type")
@@ -564,68 +323,44 @@ fn tools_to_chat(raw: Option<&Value>) -> Result<Option<Value>, AdapterError> {
             continue;
         }
         let function = obj.get("function").and_then(Value::as_object);
-        let name = obj
-            .get("name")
+        // Go's `responseToolFields`: a nested chat function is consulted
+        // first, then the flat responses shape, then the defaults.
+        let name = function
+            .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .or_else(|| function.and_then(|f| f.get("name")).and_then(Value::as_str))
-            .map(str::trim)
-            .unwrap_or_default();
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .unwrap_or("");
         if name.is_empty() {
             // Unnamed tools can never validate upstream; drop instead of
             // turning the whole turn into a 400.
             continue;
         }
-        let description = obj
-            .get("description")
+        let description = function
+            .and_then(|f| f.get("description"))
             .and_then(Value::as_str)
-            .or_else(|| {
-                function
-                    .and_then(|f| f.get("description"))
-                    .and_then(Value::as_str)
-            })
-            .map(str::trim)
+            .or_else(|| obj.get("description").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .unwrap_or(name);
-        let parameters = obj
-            .get("parameters")
-            .or_else(|| function.and_then(|f| f.get("parameters")))
-            .map(normalize_parameters)
+        let parameters = function
+            .and_then(|f| f.get("parameters"))
+            .filter(|value| !value.is_null())
+            .or_else(|| obj.get("parameters").filter(|value| !value.is_null()))
+            .cloned()
             .unwrap_or_else(empty_parameters);
+        let strict = function
+            .and_then(|f| f.get("strict"))
+            .filter(|value| !value.is_null())
+            .or_else(|| obj.get("strict").filter(|value| !value.is_null()));
         let mut function_obj = Map::new();
         function_obj.insert("name".into(), Value::String(name.to_string()));
         function_obj.insert("description".into(), Value::String(description.to_string()));
         function_obj.insert("parameters".into(), parameters);
-        if let Some(strict) = obj
-            .get("strict")
-            .or_else(|| function.and_then(|f| f.get("strict")))
-            .filter(|v| v.is_boolean())
-        {
+        if let Some(strict) = strict {
             function_obj.insert("strict".into(), strict.clone());
         }
         out.push(json!({"type": "function", "function": function_obj}));
     }
     Ok(Some(Value::Array(out)))
-}
-
-fn normalize_parameters(raw: &Value) -> Value {
-    let mut params = match raw {
-        Value::Object(obj) => Value::Object(obj.clone()),
-        _ => return empty_parameters(),
-    };
-    if let Some(obj) = params.as_object_mut() {
-        let typ = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if typ.is_empty() {
-            obj.insert("type".into(), Value::String("object".into()));
-        }
-        if (typ.is_empty() || typ == "object") && !obj.contains_key("properties") {
-            obj.insert("properties".into(), Value::Object(Map::new()));
-        }
-    }
-    params
 }
 
 fn empty_parameters() -> Value {
@@ -642,25 +377,22 @@ fn tool_choice_to_chat(raw: Option<&Value>) -> Option<Value> {
         Value::Object(obj) => {
             let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match typ {
-                "auto" => Some(Value::String("auto".into())),
+                // Go only accepts the string forms for auto; an object with
+                // type:"auto" is dropped like any other unknown object.
                 "function" => {
                     let name = obj
                         .get("name")
                         .and_then(Value::as_str)
-                        .or_else(|| {
-                            obj.get("function")
-                                .and_then(Value::as_object)
-                                .and_then(|f| f.get("name"))
-                                .and_then(Value::as_str)
-                        })
-                        .map(str::trim)
                         .filter(|s| !s.is_empty())?;
                     Some(json!({
                         "type": "function",
                         "function": {"name": name},
                     }))
                 }
-                "allowed_tools" => Some(raw.clone()),
+                "allowed_tools" => Some(json!({
+                    "type": "allowed_tools",
+                    "allowed_tools": obj.get("allowed_tools").cloned().unwrap_or(Value::Null),
+                })),
                 _ => None,
             }
         }
@@ -672,32 +404,39 @@ fn reasoning_to_chat(raw: Option<&Value>) -> (Option<String>, Option<Value>) {
     match raw {
         None | Some(Value::Null) => (None, None),
         Some(Value::String(s)) => {
-            if s.trim().is_empty() {
+            if s.is_empty() {
                 return (None, None);
             }
             (Some(s.clone()), Some(json!({"effort": s})))
         }
         Some(Value::Object(obj)) => {
+            // Go decodes into a struct of strings: a present non-string
+            // (non-null) effort/summary fails the decode and Go drops the
+            // whole reasoning block instead of partially mapping it.
+            let wrong_type = ["effort", "summary"].iter().any(|key| {
+                obj.get(*key)
+                    .is_some_and(|v| !v.is_string() && !v.is_null())
+            });
+            if wrong_type {
+                return (None, None);
+            }
             let effort = obj
                 .get("effort")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // Go always writes `summary` for an object reasoning block, even
+            // when the value is absent/empty, and omits `effort` when empty.
             let summary = obj
                 .get("summary")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if effort.is_none() && summary.is_none() {
-                return (None, None);
-            }
+                .unwrap_or("")
+                .to_string();
             let mut out = Map::new();
             if let Some(effort) = effort.as_deref() {
                 out.insert("effort".into(), Value::String(effort.to_string()));
             }
-            if let Some(summary) = summary.as_deref() {
-                out.insert("summary".into(), Value::String(summary.to_string()));
-            }
+            out.insert("summary".into(), Value::String(summary));
             (effort, Some(Value::Object(out)))
         }
         Some(_) => (None, None),

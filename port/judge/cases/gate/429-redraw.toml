@@ -1,0 +1,44 @@
+id = "GATE-OPENCODE-429-REDRAW"
+title = "Day-scale 429 spends the (session,egress) pair, not the fleet"
+
+# The Go oracle is exercised through the exact tests that encode the live
+# transport verdicts (day-scale walk, short-window retry, redraw bookkeeping).
+[[checks]]
+side = "oracle"
+cwd = "D:/src/ai-router"
+argv = [
+  "go", "test", "./internal/route",
+  "-run", "TestDayScaleRefusalNeverWalls|TestFreshLane429NotParked|TestStaleLane429NotParked|TestMaybeRedrawLaneClearsParkAfterRedraw|TestMaybeRedrawLaneRejectedKeepsPark",
+  "-count=1",
+]
+
+# Rust must reproduce the same externally visible outcomes on a plain-TCP
+# stand: refusal -> mark 60 s + retire session + redraw + another lane; 200
+# while a lane still serves; gate 429 when the pool is exhausted; 403/400
+# passed through without burning the lane.
+[[checks]]
+side = "rust"
+cwd = "."
+argv = [
+  "{cargo}", "test", "-p", "rr-gateway", "--test", "pool_gate_loop",
+  "--", "--nocapture",
+]
+
+# Mutation sensitivity: the same judge must go red when the acquire-failure
+# branch is patched back to the synthetic 503 (the pre-fix behaviour), proving
+# it asserts the gate's own verdict instead of accepting any non-200.
+[[mutations]]
+name = "restore-synthetic-503"
+side = "rust"
+cwd = "."
+argv = [
+  "{cargo}", "test", "-p", "rr-gateway", "--test", "pool_gate_loop",
+  "exhausted_lanes_return_the_gate_429_not_a_synthetic_503",
+  "--", "--nocapture",
+]
+expect_failure = true
+
+[[mutations.patch]]
+path = "crates/gateway/src/router.rs"
+old = "if last_err.is_none() {"
+new = "if true {"

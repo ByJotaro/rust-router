@@ -38,7 +38,7 @@ struct CallState {
 #[derive(Debug, Clone, Copy)]
 enum Emitted {
     Message,
-    Call(usize),
+    Call,
 }
 
 /// Streaming Responses transcoder.
@@ -266,6 +266,11 @@ impl ChatToResponsesStream {
         if self.terminal {
             return out;
         }
+        // Go records usage before looking at the error payload, so a failed
+        // chunk that still carries usage reports it on response.failed.
+        if let Some(usage) = value.get("usage").and_then(Usage::from_chat_usage) {
+            self.usage = Some(usage);
+        }
         if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
             let detail = ErrorDetail::from_value(err).unwrap_or_else(|| {
                 ErrorDetail::new("server_error", "server_error", "upstream error")
@@ -279,9 +284,6 @@ impl ChatToResponsesStream {
                 ErrorDetail::new("server_error", "server_error", "upstream error")
             });
             return self.fail(detail);
-        }
-        if let Some(usage) = value.get("usage").and_then(Usage::from_chat_usage) {
-            self.usage = Some(usage);
         }
         if let Some(choices) = value.get("choices").and_then(Value::as_array) {
             // Responses has no `n`: only the primary choice may contribute.
@@ -355,7 +357,6 @@ impl ChatToResponsesStream {
                 "output_index": self.msg_output_index,
                 "content_index": 0,
                 "delta": delta,
-                "logprobs": [],
             }),
         ));
     }
@@ -375,7 +376,6 @@ impl ChatToResponsesStream {
                 "output_index": self.msg_output_index,
                 "content_index": 0,
                 "delta": delta,
-                "logprobs": [],
             }),
         ));
     }
@@ -466,16 +466,30 @@ impl ChatToResponsesStream {
             }
         }
 
-        if let Some(allowed) = &self.allowed_tools {
-            let state = &mut self.calls[position];
-            if !state.name.is_empty() && !allowed.contains(&state.name) {
-                state.dropped = true;
-            }
+        // A name may arrive in pieces (`read` then `_file`). Do not emit
+        // `response.output_item.added` until arguments arrive or the turn
+        // closes; otherwise the client receives a truncated tool name. A
+        // name that is not declared yet but is a prefix of a declared name
+        // may still be growing, so hold it instead of dropping.
+        let name = self.calls[position].name.clone();
+        let (name_allowed, name_prefix) = match &self.allowed_tools {
+            Some(allowed) => (
+                allowed.contains(&name),
+                allowed
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&name) && candidate != &name),
+            ),
+            None => (!name.is_empty(), false),
+        };
+        if !name_allowed && !name_prefix {
+            self.calls[position].dropped = true;
+            return;
         }
         if self.calls[position].dropped {
             return;
         }
-        if !self.calls[position].name.is_empty() && !self.calls[position].added {
+        let has_args = !self.calls[position].args.is_empty();
+        if !self.calls[position].added && name_allowed && has_args {
             self.add_call(position, out);
         } else if self.calls[position].added {
             let (sent, full) = {
@@ -504,19 +518,20 @@ impl ChatToResponsesStream {
         let output_index = self.emitted.len();
         {
             let state = &mut self.calls[position];
+            // Go uses one id for both the item and its call id: the chat
+            // call id when present, otherwise a generated call_* id.
+            if state.call_id.is_empty() {
+                state.call_id = ids::call_id();
+            }
+            state.item_id = state.call_id.clone();
             state.added = true;
             state.output_index = output_index;
         }
-        self.emitted.push(Emitted::Call(position));
-        let (item_id, call_id, name, buffered) = {
+        self.emitted.push(Emitted::Call);
+        let (item_id, name, buffered) = {
             let state = &self.calls[position];
             (
                 state.item_id.clone(),
-                if state.call_id.is_empty() {
-                    state.item_id.clone()
-                } else {
-                    state.call_id.clone()
-                },
                 if state.name.is_empty() {
                     "tool".to_string()
                 } else {
@@ -533,7 +548,7 @@ impl ChatToResponsesStream {
                     "id": item_id,
                     "type": "function_call",
                     "status": "in_progress",
-                    "call_id": call_id,
+                    "call_id": item_id,
                     "name": name,
                     "arguments": "",
                 },
@@ -559,15 +574,26 @@ impl ChatToResponsesStream {
             Some("error") => "failed",
             _ => "completed",
         };
-        let item_status = if status == "completed" {
-            "completed"
-        } else {
-            "incomplete"
-        };
+        // Go marks output items completed regardless of the envelope status
+        // (incomplete/failed lives on the Response object).
+        let item_status = "completed";
 
-        if self.msg_added || !self.text.is_empty() || !self.refusal.is_empty() {
+        // Go also emits a message item for an empty, call-less completion.
+        if self.msg_added
+            || !self.text.is_empty()
+            || !self.refusal.is_empty()
+            || self.calls.is_empty()
+        {
             if !self.msg_added {
-                self.add_message_item(&mut out);
+                if self.text.trim().is_empty() && self.refusal.is_empty() {
+                    // Go closes a never-started empty message with done events
+                    // only (no output_item.added/content_part.added).
+                    self.msg_output_index = self.emitted.len();
+                    self.emitted.push(Emitted::Message);
+                    self.msg_added = true;
+                } else {
+                    self.add_message_item(&mut out);
+                }
             }
             out.push(self.emit(
                 "response.output_text.done",
@@ -576,7 +602,6 @@ impl ChatToResponsesStream {
                     "output_index": self.msg_output_index,
                     "content_index": 0,
                     "text": self.text,
-                    "logprobs": [],
                 }),
             ));
             out.push(self.emit(
@@ -610,7 +635,19 @@ impl ChatToResponsesStream {
             if self.calls[position].dropped {
                 continue;
             }
+            if let Some(allowed) = &self.allowed_tools {
+                if !allowed.contains(&self.calls[position].name) {
+                    self.calls[position].dropped = true;
+                    continue;
+                }
+            }
             if !self.calls[position].added {
+                if self.calls[position].args.is_empty() {
+                    // A tool call without arguments is still a valid call;
+                    // clients parse the empty string as malformed, so send
+                    // the JSON object the tool handler expects.
+                    self.calls[position].args = "{}".to_string();
+                }
                 self.add_call(position, &mut out);
             }
             let (item_id, call_id, name, args, output_index) = {
@@ -655,18 +692,18 @@ impl ChatToResponsesStream {
         }
 
         let output = self.build_output(item_status);
-        let incomplete = match status {
-            "incomplete" => Some(match self.finish_reason.as_deref() {
-                Some("content_filter") => json!({"reason": "content_filter"}),
-                _ => json!({"reason": "max_output_tokens"}),
-            }),
-            _ => None,
+        // Go's stream transcoder reports any incomplete finish (length or
+        // content_filter) as max_output_tokens.
+        let incomplete = if status == "incomplete" {
+            Some(json!({"reason": "max_output_tokens"}))
+        } else {
+            None
         };
         let error = if status == "failed" {
             Some(ErrorDetail::new(
                 "server_error",
                 "server_error",
-                "upstream finish_reason=error",
+                "upstream error",
             ))
         } else {
             None
@@ -699,7 +736,7 @@ impl ChatToResponsesStream {
         if !self.started {
             out.extend(self.start());
         }
-        let item_status = "incomplete";
+        let item_status = "completed";
         if self.msg_added {
             out.push(self.emit(
                 "response.output_text.done",
@@ -708,7 +745,6 @@ impl ChatToResponsesStream {
                     "output_index": self.msg_output_index,
                     "content_index": 0,
                     "text": self.text,
-                    "logprobs": [],
                 }),
             ));
             out.push(self.emit(
@@ -791,36 +827,39 @@ impl ChatToResponsesStream {
     }
 
     fn build_output(&self, status: &str) -> Vec<Value> {
+        // Go appends the message item first (when present) and then every
+        // function call in creation order, regardless of which stream delta
+        // arrived first.
         let mut output = Vec::with_capacity(self.emitted.len());
-        for emitted in &self.emitted {
-            match emitted {
-                Emitted::Message => output.push(message_item(
-                    &self.msg_id,
-                    &self.text,
-                    &self.refusal,
-                    status,
-                )),
-                Emitted::Call(position) => {
-                    let state = &self.calls[*position];
-                    let call_id = if state.call_id.is_empty() {
-                        state.item_id.clone()
-                    } else {
-                        state.call_id.clone()
-                    };
-                    let name = if state.name.is_empty() {
-                        "tool"
-                    } else {
-                        self.calls[*position].name.as_str()
-                    };
-                    output.push(function_call_item(
-                        &state.item_id,
-                        &call_id,
-                        name,
-                        &state.args,
-                        status,
-                    ));
-                }
+        if self.msg_added {
+            output.push(message_item(
+                &self.msg_id,
+                &self.text,
+                &self.refusal,
+                status,
+            ));
+        }
+        for state in &self.calls {
+            if !state.added || state.dropped {
+                continue;
             }
+            let call_id = if state.call_id.is_empty() {
+                state.item_id.clone()
+            } else {
+                state.call_id.clone()
+            };
+            let name = if state.name.is_empty() {
+                "tool"
+            } else {
+                state.name.as_str()
+            };
+            output.push(function_call_item(
+                &state.item_id,
+                &call_id,
+                name,
+                &state.args,
+                status,
+            ));
         }
         output
     }

@@ -1099,12 +1099,21 @@ fn materialize_call(
     tm_obj: &mut Map<String, Value>,
     name: &str,
 ) {
+    let emitted = st.name_emitted.get(&key).copied().unwrap_or(false);
     if let Some(func) = tm_obj
         .entry("function")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
     {
-        func.insert("name".into(), Value::String(name.to_string()));
+        // OpenAI clients concatenate `function.name` across delta frames.
+        // The name is a single value: emit it exactly once, then keep only
+        // argument bytes on continuations. A later name fragment cannot be
+        // repaired client-side, so drop it rather than corrupting the call.
+        if emitted {
+            func.remove("name");
+        } else {
+            func.insert("name".into(), Value::String(name.to_string()));
+        }
         let mut args = st.held_args.remove(&key).unwrap_or_default();
         if let Some(Value::String(cur)) = func.get("arguments") {
             args.extend_from_slice(cur.as_bytes());
@@ -1708,6 +1717,41 @@ mod tests {
         assert!(joined.contains("\"name\":\"bash\""));
         assert!(joined.contains("echo hi"));
         assert!(lines.last().map(|l| l == "[DONE]").unwrap_or(false));
+    }
+
+    // T1: the OpenAI SDK concatenates function.name deltas. A three-frame
+    // call must yield the name exactly once, not "bashbashbash".
+    #[tokio::test]
+    async fn tool_name_is_emitted_exactly_once_across_deltas() {
+        let up = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo hi\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (lines, _) = run(up, true, Some(set(&["bash"])), false).await;
+        let mut names = String::new();
+        let mut args = String::new();
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(call) = value["choices"][0]["delta"]["tool_calls"][0].as_object() else {
+                continue;
+            };
+            if let Some(name) = call["function"]["name"].as_str() {
+                names.push_str(name);
+            }
+            if let Some(fragment) = call["function"]["arguments"].as_str() {
+                args.push_str(fragment);
+            }
+        }
+        assert_eq!(names, "bash");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&args).unwrap(),
+            serde_json::json!({"command": "echo hi"})
+        );
     }
 
     // A call whose arguments never arrived is completed with `{}` before the

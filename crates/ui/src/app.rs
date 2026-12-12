@@ -112,6 +112,8 @@ struct PoolUi {
     connect_server: String,
     armed_delete: Option<String>,
     armed_rotate: bool,
+    armed_retunnel: bool,
+    armed_redraw_pool: bool,
     warp_mode: String,
     warp_mode_touched: bool,
     pool_enabled: bool,
@@ -140,6 +142,8 @@ impl Default for PoolUi {
             connect_server: String::new(),
             armed_delete: None,
             armed_rotate: false,
+            armed_retunnel: false,
+            armed_redraw_pool: false,
             warp_mode: "proxy".to_owned(),
             warp_mode_touched: false,
             pool_enabled: true,
@@ -205,7 +209,9 @@ impl PoolUi {
             .first_error()
             .map(PoolSectionError::render)
             .unwrap_or_default();
-        if self.conn.connected() {
+        if snapshot.all_failed() {
+            self.error = snapshot.first_error().map(PoolSectionError::render);
+        } else if self.conn.connected() {
             self.error = None;
         }
         if !self.rotate_touched {
@@ -283,10 +289,20 @@ struct ProviderEdit {
     user_agent: String,
     responses_api: bool,
     responses_models: String,
-    key_swap: String,
-    error_policy: String,
     sync_prune: bool,
     confirm_delete: bool,
+}
+
+/// Last live model test for the provider-detail screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ModelTestOutcome {
+    provider: String,
+    model: String,
+    ok: bool,
+    status: u16,
+    ms: u64,
+    preview: String,
+    error: String,
 }
 
 /// Add-provider form. Validation is local and explicit; the backend result is
@@ -490,6 +506,9 @@ pub struct PanelApp {
     provider_edit: Option<ProviderEdit>,
     provider_add: Option<ProviderAdd>,
     provider_keys_form: Option<ProviderKeysForm>,
+    model_test_provider: String,
+    model_test_model: String,
+    model_test_result: Option<ModelTestOutcome>,
     journal: JournalState,
     usage: UsageState,
     config: ConfigState,
@@ -608,6 +627,9 @@ impl PanelApp {
             provider_edit: None,
             provider_add: None,
             provider_keys_form: None,
+            model_test_provider: String::new(),
+            model_test_model: String::new(),
+            model_test_result: None,
             journal: JournalState::new(),
             usage: UsageState::default(),
             config: ConfigState::new(),
@@ -1329,6 +1351,40 @@ impl PanelApp {
                     }
                     Err(err) => self.error = Some(format!("healthcheck data: {err}")),
                 }
+            }
+            UiAction::ModelTest { .. } => {
+                let outcome = ModelTestOutcome {
+                    provider: data
+                        .get("requested_provider")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    model: data
+                        .get("requested_model")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    ok: result.ok,
+                    status: data
+                        .get("status")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as u16,
+                    ms: data
+                        .get("ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    preview: data
+                        .get("content_preview")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    error: data
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                self.model_test_result = Some(outcome);
             }
             UiAction::ComboList => self.combos.apply_list(data),
             UiAction::ComboSave { .. } => {
@@ -3400,6 +3456,15 @@ impl PanelApp {
             if !endpoint.is_empty() {
                 ui.label(mono(&format!("wrouter {endpoint}"), 10.5, p.faint));
             }
+            ui.label(
+                RichText::new(format!(
+                    "{} {}s",
+                    tr(lang, "обновлено", "updated"),
+                    pool.last_refresh.elapsed().as_secs()
+                ))
+                .size(10.5)
+                .color(p.faint),
+            );
             if mode == ApiMode::Live {
                 ui.label(
                     RichText::new(if token_configured {
@@ -3445,6 +3510,10 @@ impl PanelApp {
                         .monospace()
                         .color(p.err),
                 );
+                ui.add_space(6.0);
+                if ui.button(tr(lang, "Повторить", "Retry")).clicked() {
+                    refresh = true;
+                }
             });
         }
         if pool.snap.is_none() {
@@ -3492,7 +3561,9 @@ impl PanelApp {
         let errors = snapshot.section_errors();
         if !errors.is_empty() {
             ui.add_space(8.0);
-            pool_errors_banner(ui, &p, lang, &errors);
+            if pool_errors_banner(ui, &p, lang, &errors) {
+                refresh = true;
+            }
         }
 
         let accounts_value = if snapshot.accounts_error.is_some() {
@@ -3656,6 +3727,34 @@ impl PanelApp {
                         .monospace()
                         .color(p.text),
                     );
+                    if !status.public_ip.is_empty()
+                        && ui
+                            .small_button(tr(lang, "Копировать", "Copy"))
+                            .on_hover_text(tr(
+                                lang,
+                                "скопировать публичный IP в буфер",
+                                "copy the public IP to the clipboard",
+                            ))
+                            .clicked()
+                    {
+                        self.pending_clipboard = Some(status.public_ip.clone());
+                    }
+                    if status.connecting {
+                        badge(
+                            ui,
+                            &p,
+                            &format!(
+                                "{}: {}",
+                                tr(lang, "ПОДКЛЮЧЕНИЕ", "CONNECTING"),
+                                if status.connect_step.is_empty() {
+                                    "…"
+                                } else {
+                                    &status.connect_step
+                                }
+                            ),
+                            p.info,
+                        );
+                    }
                     ui.label(
                         RichText::new(format!(
                             "{}: {}",
@@ -3673,21 +3772,35 @@ impl PanelApp {
                     if !status.colo.is_empty() {
                         badge(ui, &p, &status.colo, p.info);
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} · {}",
-                            tr(lang, "режим", "mode"),
+                    badge(
+                        ui,
+                        &p,
+                        &format!(
+                            "{} {}",
+                            tr(lang, "РЕЖИМ", "MODE"),
                             if status.mode.is_empty() {
                                 "?"
                             } else {
-                                &status.mode
-                            },
-                            if status.version.is_empty() {
-                                "version ?"
-                            } else {
-                                &status.version
+                                status.mode.as_str()
                             }
-                        ))
+                        ),
+                        if status.mode == "vpn" { p.warn } else { p.info },
+                    );
+                    if status.tun_up {
+                        badge(ui, &p, tr(lang, "TUN ВКЛ", "TUN UP"), p.ok);
+                    } else if status.mode == "vpn" {
+                        ui.label(
+                            RichText::new(tr(lang, "TUN не поднят", "TUN is down"))
+                                .size(10.5)
+                                .color(p.warn),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(if status.version.is_empty() {
+                            "version ?".to_owned()
+                        } else {
+                            status.version.clone()
+                        })
                         .size(10.5)
                         .color(p.faint),
                     );
@@ -3859,6 +3972,18 @@ impl PanelApp {
                             interval_s: pool.rotate_interval_s,
                         });
                     }
+                    ui.separator();
+                    if ui
+                        .button(tr(lang, "Сменить IP", "Swap IP"))
+                        .on_hover_text(tr(
+                            lang,
+                            "POST /api/v1/swap-ip: новый выход для активного аккаунта",
+                            "POST /api/v1/swap-ip: new exit for the active account",
+                        ))
+                        .clicked()
+                    {
+                        pending = Some(PoolAction::SwapIp);
+                    }
                 });
                 ui.add_space(6.0);
                 if snapshot.accounts_error.is_some() {
@@ -3968,7 +4093,7 @@ impl PanelApp {
                     );
                     ui.add(
                         egui::DragValue::new(&mut pool.scan_timeout_ms)
-                            .range(200..=60_000)
+                            .range(200..=120_000)
                             .speed(100.0),
                     )
                     .labelled_by(timeout_label.id);
@@ -4047,7 +4172,7 @@ impl PanelApp {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             egui::Grid::new("pool-servers-grid")
-                                .num_columns(6)
+                                .num_columns(7)
                                 .spacing([12.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
@@ -4061,8 +4186,14 @@ impl PanelApp {
                                             tr(lang, "Страна", "Country"),
                                             tr(lang, "Задержка", "Latency"),
                                             tr(lang, "Отказы", "Fails"),
+                                            tr(lang, "Действия", "Actions"),
                                         ],
                                     );
+                                    let current = snapshot
+                                        .status
+                                        .as_ref()
+                                        .map(|status| status.server.as_str())
+                                        .unwrap_or("");
                                     for server in &snapshot.servers {
                                         ui.vertical(|ui| {
                                             ui.label(mono(server.label(), 11.0, p.text));
@@ -4105,6 +4236,22 @@ impl PanelApp {
                                                 p.faint
                                             },
                                         ));
+                                        if !current.is_empty() && current == server.addr {
+                                            badge(ui, &p, tr(lang, "ТЕКУЩИЙ", "CURRENT"), p.ok);
+                                        } else if ui
+                                            .add(Button::new(tr(lang, "Выбрать", "Select")))
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "PUT /api/v1/server: сделать endpoint выбранным",
+                                                "PUT /api/v1/server: pin this endpoint",
+                                            ))
+                                            .clicked()
+                                        {
+                                            pool.connect_server = server.addr.clone();
+                                            pending = Some(PoolAction::SelectServer {
+                                                addr: server.addr.clone(),
+                                            });
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -4193,6 +4340,61 @@ impl PanelApp {
                             .color(p.warn),
                         );
                     }
+                    ui.separator();
+                    let retunnel_label = if pool.armed_retunnel {
+                        tr(lang, "Retunnel? ещё раз", "Retunnel? click again")
+                    } else {
+                        tr(lang, "Retunnel (новый /64)", "Retunnel (fresh /64)")
+                    };
+                    if ui
+                        .add_enabled(pool_view.enabled, Button::new(retunnel_label))
+                        .on_hover_text(tr(
+                            lang,
+                            "POST /api/v1/pool/retunnel: переспавнить все воркеры на текущих аккаунтах",
+                            "POST /api/v1/pool/retunnel: respawn every worker on its current account",
+                        ))
+                        .clicked()
+                    {
+                        if pool.armed_retunnel {
+                            pending = Some(PoolAction::RetunnelPool);
+                            pool.armed_retunnel = false;
+                        } else {
+                            pool.armed_retunnel = true;
+                        }
+                    }
+                    if pool.armed_retunnel && ui.small_button("×").clicked() {
+                        pool.armed_retunnel = false;
+                    }
+                    let redraw_ids: Vec<String> = pool_view
+                        .backends
+                        .iter()
+                        .map(|backend| backend.id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let redraw_label = if pool.armed_redraw_pool {
+                        tr(lang, "Перерисовать пул? ещё раз", "Redraw pool? click again")
+                    } else {
+                        tr(lang, "Перерисовать пул", "Redraw pool")
+                    };
+                    if ui
+                        .add_enabled(!redraw_ids.is_empty(), Button::new(redraw_label))
+                        .on_hover_text(tr(
+                            lang,
+                            "POST /api/v1/pool/redraw по каждому лайну: свежий handshake без смены аккаунта",
+                            "POST /api/v1/pool/redraw per lane: fresh handshake without changing the account",
+                        ))
+                        .clicked()
+                    {
+                        if pool.armed_redraw_pool {
+                            pending = Some(PoolAction::RedrawPool { ids: redraw_ids });
+                            pool.armed_redraw_pool = false;
+                        } else {
+                            pool.armed_redraw_pool = true;
+                        }
+                    }
+                    if pool.armed_redraw_pool && ui.small_button("×").clicked() {
+                        pool.armed_redraw_pool = false;
+                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -4230,7 +4432,7 @@ impl PanelApp {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             egui::Grid::new("pool-backends-grid")
-                                .num_columns(7)
+                                .num_columns(9)
                                 .spacing([12.0, 6.0])
                                 .striped(true)
                                 .show(ui, |ui| {
@@ -4246,6 +4448,7 @@ impl PanelApp {
                                             "ms",
                                             "HTTP",
                                             tr(lang, "Ошибка", "Error"),
+                                            tr(lang, "Действия", "Actions"),
                                         ],
                                     );
                                     for backend in &pool_view.backends {
@@ -4295,6 +4498,22 @@ impl PanelApp {
                                                 },
                                             ),
                                         );
+                                        if ui
+                                            .add_enabled(
+                                                !backend.id.is_empty(),
+                                                Button::new(tr(lang, "Перерисовать", "Redraw")),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "POST /api/v1/pool/redraw: свежий handshake одного лайна; static-лайны демон отклонит",
+                                                "POST /api/v1/pool/redraw: fresh handshake for one lane; the daemon refuses static lanes",
+                                            ))
+                                            .clicked()
+                                        {
+                                            pending = Some(PoolAction::RedrawLane {
+                                                id: backend.id.clone(),
+                                            });
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -6121,6 +6340,38 @@ impl PanelApp {
                 }
             }
         }
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
+                tr(lang, "Папка конфигурации", "Config folder"),
+                tr(lang, "wrouter data root", "wrouter data root"),
+            );
+            if ui
+                .button(tr(lang, "Открыть папку конфигурации", "Open config folder"))
+                .clicked()
+            {
+                self.dispatch_pool(PoolAction::OpenConfigDir);
+            }
+            if let Some(status) = &self.pool.action_status {
+                ui.label(RichText::new(&status.text).size(10.5).color(if status.ok {
+                    p.dim
+                } else {
+                    p.err
+                }));
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "откроет папку, с которой запущен wrouter",
+                        "opens the folder the wrouter daemon was started with",
+                    ))
+                    .size(10.5)
+                    .color(p.faint),
+                );
+            }
+        });
         if prefs_lang != lang_before {
             self.prefs.lang = prefs_lang;
         }
@@ -6234,6 +6485,12 @@ impl PanelApp {
             });
         }
         let book_reason = snap.unavailable_for("book");
+        let mut test_model =
+            if self.model_test_provider == provider.name && !self.model_test_model.is_empty() {
+                self.model_test_model.clone()
+            } else {
+                provider.model_ids().first().cloned().unwrap_or_default()
+            };
         ui.horizontal(|ui| {
             if ui
                 .button(
@@ -6285,8 +6542,6 @@ impl PanelApp {
                 user_agent: provider.user_agent.clone(),
                 responses_api: provider.responses_api,
                 responses_models: provider.responses_models.join(", "),
-                key_swap: provider.key_swap.clone(),
-                error_policy: provider.error_policy.clone(),
                 sync_prune: false,
                 confirm_delete: false,
             });
@@ -6368,59 +6623,14 @@ impl PanelApp {
                                 .desired_width(360.0)
                                 .hint_text("muse-spark, …"),
                         );
-                        ui.label("key_swap");
-                        let key_swap = egui::ComboBox::from_id_salt("provider-key-swap")
-                            .selected_text(if form.key_swap.is_empty() {
-                                "default"
-                            } else {
-                                &form.key_swap
-                            })
-                            .show_ui(ui, |ui| {
-                                for mode in ["", "rotate", "sticky", "off"] {
-                                    ui.selectable_value(
-                                        &mut form.key_swap,
-                                        mode.to_owned(),
-                                        if mode.is_empty() { "default" } else { mode },
-                                    );
-                                }
-                            });
-                        name_widget(
-                            &key_swap.response,
-                            egui::accesskit::Role::ComboBox,
-                            "key_swap",
-                        );
                         ui.end_row();
-                        ui.label("error_policy");
-                        let error_policy = egui::ComboBox::from_id_salt("provider-error-policy")
-                            .selected_text(if form.error_policy.is_empty() {
-                                "default"
-                            } else {
-                                &form.error_policy
-                            })
-                            .show_ui(ui, |ui| {
-                                for mode in [
-                                    "",
-                                    "classify_retry",
-                                    "fail_fast",
-                                    "quota_stop",
-                                    "rotate_egress",
-                                ] {
-                                    ui.selectable_value(
-                                        &mut form.error_policy,
-                                        mode.to_owned(),
-                                        if mode.is_empty() { "default" } else { mode },
-                                    );
-                                }
-                            });
-                        name_widget(
-                            &error_policy.response,
-                            egui::accesskit::Role::ComboBox,
-                            "error_policy",
-                        );
+                        ui.label(tr(lang, "Синхронизация", "Sync"));
                         ui.checkbox(
                             &mut form.sync_prune,
-                            tr(lang, "sync: удалить исчезнувшие", "sync: prune missing"),
+                            tr(lang, "удалить исчезнувшие", "prune missing"),
                         );
+                        ui.label("");
+                        ui.label("");
                         ui.end_row();
                     });
                 ui.add_space(6.0);
@@ -6450,8 +6660,8 @@ impl PanelApp {
                             timeout_s: Some(form.timeout_s),
                             responses_api: Some(form.responses_api),
                             responses_models: Some(split_csv(&form.responses_models)),
-                            key_swap: Some(form.key_swap.clone()),
-                            error_policy: Some(form.error_policy.clone()),
+                            key_swap: None,
+                            error_policy: None,
                         });
                         edit_saved = true;
                     }
@@ -7100,6 +7310,99 @@ impl PanelApp {
             section(
                 ui,
                 &p,
+                tr(lang, "Живой тест модели", "Live model test"),
+                tr(
+                    lang,
+                    "реальный chat-completion через роутер",
+                    "a real chat completion through the router",
+                ),
+            );
+            ui.horizontal(|ui| {
+                let models = provider.model_ids();
+                if models.is_empty() {
+                    ui.label(
+                        RichText::new(tr(lang, "нет включённых моделей", "no enabled models"))
+                            .size(10.5)
+                            .color(p.warn),
+                    );
+                } else {
+                    egui::ComboBox::from_id_salt("provider-model-test")
+                        .selected_text(if test_model.is_empty() {
+                            models[0].as_str()
+                        } else {
+                            test_model.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for model in &models {
+                                ui.selectable_value(&mut test_model, model.clone(), model);
+                            }
+                        });
+                }
+                let test = ui.add_enabled(
+                    !test_model.is_empty(),
+                    Button::new(tr(lang, "Тест модели", "Test model")),
+                );
+                if test.clicked() {
+                    pending = Some(UiAction::ModelTest {
+                        provider: provider.name.clone(),
+                        model: test_model.clone(),
+                        prompt: "ping".to_owned(),
+                        max_tokens: 32,
+                    });
+                }
+                if provider.name == "deepai-code" {
+                    if ui
+                        .button(tr(lang, "Войти в DeepAI", "DeepAI sign-in"))
+                        .on_hover_text(tr(
+                            lang,
+                            "открывает браузер и добавляет ключ",
+                            "opens the browser and adds the key",
+                        ))
+                        .clicked()
+                    {
+                        pending = Some(UiAction::DeepAILogin {
+                            provider: provider.name.clone(),
+                        });
+                    }
+                }
+            });
+            if let Some(outcome) = self
+                .model_test_result
+                .as_ref()
+                .filter(|outcome| outcome.provider == provider.name)
+            {
+                let color = if outcome.ok { p.ok } else { p.err };
+                ui.label(
+                    RichText::new(format!(
+                        "{} · HTTP {} · {} ms",
+                        outcome.model, outcome.status, outcome.ms
+                    ))
+                    .size(10.5)
+                    .monospace()
+                    .color(color),
+                );
+                if !outcome.preview.is_empty() {
+                    ui.label(
+                        RichText::new(truncate_text(&outcome.preview, 240))
+                            .size(10.5)
+                            .color(p.dim),
+                    );
+                }
+                if !outcome.error.is_empty() {
+                    ui.label(
+                        RichText::new(truncate_text(&outcome.error, 240))
+                            .size(10.0)
+                            .monospace()
+                            .color(p.err),
+                    );
+                }
+            }
+        });
+        ui.add_space(10.0);
+        card(ui, &p, |ui| {
+            section(
+                ui,
+                &p,
                 tr(lang, "Свежие записи", "Recent entries"),
                 &provider.name,
             );
@@ -7129,6 +7432,8 @@ impl PanelApp {
             edit
         };
         self.provider_keys_form = keys_form;
+        self.model_test_provider = provider.name.clone();
+        self.model_test_model = test_model;
         if let Some(action) = pending {
             self.dispatch_action(action);
         }
@@ -7489,7 +7794,7 @@ fn pool_errors_banner(
     p: &Palette,
     lang: Lang,
     errors: &[(&'static str, &PoolSectionError)],
-) {
+) -> bool {
     card(ui, p, |ui| {
         section(
             ui,
@@ -7513,7 +7818,10 @@ fn pool_errors_banner(
                 );
             });
         }
-    });
+        ui.add_space(6.0);
+        ui.button(tr(lang, "Повторить", "Retry")).clicked()
+    })
+    .inner
 }
 
 fn pool_error_line(ui: &mut Ui, p: &Palette, lang: Lang, err: &PoolSectionError) {
@@ -7889,6 +8197,60 @@ mod tests {
         app.pool.apply_snapshot(snapshot);
         assert_eq!(app.pool.rotate_mode, "roundrobin");
         assert_eq!(app.pool.rotate_interval_s, 120);
+    }
+
+    #[test]
+    fn network_live_failure_shows_error_and_no_demo_rows() {
+        // Claim a local port, then release it: the daemon is guaranteed
+        // absent, so this exercises the real HTTP client without a live server.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
+            listener.local_addr().expect("probe addr").port()
+        };
+        let mut app = PanelApp::demo();
+        assert!(
+            app.pool_snapshot().is_some(),
+            "demo starts with deterministic rows"
+        );
+
+        app.attach_live_pool(format!("http://127.0.0.1:{port}"), String::new());
+        assert!(
+            app.pool_snapshot().is_none(),
+            "live attach must drop the previous mock snapshot"
+        );
+        assert_eq!(app.pool_mode(), ApiMode::Live);
+        assert_eq!(
+            app.pool_endpoint(),
+            format!("http://127.0.0.1:{port}"),
+            "the configured endpoint stays visible"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.pool_snapshot().is_none() && Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = app
+            .pool_snapshot()
+            .expect("a failed live refresh still delivers a snapshot");
+        assert_eq!(app.pool_connection(), PoolConnectionState::Unavailable);
+        assert!(snapshot.accounts.is_empty(), "no mock accounts on error");
+        assert!(snapshot.servers.is_empty(), "no mock servers on error");
+        assert!(snapshot.pool.is_none(), "no mock pool on error");
+        assert!(
+            !snapshot
+                .accounts
+                .iter()
+                .any(|a| a.id.starts_with("acct-demo")),
+            "demo rows must never survive a live attach"
+        );
+        let error = app.pool_error().expect("live failure is surfaced");
+        assert!(!error.is_empty(), "error text is rendered, not swallowed");
+
+        app.set_screen(Screen::Network);
+        let report = render_headless(&mut app, 2);
+        assert!(report.shapes_last > 0, "error state should emit shapes");
+        assert_eq!(app.pool_connection(), PoolConnectionState::Unavailable);
     }
 
     #[test]

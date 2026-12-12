@@ -1,0 +1,12 @@
+source_ai_router=D:/src/ai-router
+commit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1
+binary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe
+md5_ai_router=88ad883376d8d1aa7ea942879228f20f
+
+source_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl
+commit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc
+binary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe
+md5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5
+
+captured=2026-12-12
+target=D:/С_PROJECTS/rust-router

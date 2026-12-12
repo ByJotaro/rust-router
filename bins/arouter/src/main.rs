@@ -32,6 +32,7 @@ struct Args {
     pool_token: Option<String>,
     migrate_go_state: Option<PathBuf>,
     allow_live_ports: bool,
+    dump_config: bool,
 }
 
 impl Default for Args {
@@ -52,6 +53,7 @@ impl Default for Args {
             pool_token: None,
             migrate_go_state: None,
             allow_live_ports: false,
+            dump_config: false,
         }
     }
 }
@@ -75,6 +77,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
             "--pool-token" => args.pool_token = Some(next_value(&mut it, "--pool-token")?),
             "--allow-live-ports" => args.allow_live_ports = true,
+            "--dump-config" => args.dump_config = true,
             "--migrate-go-state" => {
                 args.migrate_go_state =
                     Some(PathBuf::from(next_value(&mut it, "--migrate-go-state")?))
@@ -99,11 +102,55 @@ fn usage() -> &'static str {
      [--mock] [--no-mock] [--mock-listen 127.0.0.1:19100] \
      [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
      [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN] \
-     [--migrate-go-state /path/to/state.db] [--allow-live-ports]"
+     [--migrate-go-state /path/to/state.db] [--allow-live-ports] [--dump-config]"
 }
 
 fn print_usage() {
     println!("{}", usage());
+}
+
+/// Normalized effective settings used by the Go/Rust config parity judge.
+/// Secrets are represented by booleans/counts only.
+fn config_snapshot(cfg: &Config, warnings: &[String]) -> serde_json::Value {
+    let providers: Vec<_> = cfg
+        .providers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "base_url": p.base_url,
+                "models": p.models,
+                "disabled_models": p.disabled_models,
+                "transport": p.transport,
+                "auth_mode": p.auth_mode,
+                "keys": p.api_keys.len(),
+            })
+        })
+        .collect();
+    let keys: Vec<_> = cfg
+        .virtual_keys
+        .iter()
+        .map(|k| {
+            serde_json::json!({
+                "name": k.name,
+                "models": k.models,
+                "requests_per_day": k.requests_per_day,
+                "tokens_per_day": k.tokens_per_day,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "listen": cfg.listen,
+        "ui_listen": cfg.ui_listen,
+        "admin_configured": cfg.admin_token.as_deref().is_some_and(|s| !s.is_empty()),
+        "providers": providers,
+        "keys": keys,
+        "pool_url": cfg.pool_url,
+        "pool_api": cfg.pool_api,
+        "pool_static": cfg.pool_static,
+        "routing_strategy": cfg.routing.strategy,
+        "warnings": warnings,
+    })
 }
 
 #[tokio::main]
@@ -113,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     let mut args = parse_args()?;
@@ -134,16 +182,26 @@ async fn main() -> anyhow::Result<()> {
     // Keep the source path in scope for the config-editor backend: a UI save
     // must write back to the same file the process was started with.
     let source_config = args.config.clone();
+    let mut config_warnings = Vec::new();
     let mut cfg = match source_config.as_deref() {
         Some(path) => {
             let converted = goconfig::load(path).map_err(anyhow::Error::msg)?;
-            for warning in converted.warnings {
+            for warning in &converted.warnings {
                 eprintln!("[arouter] config warning: {warning}");
+                config_warnings.push(warning.clone());
             }
             converted.config
         }
         None => Config::mock_default(),
     };
+    cfg.config_warnings = config_warnings.clone();
+    if args.dump_config {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config_snapshot(&cfg, &config_warnings))?
+        );
+        return Ok(());
+    }
     if let Some(listen) = args.listen {
         cfg.listen = Some(listen);
     }

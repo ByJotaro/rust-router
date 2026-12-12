@@ -25,10 +25,16 @@ Every process gets its own `--data-root` under `.run/<name>/`; configs and SQLit
 ## 2. Phases
 
 ### Phase 0 - foundation (owner: main)
+- **Normative process:** `docs/PORTING-RULES.ru.md`. Behavior contracts +
+  differential judge vs the Go binaries; no 1:1 file port and no critic wave
+  without an executable counterexample.
+- `port/UPSTREAM.lock` pins the Go commits and binary hashes; `port/contracts/`
+  starts with `GATE-OPENCODE-429-REDRAW`, `POOL-LEASE-REDRAW`,
+  `GW-CHAT-RELAY`, `CONFIG-COMPAT`.
 - Workspace, shared DTOs, build scripts, port map, contracts.
 - TLS: `shaped-rustls 0.23.4600` primary; BoringSSL source/Go `cliHelloSpec()` as oracle. See `docs/TLS_OPTIONS.md`.
 - `cargo check` from a clean checkout on Windows GNU.
-- Gate: workspace builds; `docs/CONTRACTS.md` freezes the pool API v1/v2 and the UI API surface.
+- Gate: workspace builds; `docs/CONTRACTS.md` freezes the pool API v1/v2 and the UI API surface; the P0 judge cases fail on a deliberately broken build and pass on the working one.
 
 ### Phase 1 - gate transport (owner: CoderGate; TLS spike: SpikeTLS)
 - `crates/net`: proxy CONNECT, raw HTTP/1.1 writer/reader, header/body byte control.
@@ -78,6 +84,8 @@ If a shared type must change, message the owner (`agent://CoderStore`) and conti
 
 ## 4. Definition of done
 
+- Every P0 contract is `contract` with green judge + mutation evidence under
+  `port/contracts/`; `PARITY.md` is only an inventory.
 - Both Rust binaries run on Windows and Linux from a clean build.
 - The panel drives both; no WebView.
 - Gate transport passes the paired A/B and 16-stream gate.

@@ -940,23 +940,37 @@ Only `provider`/`model` are required; `id`, `kind`, `on`, `to`, `stop`,
 `score` is a monotone health/latency score in `0.0..=1.0`; the panel must not
 invent semantics beyond ordering.
 
-The existing admin endpoints remain available and are the Go-client
-compatibility surface:
+The admin endpoints are the Go-client compatibility surface:
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/admin/pool` | Rust: `{"pool":<wrouter /api/v1/pool body>,"recent_calls":[]}`; Go's per-egress window diagnostic is not ported |
-| POST | `/admin/pool/rotate?provider=` | `{"rotated":bool,"provider":string}` (real wrouter rotate) |
-| POST | `/admin/reload-book` | `{"reloaded":false,"lanes":null,"detail":...}`; no file-backed book in Rust |
-| GET | `/admin/bypass` | Rust: `501 {"error":{"code":"not_implemented",...}}` |
-| POST | `/admin/bypass/run?fresh=&model=&all=&base=&current=` | Rust: `501` |
-| POST | `/admin/bypass/apply` | Rust: `501` |
-| POST | `/admin/bypass/reset` | Rust: `501` |
+| GET | `/admin/pool` | `{"pool":<wrouter /api/v1/pool body>,"recent_calls":[<newest 40 completed journal rows>]}`; `pool:null` plus a `detail` when no live pool is configured |
+| POST | `/admin/pool/rotate` | `{"rotated":bool,"provider":""}` (real wrouter rotate); `?provider=` is a structured `501 not_implemented` because the pool is one shared egress set |
+| POST | `/admin/reload-book` | Live v2 pool snapshot refresh: `{"reloaded":true,"lanes":<up lanes>}`; `502 upstream_error` on a failed refresh; `{"reloaded":false,"lanes":null,"detail":...}` only when no live pool exists |
+| GET | `/admin/status` | `UiStatus` (daemon, version, uptime, provider/model/key counts, pool summary) |
+| GET | `/admin/stats` | `GatewayStats` (persisted totals plus the in-process 5-minute window) |
+| GET | `/admin/health` | Daemon liveness plus `module_api.available:false`; no module SDK is faked |
+| POST | `/admin/health/test?provider=` | Provider healthcheck rows from the cached live `GET /models` probe |
+| GET | `/admin/usage?days=90` or `365` | Usage analytics (the store computes only these two windows) |
+| GET | `/admin/daily?days=N` | Daily usage rollup (1..730) |
+| GET | `/admin/requests?limit=&offset=&model=&status=&since=&q=` | Request-journal rows, newest first |
+| GET | `/admin/requests/{id}` | One request row; `404 not_found` when absent |
+| GET | `/admin/proxies?limit=&since=` | Egress events; proxy URLs are redacted on read |
+| GET | `/admin/config` | Redacted YAML and source path; `503 config_unavailable` without a config file |
+| POST | `/admin/rotate`, `/admin/proxy/rotate` | Aliases of `/admin/pool/rotate` |
+| POST | `/admin/reload` | Structured `501 config_reload_unavailable` (global settings need a restart) |
+| GET | `/admin/modules`; POST `/admin/modules/{name}/{action}`; POST `/admin/actions/{name}` | Structured `501 module_api_unavailable` (the Go module SDK/action mux is not ported) |
+| POST | `/admin/deepai/login` | Structured `501 deepai_login_unavailable` |
+| POST | `/admin/opencode/config-merge` | Structured `501 opencode_config_merge_unavailable` |
+| POST | `/admin/proxy/connect`, `/admin/proxy/disconnect` | Structured `501 proxy_control_external` with the wrouter control-plane replacement |
+| GET/POST | `/admin/bypass`, `/admin/bypass/run`, `/apply`, `/reset` | Bypass sweep subsystem (`bypass_sweep.rs`, peer-owned): admin-guarded action results; the sweep's response shape is defined there, not in this diagnostics table |
 
 Admin endpoints require the admin token; a virtual key is `403 FORBIDDEN`.
-The Rust panel reads `/api/v1/ui/bypass` for the catalog and renders the
-backend's explicit unsupported answer for live `bypass_run`/`bypass_apply`/
-`bypass_reset`; its pool controls go through the wrouter API client.
+The Rust panel reads `/api/v1/ui/bypass` for the catalog and sends
+`bypass_run`/`bypass_apply`/`bypass_reset` through the bypass sweep subsystem;
+its pool controls go through the wrouter API client. The `/admin/*` diagnostics
+are the Go-compatible admin surface; the module SDK, DeepAI login, OpenCode
+config merge and proxy connect/disconnect are explicit 501s, never bare 404s.
 
 ### 3.7 arouter OpenAI data plane (unchanged)
 
@@ -1163,6 +1177,28 @@ store only rejects weak values.
   (`id`, `created_at`, `virtual_ip`) plus `reg.json`; the importer for those
   directories is out of scope for the SQLite importer but the `accounts`
   table has `kind`, `virtual_ip`, and `meta_json` ready for it.
+
+### 5.4 Rust `arouter` config subset
+
+The Rust gateway reads its own top-level subset (not the Go nested
+`transport` block): `listen`, `ui_listen`, `admin_token`, `ui_token`,
+`api_keys`, `virtual_keys`, `control`, `data_root`, `ledger`, `pool_url`,
+`pool_token`, `pool_api`, `pool_static`, `model_aliases`, `retired_models`,
+`fallbacks`, `resilience`, `routing`, `telemetry`, `providers`.
+
+- `pool_api: v1` (default) keeps the legacy acquire/release/rotate calls.
+  `v2` uses `POST /api/v2/pool/acquire` (one lease, `owner: arouter`),
+  `/release` with `lease_ids`, and `/rotate`; snapshots, marks, redraw and
+  status stay on v1 because v2 has no endpoints for them. An empty batch is a
+  503-style failure, never a fake lane.
+- `fallbacks` maps a model id to model ids or `provider/model` pins, expanded
+  once per turn after a retryable verdict. A provider's own `fallbacks` list
+  plus the target provider's `model_map` is the Go pin-path equivalent: the
+  mapped id is rewritten on the wire, and the fallback is tried only when the
+  primary failed with 408/425/429/5xx/transport.
+- `key_proxies` is preserved on a provider round-trip but not consulted: the
+  gate lane takes its egress from the pool lease, and direct providers carry
+  one static proxy. See `docs/DROPPED.md` (deferred).
 
 ---
 

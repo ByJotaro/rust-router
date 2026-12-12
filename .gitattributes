@@ -2,3 +2,6 @@
 # Wire fixtures are byte-level contracts; they must stay LF in every checkout.
 *.sse text eol=lf
 *.json text eol=lf
+
+# Windows Script Host launcher must stay CRLF for the HKCU Run path.
+*.vbs text eol=crlf
