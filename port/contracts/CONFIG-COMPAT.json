@@ -31,8 +31,15 @@
     "parsed effective config",
     "warnings exposed through startup log and UI snapshot"
   ],
-  "probe": "port/judge/cases/config/go-yaml.toml",
-  "status": "partial",
-  "evidence": [],
-  "divergence": "none"
+  "probe": "scripts/port-judge-config.py",
+  "status": "contract",
+  "evidence": [
+    "port/reports/CONFIG-COMPAT.json (pinned Go oracle md5 88ad8833..., 371/371 checks PASS)",
+    "synthetic config: unknown top/provider keys named, go-only egress named, encrypted fixture decrypts",
+    "synthetic config without STORAGE_ENCRYPTION_KEY: enc:v1 value dropped and warned",
+    "malformed ai-router and warp-router YAML fail with a config/yaml error",
+    "live ai-router config: 79 providers, base_url/models/disabled_models/transport/pool_url match Go",
+    "live warp-router config: api port, pool enabled/size/base_socks/rotation match; unimplemented keys warned"
+  ],
+  "divergence": "Rust drops an undecryptable enc:v1 provider key with an explicit warning instead of retaining ciphertext; the current live env key decrypts neither in Go nor in Rust, and the drop is reported in the snapshot warnings, not silent"
 }

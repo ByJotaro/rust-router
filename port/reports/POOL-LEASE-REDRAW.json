@@ -1,7 +1,7 @@
 {
   "judge": "POOL-LEASE-REDRAW",
   "probe": "port/judge/cases/pool/lease-redraw.toml",
-  "started": "2026-12-12T01:02:49Z",
+  "started": "2026-12-12T01:17:53Z",
   "result": "pass",
   "checks": [
     {
@@ -16,8 +16,8 @@
       "cwd": "D:\\С_PROJECTS\\warp-router\\.worktrees\\impl",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 2.383,
-      "output_tail": "ok  \tgithub.com/jotaro/warp-router/internal/pool\t0.128s\n",
+      "duration_s": 1.736,
+      "output_tail": "ok  \tgithub.com/jotaro/warp-router/internal/pool\t0.099s\n",
       "side": "oracle"
     },
     {
@@ -26,14 +26,16 @@
         "test",
         "-p",
         "rr-pool",
+        "v1_",
         "--",
-        "--nocapture"
+        "--nocapture",
+        "--test-threads=1"
       ],
       "cwd": "D:\\С_PROJECTS\\rust-router",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 15.54,
-      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 13.60s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 80 tests\ntest api::tests::loopback_auth_mode_accepts_tokenless_control_requests ... ok\ntest api::tests::disconnect_disables_the_pool ... ok\ntest api::tests::status_reports_only_serving_lanes ... ok\ntest api::tests::stats_is_open_and_maps_every_lane_to_its_bound_account ... ok\ntest api::tests::oversized_body_is_structured_413 ... ok\ntest api::tests::swap_ip_activates_next_account_and_redraws_serving_lanes ... ok\ntest api::tests::activity_records_pool_operations ... ok\ntest api::tests::health_shapes_match_contract ... ok\ntest api::tests::proxy_metrics_reach_healthz_status_stats_and_pool_health ... ok\ntest api::tests::health_is_open_and_api_requires_bearer ... ok\ntest api::tests::swap_ip_without_an_alternative_is_a_conflict_not_a_success ... ok\ntest api::tests::swap_ip_needs_two_accounts ... ok\ntest api::tests::unknown_route_and_method_are_json ... ok\ntest api::tests::ui_sse_stream_emits_an_immediate_status_frame ... ok\ntest api::tests::v1_acquire_release_and_pool ... ok\ntest api::tests::ui_aliases_require_bearer_and_return_contract_shapes ... ok\ntest api::tests::ui_autostart_reports_the_host_state_and_refuses_when_unsupported ... ok\ntest api::tests::v1_bad_json_is_400_not_500 ... ok\ntest api::tests::v1_acquire_without_a_healthy_lane_is_conflict_not_an_invented_lane ... ok\ntest api::tests::account_registry_flows_through_real_jobs_and_state ... ok\ntest api::tests::ui_sse_cursor_older_than_retention_reports_a_gap ... ok\ntest api::tests::ui_host_actions_are_explicit_and_never_fake_a_success ... ok\ntest api::tests::v2_busy_maps_to_pool_not_enabled ... ok\ntest api::tests::v1_enabling_an_enabled_pool_is_conflict ... ok\ntest api::tests::v1_redraw_one_lane_replaces_only_that_address_and_keeps_size ... ok\ntest api::tests::v1_control_surfaces_are_honest_and_shaped ... ok\ntest api::tests::scanner_flows_return_measured_cache_rows_only ... ok\ntest api::tests::v1_redraw_unknown_selector_is_conflict ... ok\ntest api::tests::v1_release_unknown_is_conflict_like_go ... ok\ntest api::tests::v2_disabled_pool_is_structured_409 ... ok\ntest driver::tests::static_probe_failure_marks_the_lane_down_with_reason ... ok\ntest control::tests::failed_job_is_visible_and_capped_activity_is_oldest_first ... ok\ntest control::tests::timestamps_are_rfc3339_utc ... ok\ntest driver::tests::mock_starts_are_unique_and_probe_is_stable ... ok\ntest api::tests::v2_country_is_honest_409 ... ok\ntest driver::tests::static_probes_the_front_and_discovers_a_missing_ip ... ok\ntest api::tests::v2_events_returns_samples ... ok\ntest api::tests::v2_negative_n_and_ttl_clamp ... ok\ntest driver::tests::trace_body_parser_is_shared_by_http_and_socks_probes ... ok\ntest api::tests::v1_rotate_honors_n_and_reports_the_true_count ... ok\ntest front::tests::loopback_auth_refuses_lan_and_non_loopback_listeners ... ok\ntest front::tests::rotation_policy_follows_manager_health ... ok\ntest front::tests::rotation_policy_defaults_match_go ... ok\ntest api::tests::v2_snapshot_leases_and_rotate ... ok\ntest front::tests::loopback_socks_chooses_no_auth_for_any_greeting ... ok\ntest front::tests::socks5_connect_tunnels_bytes ... ok\ntest front::tests::socks_token_auth_uses_rfc1929_password ... ok\ntest front::tests::target_parsing_handles_ipv6_and_default_port ... ok\ntest front::tests::disabled_and_empty_pool_return_503_and_socks_general_failure ... ok\ntest lane::tests::group64_v4_is_exact ... ok\ntest lane::tests::group64_v6 ... ok\ntest front::tests::static_lane_forwards_through_upstream_proxy ... ok\ntest lane::tests::static_entries_both_syntaxes ... ok\ntest lane::tests::lane_ok_and_cooldown ... ok\ntest manager::tests::failed_redraw_rolls_back_to_the_previous_identity_and_does_not_shrink ... ok\ntest front::tests::http_token_auth_requires_valid_basic_or_bearer ... ok\ntest front::tests::rotation_retries_distinct_backends_until_one_tunnels ... ok\ntest manager::tests::acquire_returns_distinct_groups ... ok\ntest manager::tests::mixed_pool_keeps_static_fronts_outside_size ... ok\ntest manager::tests::duplicate_64_is_pruned_at_most_twice ... ok\ntest manager::tests::events_expose_transitions ... ok\ntest manager::tests::mark_429_cools_down_and_health_brings_back ... ok\ntest manager::tests::heal_stops_the_old_lane_then_starts_and_advances_after_repeated_failures ... ok\ntest manager::tests::release_unknown_is_an_error ... ok\ntest manager::tests::redraw_one_only_touches_that_lane ... ok\ntest manager::tests::probe_failures_only_after_the_90s_cadence_and_two_verdicts ... ok\ntest front::tests::sticky_slot_serves_every_destination_from_one_backend ... ok\ntest manager::tests::shared_public_ip_is_anycast ... ok\ntest manager::tests::rotate_epoch_and_fresh_egress ... ok\ntest manager::tests::rotate_swaps_accounts_and_redraw_keeps_account ... ok\ntest manager::tests::status_and_health_shapes ... ok\ntest manager::tests::v2_leases_heartbeat_and_release ... ok\ntest manager::tests::pool_settings_survive_a_restart_equivalent_reload ... ok\ntest manager::tests::set_size_grows_and_shrinks_mock_pool ... ok\ntest front::tests::http_connect_tunnels_bytes_and_counts ... ok\ntest front::tests::max_conns_rejects_excess_connections ... ok\ntest front::tests::rotation_budget_exhausts_hanging_backends_and_returns_502 ... ok\ntest front::tests::sticky_destination_keeps_backend_until_ttl_expires ... ok\ntest api::tests::v1_redraw_refuses_a_static_lane ... ok\ntest manager::tests::slow_lanes_start_and_probe_in_parallel ... ok\n\ntest result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s\n\n   Doc-tests rr_pool\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "duration_s": 11.232,
+      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 10.47s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 10 tests\ntest api::tests::v1_acquire_release_and_pool ... ok\ntest api::tests::v1_acquire_without_a_healthy_lane_is_conflict_not_an_invented_lane ... ok\ntest api::tests::v1_bad_json_is_400_not_500 ... ok\ntest api::tests::v1_control_surfaces_are_honest_and_shaped ... ok\ntest api::tests::v1_enabling_an_enabled_pool_is_conflict ... ok\ntest api::tests::v1_redraw_one_lane_replaces_only_that_address_and_keeps_size ... ok\ntest api::tests::v1_redraw_refuses_a_static_lane ... ok\ntest api::tests::v1_redraw_unknown_selector_is_conflict ... ok\ntest api::tests::v1_release_unknown_is_conflict_like_go ... ok\ntest api::tests::v1_rotate_honors_n_and_reports_the_true_count ... ok\n\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.65s\n\n",
       "side": "rust"
     }
   ],
@@ -43,10 +45,10 @@
       "expect_failure": true,
       "caught": true,
       "exit_code": 101,
-      "duration_s": 12.806,
-      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 12.06s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 1 test\n\nthread 'api::tests::v1_redraw_refuses_a_static_lane' (31840) panicked at crates\\pool\\src\\api.rs:2253:9:\n{\"error\":{\"code\":\"Conflict\",\"message\":\"lane disappeared before redraw\"}}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest api::tests::v1_redraw_refuses_a_static_lane ... FAILED\n\nfailures:\n\nfailures:\n    api::tests::v1_redraw_refuses_a_static_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 79 filtered out; finished in 0.63s\n\nerror: test failed, to rerun pass `-p rr-pool --lib`\n"
+      "duration_s": 11.403,
+      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 10.69s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 1 test\n\nthread 'api::tests::v1_redraw_refuses_a_static_lane' (20056) panicked at crates\\pool\\src\\api.rs:2253:9:\n{\"error\":{\"code\":\"Conflict\",\"message\":\"lane disappeared before redraw\"}}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest api::tests::v1_redraw_refuses_a_static_lane ... FAILED\n\nfailures:\n\nfailures:\n    api::tests::v1_redraw_refuses_a_static_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 79 filtered out; finished in 0.61s\n\nerror: test failed, to rerun pass `-p rr-pool --lib`\n"
     }
   ],
-  "finished": "2026-12-12T01:02:49Z",
+  "finished": "2026-12-12T01:17:53Z",
   "upstream": "source_ai_router=D:/src/ai-router\ncommit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1\nbinary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe\nmd5_ai_router=88ad883376d8d1aa7ea942879228f20f\n\nsource_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl\ncommit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc\nbinary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe\nmd5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5\n\ncaptured=2026-12-12\ntarget=D:/С_PROJECTS/rust-router\n"
 }

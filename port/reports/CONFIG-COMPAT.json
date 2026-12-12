@@ -1,0 +1,12 @@
+{
+  "judge": "CONFIG-COMPAT",
+  "oracle": "C:\\Users\\jotaro\\AppData\\Local\\ai-router\\ai-router.exe.bak_rec3_20261212_0120",
+  "oracle_md5": "88ad883376d8d1aa7ea942879228f20f",
+  "arouter": "D:\\OMP_TMP\\rr-target-main\\debug\\arouter.exe",
+  "wrouter": "D:\\OMP_TMP\\rr-target-main\\debug\\wrouter.exe",
+  "timestamp": "2026-12-12T01:18:44Z",
+  "checks": 371,
+  "passed": 371,
+  "failed": [],
+  "result": "PASS"
+}

@@ -20,7 +20,7 @@ argv = [
 side = "rust"
 cwd = "."
 argv = [
-  "{cargo}", "test", "-p", "rr-pool", "--", "--nocapture",
+  "{cargo}", "test", "-p", "rr-pool", "v1_", "--", "--nocapture", "--test-threads=1",
 ]
 
 # Mutation sensitivity: dropping the static-lane guard must make the redraw

@@ -1,7 +1,7 @@
 {
   "judge": "GATE-OPENCODE-429-REDRAW",
   "probe": "port/judge/cases/gate/429-redraw.toml",
-  "started": "2026-12-12T01:02:19Z",
+  "started": "2026-12-12T01:17:29Z",
   "result": "pass",
   "checks": [
     {
@@ -16,8 +16,8 @@
       "cwd": "D:\\src\\ai-router",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 6.222,
-      "output_tail": "ok  \tgithub.com/ByJotaro/ai-router/internal/route\t0.994s\n",
+      "duration_s": 6.118,
+      "output_tail": "ok  \tgithub.com/ByJotaro/ai-router/internal/route\t1.136s\n",
       "side": "oracle"
     },
     {
@@ -34,8 +34,8 @@
       "cwd": "D:\\С_PROJECTS\\rust-router",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 45.758,
-      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 43.55s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 8 tests\ntest pool_refresh_reads_lanes_from_v2_snapshot ... ok\ntest no_pool_keeps_direct_provider_behaviour ... ok\ntest terminal_gate_403_is_passed_through_without_burning_a_lane ... ok\ntest terminal_gate_400_is_passed_through_unchanged ... ok\ntest sqlite_ledger_survives_restart_and_snapshot_reads_it ... ok\ntest day_scale_429_releases_repairs_and_retries_the_same_body ... ok\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... ok\ntest pool_refresh_failure_is_reported_not_faked ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s\n\n",
+      "duration_s": 36.986,
+      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 34.81s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 8 tests\ntest pool_refresh_reads_lanes_from_v2_snapshot ... ok\ntest no_pool_keeps_direct_provider_behaviour ... ok\ntest terminal_gate_400_is_passed_through_unchanged ... ok\ntest terminal_gate_403_is_passed_through_without_burning_a_lane ... ok\ntest sqlite_ledger_survives_restart_and_snapshot_reads_it ... ok\ntest day_scale_429_releases_repairs_and_retries_the_same_body ... ok\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... ok\ntest pool_refresh_failure_is_reported_not_faked ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.02s\n\n",
       "side": "rust"
     }
   ],
@@ -45,10 +45,10 @@
       "expect_failure": true,
       "caught": true,
       "exit_code": 101,
-      "duration_s": 35.333,
-      "output_tail": "   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 34.99s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 1 test\n\nthread 'exhausted_lanes_return_the_gate_429_not_a_synthetic_503' (18096) panicked at crates\\gateway\\tests\\pool_gate_loop.rs:449:5:\nassertion `left == right` failed: pool exhaustion after two refusals must surface the gate's 429: {\"error\":{\"message\":\"no usable egress: pool acquire failed: acquire HTTP 409: {\\\"error\\\":{\\\"message\\\":\\\"no healthy pool backend\\\"}}\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n  left: 503\n right: 429\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... FAILED\n\nfailures:\n\nfailures:\n    exhausted_lanes_return_the_gate_429_not_a_synthetic_503\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.16s\n\nerror: test failed, to rerun pass `-p rr-gateway --test pool_gate_loop`\n"
+      "duration_s": 21.678,
+      "output_tail": "   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 21.37s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 1 test\n\nthread 'exhausted_lanes_return_the_gate_429_not_a_synthetic_503' (2876) panicked at crates\\gateway\\tests\\pool_gate_loop.rs:449:5:\nassertion `left == right` failed: pool exhaustion after two refusals must surface the gate's 429: {\"error\":{\"message\":\"no usable egress: pool acquire failed: acquire HTTP 409: {\\\"error\\\":{\\\"message\\\":\\\"no healthy pool backend\\\"}}\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n  left: 503\n right: 429\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... FAILED\n\nfailures:\n\nfailures:\n    exhausted_lanes_return_the_gate_429_not_a_synthetic_503\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.15s\n\nerror: test failed, to rerun pass `-p rr-gateway --test pool_gate_loop`\n"
     }
   ],
-  "finished": "2026-12-12T01:02:19Z",
+  "finished": "2026-12-12T01:17:29Z",
   "upstream": "source_ai_router=D:/src/ai-router\ncommit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1\nbinary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe\nmd5_ai_router=88ad883376d8d1aa7ea942879228f20f\n\nsource_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl\ncommit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc\nbinary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe\nmd5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5\n\ncaptured=2026-12-12\ntarget=D:/С_PROJECTS/rust-router\n"
 }

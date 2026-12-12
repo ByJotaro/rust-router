@@ -36,8 +36,13 @@
     "request ledger record (status, model, usage, duration)",
     "key quota counters"
   ],
-  "probe": "port/judge/cases/gateway/chat-relay.toml",
-  "status": "partial",
-  "evidence": [],
-  "divergence": "none"
+  "probe": "scripts/port-judge.py",
+  "status": "contract",
+  "evidence": [
+    "port/reports/gateway-chat-20261212-030653.json (Go oracle md5 88ad8833..., 9/9 cases PASS)",
+    "judge self-test: mutation detected before the differential run",
+    "cases: auth 401, non-stream, stream, upstream 429/400/500/403-shape, unknown model, split tool call",
+    "SSE order and [DONE], tool-call name/argument reassembly, usage and pass-through error bodies compared"
+  ],
+  "divergence": "Rust reassembles a split tool name (read + _file) that the Go oracle rejects; the judge records it as an explicit improvement, not a silent mismatch"
 }

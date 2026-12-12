@@ -28,6 +28,15 @@ try {
     if (-not $SkipMutations) { $args += "--mutations" }
     & python @args
     if ($LASTEXITCODE -ne 0) { throw "G1/G2 port-judge failed with $LASTEXITCODE" }
+
+    # G1: the live Go YAML must produce the same effective config in Rust.
+    & $cargo build -q -p arouter -p wrouter
+    if ($LASTEXITCODE -ne 0) { throw "config-judge build failed with $LASTEXITCODE" }
+    $debug = Join-Path $TargetDir "debug"
+    & python scripts/port-judge-config.py `
+        --arouter (Join-Path $debug "arouter.exe") `
+        --wrouter (Join-Path $debug "wrouter.exe")
+    if ($LASTEXITCODE -ne 0) { throw "G1 config-judge failed with $LASTEXITCODE" }
 } finally {
     Pop-Location
 }
