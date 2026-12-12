@@ -181,6 +181,7 @@ fn apply_screen(app: &mut PanelApp, spec: &str) -> Result<(), String> {
         .unwrap_or((spec, None));
     match name.trim().to_ascii_lowercase().as_str() {
         "home" => app.set_screen(rr_ui::app::Screen::Home),
+        "providers" => app.set_screen(rr_ui::app::Screen::Providers),
         "keys" => app.set_screen(rr_ui::app::Screen::Keys),
         "pool" => app.set_screen(rr_ui::app::Screen::Pool),
         "settings" => app.set_screen(rr_ui::app::Screen::Settings),
@@ -230,6 +231,7 @@ fn apply_screen(app: &mut PanelApp, spec: &str) -> Result<(), String> {
 fn screen_tour(app: &PanelApp) -> Vec<String> {
     let mut tour = vec![
         "home".to_owned(),
+        "providers".to_owned(),
         "keys".to_owned(),
         "pool".to_owned(),
         "network".to_owned(),

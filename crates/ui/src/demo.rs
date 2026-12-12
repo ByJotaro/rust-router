@@ -1950,12 +1950,17 @@ fn build_usage(
             (620.0 + wave * 460.0 + ((i * 29 + seed as usize) % 37) as f64).round() as i64;
         let prompt = requests * (820 + (i as i64 % 9) * 41);
         let completion = requests * (240 + (i as i64 % 7) * 19);
+        // Ninety consecutive days: Sep 1 .. Nov 29, 2026. The chart and the
+        // activity strip take the last 30, so keep the days monotonic.
+        let (month, day) = if i < 30 {
+            (9, i + 1)
+        } else if i < 61 {
+            (10, i - 29)
+        } else {
+            (11, i - 60)
+        };
         usage_days.push(UsageDay {
-            day: format!(
-                "2026-{:02}-{:02}",
-                if i < 58 { 9 } else { 10 },
-                (i % 28) + 1
-            ),
+            day: format!("2026-{month:02}-{day:02}"),
             requests,
             errors: requests / 40 + (i as i64 % 11),
             prompt,

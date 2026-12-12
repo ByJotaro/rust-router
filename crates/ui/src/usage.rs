@@ -19,6 +19,14 @@ pub struct UsagePayload {
     pub note: String,
 }
 
+impl UsagePayload {
+    /// Charts and labels must agree on order even when the daemon returns
+    /// `daily_usage.series` newest-first.
+    fn sort_days(&mut self) {
+        self.days.sort_by(|a, b| a.day.cmp(&b.day));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UsageState {
     pub selected_days: u32,
@@ -84,7 +92,7 @@ impl UsageState {
         } else {
             "snapshot 90d".to_owned()
         };
-        UsagePayload {
+        let mut payload = UsagePayload {
             window_days: self.selected_days,
             totals: snap.usage.totals_for(self.selected_days),
             days: snap.usage_days.clone(),
@@ -92,7 +100,9 @@ impl UsageState {
             providers: snap.usage_providers.clone(),
             days_loaded: !snap.usage_days.is_empty(),
             note,
-        }
+        };
+        payload.sort_days();
+        payload
     }
 
     pub fn apply_analytics(&mut self, data: &serde_json::Value) -> Result<(), String> {
@@ -131,6 +141,7 @@ impl UsageState {
             payload.days = wire.series;
             payload.days_loaded = true;
         }
+        payload.sort_days();
         payload.note = "usage_analytics".to_owned();
         Ok(())
     }
@@ -142,6 +153,7 @@ impl UsageState {
         payload.window_days = selected;
         payload.days = days;
         payload.days_loaded = true;
+        payload.sort_days();
         payload.note = if available {
             format!("daily_usage · {total_requests} req")
         } else {

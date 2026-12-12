@@ -124,7 +124,11 @@ fn live_snapshot() -> PoolSnapshot {
 fn live_wrouter_snapshot_renders_counts_and_lanes_without_na() {
     let h = pool_harness(PoolTabApp::new(live_snapshot()));
 
-    assert!(h.query_by_label("Пул / Egress").is_some(), "heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
+            .is_some(),
+        "heading"
+    );
     assert!(h.query_by_label("2/4").is_some(), "up/total from lanes");
     assert!(h.query_by_label("17").is_some(), "pool epoch");
     assert!(h.query_by_label("running").is_some(), "pool state");
@@ -185,10 +189,14 @@ fn empty_pair_of_sources_keeps_the_unavailable_screen() {
         .with_size(egui::vec2(1280.0, 800.0))
         .with_max_steps(16)
         .build_eframe(move |_cc| PanelApp::with_api(Arc::new(StaticUiApi { snap })));
-    h.get_by_label_contains("03  Пул / Egress").click();
+    h.get_by_label_contains("Пул / Egress").click();
     h.run();
 
-    assert!(h.query_by_label("Пул / Egress").is_some(), "heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
+            .is_some(),
+        "heading"
+    );
     assert!(
         h.query_all_by_label("n/a").count() >= 2,
         "no pool source still shows unavailable counters"

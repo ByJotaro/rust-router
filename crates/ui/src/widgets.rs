@@ -34,16 +34,21 @@ pub fn dot(ui: &mut Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
-pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, accent: Color32) {
+pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, _accent: Color32) {
     card(ui, p, |ui| {
-        ui.set_min_height(74.0);
-        ui.label(RichText::new(label).size(11.0).color(p.dim));
-        ui.add_space(2.0);
+        ui.set_min_height(78.0);
+        ui.label(
+            RichText::new(label.to_uppercase())
+                .size(9.5)
+                .monospace()
+                .color(p.dim),
+        );
+        ui.add_space(3.0);
         ui.label(
             RichText::new(value)
-                .size(23.0)
+                .size(24.0)
                 .monospace()
-                .color(accent)
+                .color(p.text)
                 .strong(),
         );
         ui.add_space(1.0);
@@ -69,6 +74,22 @@ pub fn bar(ui: &mut Ui, p: &Palette, frac: Option<f32>, color: Color32, width: f
     } else {
         response.on_hover_text("unlimited");
     }
+}
+
+/// Small mono caption used by the instrument-style overview cards.
+pub fn caption(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title.to_uppercase())
+                .size(9.5)
+                .monospace()
+                .strong()
+                .color(p.dim),
+        );
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint).size(9.5).color(p.faint));
+        }
+    });
 }
 
 pub fn section(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {

@@ -17,29 +17,54 @@ fn shell_renders_tabs_and_mock_data() {
     let mut h = harness();
 
     // Home is the default screen and carries the mock snapshot.
-    assert!(h.query_by_label("Главная").is_some(), "home heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Сводка").is_some(),
+        "home heading"
+    );
+
+    // Providers live on their own page, mirroring the Go panel's nav.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Провайдеры")
+        .click();
+    h.run();
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Провайдеры")
+            .is_some(),
+        "providers heading"
+    );
     assert!(
         h.query_by_role_and_label(egui::accesskit::Role::Link, "opencode")
             .is_some(),
         "provider row"
     );
-    assert!(h.query_by_label("Провайдеры").is_some(), "provider table");
+    assert!(
+        h.query_by_label("Все провайдеры").is_some(),
+        "provider table"
+    );
     assert!(
         h.query_by_label_contains("184.2k").is_some(),
         "provider request counter"
     );
 
     // Keys tab and its rows.
-    h.get_by_label_contains("02  Ключи").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Ключи")
+        .click();
     h.run();
-    assert!(h.query_by_label("Ключи").is_some(), "keys heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Ключи").is_some(),
+        "keys heading"
+    );
     assert!(h.query_by_label("omp-main").is_some(), "virtual key row");
     assert!(h.query_by_label("frontend").is_some(), "second key row");
 
     // Pool tab.
-    h.get_by_label_contains("03  Пул / Egress").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул / Egress")
+        .click();
     h.run();
-    assert!(h.query_by_label("Пул / Egress").is_some(), "pool heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
+            .is_some(),
+        "pool heading"
+    );
     assert!(h.query_by_label("lane-01").is_some(), "lane row");
     assert!(
         h.query_all_by_label_contains("2a01:4f8").count() >= 2,
@@ -47,20 +72,29 @@ fn shell_renders_tabs_and_mock_data() {
     );
 
     // Logs tab: 10k virtualized rows, first row rendered.
-    h.get_by_label_contains("04  Журналы").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Журналы")
+        .click();
     h.run();
-    assert!(h.query_by_label("Журналы").is_some(), "logs heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Журналы").is_some(),
+        "logs heading"
+    );
     assert!(
         h.query_by_label_contains("#00000").is_some(),
         "first log row rendered"
     );
 
     // Settings tab.
-    h.get_by_label_contains("05  Настройки").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Настройки")
+        .click();
     h.run();
-    assert!(h.query_by_label("Настройки").is_some(), "settings heading");
-    assert!(h.query_all_by_label("eframe").count() >= 2, "about row");
-    assert!(h.query_all_by_label("egui").count() >= 2, "about egui row");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Настройки")
+            .is_some(),
+        "settings heading"
+    );
+    assert!(h.query_all_by_label("eframe").count() >= 1, "about row");
+    assert!(h.query_all_by_label("egui").count() >= 1, "about egui row");
     assert!(h.query_by_label("Автозапуск").is_some(), "autostart card");
     assert!(
         h.query_by_label_contains("launcher not configured")
@@ -70,8 +104,11 @@ fn shell_renders_tabs_and_mock_data() {
 }
 
 #[test]
-fn provider_detail_opens_from_home() {
+fn provider_detail_opens_from_providers() {
     let mut h = harness();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Провайдеры")
+        .click();
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::Link, "opencode")
         .click();
     h.run();
@@ -80,10 +117,12 @@ fn provider_detail_opens_from_home() {
     assert!(h.query_by_label("‹ Провайдеры").is_some());
     assert!(h.query_by_label("Ключи провайдера").is_some());
     assert!(h.query_by_label("oc-k01").is_some());
-    // Back returns to Home.
+    // Back returns to the provider list, not the overview.
     h.get_by_label("‹ Провайдеры").click();
     h.run();
-    assert!(h.query_by_label("Главная").is_some());
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Провайдеры").is_some()
+    );
 }
 
 #[test]
@@ -92,15 +131,15 @@ fn language_toggle_switches_both_ways() {
     h.get_by_label("EN").click();
     h.run();
     assert!(
-        h.query_by_label_contains("01  Home").is_some(),
+        h.query_by_label_contains("Overview").is_some(),
         "EN nav label"
     );
-    assert!(h.query_by_label("Home").is_some(), "EN heading");
+    assert!(h.query_by_label("Summary").is_some(), "EN heading");
 
     h.get_by_label("RU").click();
     h.run();
     assert!(
-        h.query_by_label_contains("01  Главная").is_some(),
+        h.query_by_label_contains("Обзор").is_some(),
         "RU nav label restored"
     );
 }
@@ -108,9 +147,13 @@ fn language_toggle_switches_both_ways() {
 #[test]
 fn network_tab_renders_accounts_servers_and_pool() {
     let mut h = harness();
-    h.get_by_label_contains("06  Сеть").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Сеть")
+        .click();
     h.run();
-    assert!(h.query_by_label("Сеть").is_some(), "network heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Сеть").is_some(),
+        "network heading"
+    );
     assert!(h.query_by_label("acct-demo-1").is_some(), "account row");
     assert!(h.query_by_label("us-1").is_some(), "server row");
     assert!(h.query_by_label("b0").is_some(), "pool lane row");
@@ -123,7 +166,8 @@ fn network_tab_renders_accounts_servers_and_pool() {
 #[test]
 fn rotate_action_updates_demo_snapshot() {
     let mut h = harness();
-    h.get_by_label_contains("03  Пул / Egress").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул / Egress")
+        .click();
     h.run();
     let before = h
         .state()

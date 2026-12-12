@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, Ui, Vec2,
+    self, Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, Ui, Vec2,
 };
 use rr_common::LaneState;
 
@@ -30,15 +30,15 @@ use crate::model::{
 };
 use crate::pool_api::{PoolAction, PoolApi, PoolConnectionState, PoolMsg, PoolSession};
 use crate::session::{ConnectionState, LiveMsg, RemoteSession};
-use crate::sparkline::Sparkline;
-use crate::theme::{self, Palette, CORNER, PALETTE};
+use crate::theme::{self, Palette, CORNER, CORNER_SM, PALETTE};
 use crate::usage::UsageState;
-use crate::widgets::{badge, bar, card, dot, hline, kpi, kv, section};
+use crate::widgets::{badge, bar, caption, card, dot, hline, kpi, kv, section};
 use crate::{EFRAME_VERSION, EGUI_VERSION, UI_VERSION};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Home,
+    Providers,
     Keys,
     Pool,
     Logs,
@@ -50,16 +50,17 @@ pub enum Screen {
     ProviderDetail,
 }
 
-const TABS: [(Screen, &str, &str, &str); 9] = [
-    (Screen::Home, "01", "Главная", "Home"),
-    (Screen::Keys, "02", "Ключи", "Keys"),
-    (Screen::Pool, "03", "Пул / Egress", "Pool / Egress"),
-    (Screen::Logs, "04", "Журналы", "Logs"),
-    (Screen::Settings, "05", "Настройки", "Settings"),
-    (Screen::Network, "06", "Сеть", "Network"),
-    (Screen::Usage, "07", "Аналитика", "Usage"),
-    (Screen::Combos, "08", "Комбо", "Combos"),
-    (Screen::Config, "09", "Конфиг", "Config"),
+const TABS: [(Screen, &str, &str, &str); 10] = [
+    (Screen::Home, "01", "Обзор", "Overview"),
+    (Screen::Providers, "02", "Провайдеры", "Providers"),
+    (Screen::Keys, "03", "Ключи", "Keys"),
+    (Screen::Pool, "04", "Пул / Egress", "Pool / Egress"),
+    (Screen::Logs, "05", "Журналы", "Logs"),
+    (Screen::Settings, "06", "Настройки", "Settings"),
+    (Screen::Network, "07", "Сеть", "Network"),
+    (Screen::Usage, "08", "Использование", "Usage"),
+    (Screen::Combos, "09", "Комбо", "Combos"),
+    (Screen::Config, "10", "Конфиг", "Config"),
 ];
 
 #[derive(Clone, Debug)]
@@ -1698,210 +1699,227 @@ impl PanelApp {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let lang = self.prefs.lang;
-        let mode = self.mode();
-        let endpoint = self.endpoint();
-        let conn = self.conn;
-        let token_configured = self.token_configured;
-        let snapshot_age = self.snapshot_age();
-        let event_age = self.last_event_at.map(|at| at.elapsed());
-        let conn_attempt = self.conn_attempt;
-        let conn_retry_s = self.conn_retry_s;
-        let conn_detail = self.conn_detail.clone();
-        let mut refresh = false;
-        egui::Panel::top("topbar")
-            .frame(
-                Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0, p.stroke))
-                    .inner_margin(Margin::symmetric(16, 9)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("rust-router")
-                            .size(17.0)
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.label(RichText::new("panel").size(10.5).color(p.faint));
-                    badge(
-                        ui,
-                        &p,
-                        mode.label(),
-                        match mode {
-                            ApiMode::Mock => p.warn,
-                            ApiMode::Live => p.ok,
-                        },
-                    );
-                    if mode == ApiMode::Live {
-                        let conn = conn.unwrap_or(ConnectionState::Connecting);
-                        badge(ui, &p, conn.label(), conn_color(&p, conn));
-                    }
-                    if let Some(snap) = &self.snap {
-                        ui.label(
-                            RichText::new(format!("v{}", snap.app_version))
-                                .size(10.5)
-                                .color(p.faint),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new(tr(lang, "Обновить", "Refresh")).size(12.0))
-                            .clicked()
-                        {
-                            refresh = true;
-                        }
-                        ui.selectable_value(&mut self.prefs.lang, Lang::En, "EN");
-                        ui.selectable_value(&mut self.prefs.lang, Lang::Ru, "RU");
-                        if let Some(busy) = self.busy {
-                            ui.spinner();
-                            ui.label(RichText::new(busy).size(10.5).color(p.dim));
-                        }
-                        if !self.auto_refresh {
-                            ui.label(
-                                RichText::new(tr(lang, "пауза", "paused"))
-                                    .size(10.0)
-                                    .color(p.faint),
-                            );
-                        }
-                    });
-                });
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("api {endpoint}"))
-                            .size(10.5)
-                            .monospace()
-                            .color(p.faint),
-                    );
-                    if mode == ApiMode::Live {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(
-                            RichText::new(if token_configured {
-                                "token configured"
-                            } else {
-                                "token missing"
-                            })
-                            .size(10.5)
-                            .color(if token_configured {
-                                p.dim
-                            } else {
-                                p.err
-                            }),
-                        );
-                    }
-                    ui.label(RichText::new("·").size(10.5).color(p.faint));
-                    ui.label(
-                        RichText::new(format!("snapshot {}", age_label(snapshot_age)))
-                            .size(10.5)
-                            .color(if snapshot_age.is_some() { p.dim } else { p.err }),
-                    );
-                    if mode == ApiMode::Live {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(
-                            RichText::new(format!("event {}", age_label(event_age)))
-                                .size(10.5)
-                                .color(p.faint),
-                        );
-                    }
-                    if let Some(status) = &self.status {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(RichText::new(&status.text).size(10.5).color(if status.ok {
-                            p.ok
-                        } else {
-                            p.err
-                        }));
-                    }
-                    if let Some(err) = &self.error {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(
-                            RichText::new(truncate_text(err, 180))
-                                .size(10.5)
-                                .color(p.err),
-                        );
-                    }
-                    if mode == ApiMode::Live && !conn_detail.is_empty() {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(
-                            RichText::new(truncate_text(&conn_detail, 160))
-                                .size(10.5)
-                                .color(p.err),
-                        );
-                    }
-                    if mode == ApiMode::Live && conn_retry_s > 0 {
-                        ui.label(RichText::new("·").size(10.5).color(p.faint));
-                        ui.label(
-                            RichText::new(format!(
-                                "retry {}s (attempt {})",
-                                conn_retry_s, conn_attempt
-                            ))
-                            .size(10.5)
-                            .color(p.warn),
-                        );
-                    }
-                });
-            });
-        if refresh {
-            self.request_refresh();
-        }
-    }
-
     fn nav(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let lang = self.prefs.lang;
         let mode = self.mode();
         let mut target = self.screen;
+        let app_version = self
+            .snap
+            .as_ref()
+            .map(|snap| snap.app_version.clone())
+            .unwrap_or_else(|| "demo".to_owned());
+        let pool_footer = {
+            let live = self
+                .pool
+                .snap
+                .as_ref()
+                .and_then(|snapshot| snapshot.pool.as_ref());
+            match (live, self.snap.as_ref()) {
+                (Some(pool), _) => Some((pool.up(), pool.size.max(pool.backends.len()))),
+                (None, Some(snap)) => Some((snap.pool.up, snap.pool.total)),
+                _ => None,
+            }
+        };
+        let endpoint = truncate_text(&self.endpoint(), 38);
+        let snapshot_age = age_label(self.snapshot_age());
+        let auto_refresh = self.auto_refresh;
+        let conn_label = self
+            .conn
+            .unwrap_or(ConnectionState::Connecting)
+            .label()
+            .to_owned();
         egui::Panel::left("nav")
-            .exact_size(210.0)
+            .exact_size(200.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0, p.stroke))
-                    .inner_margin(Margin::symmetric(10, 12)),
+                    .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), ui.available_height()),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        for (screen, idx, ru, en) in TABS {
-                            let label = format!("{idx}  {}", tr(lang, ru, en));
-                            let selected = self.screen == screen
-                                || (screen == Screen::Home
-                                    && self.screen == Screen::ProviderDetail);
-                            let button = Button::new(RichText::new(label).size(12.5))
-                                .selected(selected)
-                                .min_size(Vec2::new(ui.available_width(), 30.0));
-                            if ui.add(button).clicked() {
-                                target = screen;
-                            }
+                        ui.horizontal(|ui| {
+                            Frame::new()
+                                .fill(p.accent)
+                                .corner_radius(CORNER_SM)
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("R")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                });
                             ui.add_space(2.0);
-                        }
-                        ui.add_space(10.0);
-                        hline(ui, &p);
-                        ui.label(RichText::new("SYSTEM").size(9.5).color(p.faint));
-                        ui.add_space(4.0);
-                        kv(ui, &p, tr(lang, "Режим", "Mode"), mode.label());
-                        kv(ui, &p, "egui", EGUI_VERSION);
-                        kv(ui, &p, "eframe", EFRAME_VERSION);
-                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "egui · без WebView", "egui · no WebView"))
-                                    .size(10.0)
-                                    .color(p.faint),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!("rr-ui {UI_VERSION}"))
-                                    .size(10.0)
-                                    .monospace()
-                                    .color(p.faint),
-                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("rust-router")
+                                        .size(17.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(tr(lang, "AI-ROUTER", "AI-ROUTER"))
+                                        .size(8.5)
+                                        .monospace()
+                                        .color(p.faint),
+                                );
+                            });
                         });
+                        ui.add_space(8.0);
+                        egui::Panel::bottom("nav-footer")
+                            .show_separator_line(false)
+                            .exact_size(148.0)
+                            .frame(
+                                Frame::new()
+                                    .fill(p.panel)
+                                    .inner_margin(Margin::symmetric(0, 6)),
+                            )
+                            .show(ui, |ui| {
+                                hline(ui, &p);
+                                ui.add_space(5.0);
+                                ui.label(
+                                    RichText::new(format!("api {endpoint}"))
+                                        .size(9.0)
+                                        .monospace()
+                                        .color(p.faint),
+                                );
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    dot(
+                                        ui,
+                                        if mode == ApiMode::Live { p.ok } else { p.warn },
+                                        3.0,
+                                    );
+                                    ui.label(
+                                        RichText::new(mode.label())
+                                            .size(9.5)
+                                            .monospace()
+                                            .color(p.dim),
+                                    );
+                                    if mode == ApiMode::Live {
+                                        ui.label(
+                                            RichText::new(&conn_label)
+                                                .size(9.0)
+                                                .monospace()
+                                                .color(p.faint),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("· {}", snapshot_age))
+                                            .size(9.0)
+                                            .monospace()
+                                            .color(p.faint),
+                                    );
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    if let Some((up, total)) = pool_footer {
+                                        let color = if up == total { p.ok } else { p.warn };
+                                        dot(ui, color, 3.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} {}/{}",
+                                                tr(lang, "пул", "pool"),
+                                                up,
+                                                total
+                                            ))
+                                            .size(9.5)
+                                            .monospace()
+                                            .color(p.dim),
+                                        );
+                                    } else {
+                                        dot(ui, p.faint, 3.0);
+                                        ui.label(
+                                            RichText::new(tr(lang, "пул n/a", "pool n/a"))
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(p.faint),
+                                        );
+                                    }
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(tr(lang, "Обновить", "Refresh"))
+                                                    .size(9.0)
+                                                    .monospace()
+                                                    .color(p.dim),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.spawn(Task::Snapshot);
+                                    }
+                                    let auto = if auto_refresh {
+                                        tr(lang, "Пауза", "Pause")
+                                    } else {
+                                        tr(lang, "Авто", "Auto")
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(auto)
+                                                    .size(9.0)
+                                                    .monospace()
+                                                    .color(if auto_refresh { p.dim } else { p.warn }),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.auto_refresh = !self.auto_refresh;
+                                    }
+                                    ui.add_space(2.0);
+                                    ui.selectable_value(&mut self.prefs.lang, Lang::Ru, "RU");
+                                    ui.selectable_value(&mut self.prefs.lang, Lang::En, "EN");
+                                });
+                                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{} · rr-ui {}",
+                                            app_version, UI_VERSION
+                                        ))
+                                        .size(9.5)
+                                        .monospace()
+                                        .color(p.faint),
+                                    );
+                                });
+                            });
+                        egui::CentralPanel::default()
+                            .frame(
+                                Frame::new()
+                                    .fill(p.panel)
+                                    .inner_margin(Margin::symmetric(0, 0)),
+                            )
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("nav-scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (screen, _idx, ru, en) in TABS {
+                                            let label = tr(lang, ru, en).to_owned();
+                                            let selected = self.screen == screen
+                                                || (screen == Screen::Providers
+                                                    && self.screen == Screen::ProviderDetail);
+                                            if nav_row(ui, &p, &label, nav_icon(screen), selected)
+                                                .clicked()
+                                            {
+                                                target = screen;
+                                            }
+                                            ui.add_space(1.0);
+                                        }
+                                    });
+                            });
                     },
                 );
             });
@@ -1941,7 +1959,6 @@ impl PanelApp {
             ctx.copy_text(text);
         }
 
-        self.top_bar(ui);
         self.nav(ui);
         let p = self.palette;
         let screen = self.screen;
@@ -1961,6 +1978,7 @@ impl PanelApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match screen {
                             Screen::Home => self.home(ui),
+                            Screen::Providers => self.providers(ui),
                             Screen::Keys => self.keys(ui),
                             Screen::Pool => self.pool(ui),
                             Screen::Logs => {}
@@ -1978,10 +1996,7 @@ impl PanelApp {
     fn home(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let lang = self.prefs.lang;
-        let mut open_provider: Option<String> = None;
         let mut pending: Option<UiAction> = None;
-        let mut open_add = false;
-        let mut healthcheck_all = false;
         if self.snap.is_none() {
             self.empty_state(ui, lang);
             return;
@@ -2006,15 +2021,21 @@ impl PanelApp {
                 .and_then(|snapshot| snapshot.status.as_ref());
             let pool_reason = snap.unavailable_for("pool").filter(|_| live_pool.is_none());
             let book_reason = snap.unavailable_for("book");
-            headline(
+            let mode = self.mode();
+            hero_header(
                 ui,
                 &p,
-                tr(lang, "Главная", "Home"),
+                &format!("AI-ROUTER · {}", tr(lang, "ГЛАВНАЯ", "OVERVIEW")),
+                tr(lang, "Сводка", "Summary"),
+                tr(lang, "за 30 дней", "last 30 days"),
                 tr(
                     lang,
                     "снимок состояния роутера и пула",
                     "router and pool state at a glance",
                 ),
+                mode.label(),
+                if mode == ApiMode::Mock { p.warn } else { p.ok },
+                Some((tr(lang, "30д", "30d"), p.accent)),
             );
             if !snap.unavailable.is_empty() {
                 let mut unavailable = snap.unavailable.clone();
@@ -2072,207 +2093,136 @@ impl PanelApp {
             } else {
                 format!("{pool_up}/{pool_total}")
             };
-            ui.columns(5, |cols| {
+            let open_breakers = snap
+                .providers
+                .iter()
+                .filter(|provider| provider.breaker == "open")
+                .count();
+            let providers_total = snap.providers.len();
+            let providers_healthy = snap
+                .providers
+                .iter()
+                .filter(|provider| {
+                    provider.keys_healthy > 0
+                        && provider.breaker != "open"
+                        && provider.state != ProviderState::Disabled
+                })
+                .count();
+            let providers_down = snap
+                .providers
+                .iter()
+                .filter(|provider| provider.state == ProviderState::Down)
+                .count();
+            let error_logs = snap
+                .logs
+                .iter()
+                .filter(|entry| entry.level.severity() >= LogLevel::Warn.severity())
+                .count();
+            let usage30 = if snap.usage_days.len() > 30 {
+                &snap.usage_days[snap.usage_days.len() - 30..]
+            } else {
+                snap.usage_days.as_slice()
+            };
+            let tokens_in_30: i64 = usage30.iter().map(|day| day.prompt.max(0)).sum();
+            let tokens_out_30: i64 = usage30.iter().map(|day| day.completion.max(0)).sum();
+            let tokens_30 = tokens_in_30.saturating_add(tokens_out_30);
+            let today = &snap.usage.today;
+            let today_requests = if today.requests > 0 {
+                today.requests as u64
+            } else {
+                usage30
+                    .last()
+                    .map(|day| day.requests.max(0) as u64)
+                    .unwrap_or(gate.requests_total)
+            };
+            let today_errors = today.errors.max(0) as u64;
+            ui.columns(4, |cols| {
                 kpi(
                     &mut cols[0],
                     &p,
-                    tr(lang, "Запросы / 5 мин", "Requests / 5m"),
-                    &compact_int(gate.requests_5m),
+                    tr(lang, "Провайдеры живы", "Providers healthy"),
+                    &format!("{providers_healthy}/{providers_total}"),
                     &format!(
-                        "{} {}",
-                        gate.active_requests,
-                        tr(lang, "активных", "active")
+                        "{} open · {} down",
+                        open_breakers, providers_down
                     ),
-                    p.accent,
+                    p.text,
                 );
                 kpi(
                     &mut cols[1],
                     &p,
-                    tr(lang, "Токены", "Tokens"),
-                    &compact_int(gate.total_tokens()),
+                    tr(lang, "Запросы сегодня", "Requests today"),
+                    &compact_int(today_requests),
                     &format!(
-                        "in {} · out {}",
-                        compact_int(gate.tokens_in),
-                        compact_int(gate.tokens_out)
+                        "{} err · {} / 5m",
+                        compact_int(today_errors),
+                        compact_int(gate.requests_5m)
                     ),
-                    p.info,
+                    p.text,
                 );
                 kpi(
                     &mut cols[2],
                     &p,
-                    tr(lang, "Расход", "Spend"),
-                    &spend_value,
-                    &spend_sub,
-                    if cost_reason.is_some() {
-                        p.faint
-                    } else {
-                        p.warn
-                    },
+                    tr(lang, "Токены · 30 дней", "Tokens · 30d"),
+                    &compact_int(tokens_30.max(0) as u64),
+                    &format!(
+                        "in {} · out {}",
+                        compact_int(tokens_in_30.max(0) as u64),
+                        compact_int(tokens_out_30.max(0) as u64)
+                    ),
+                    p.text,
                 );
                 kpi(
                     &mut cols[3],
                     &p,
-                    tr(lang, "Пул", "Pool"),
-                    &pool_value,
-                    &pool_sub,
-                    if pool_total == 0 {
-                        p.faint
-                    } else if pool_ok {
-                        p.ok
-                    } else {
-                        p.warn
-                    },
+                    tr(lang, "Паузы / ошибки", "Breakers / errors"),
+                    &format!("{open_breakers} / {error_logs}"),
+                    tr(lang, "брейкеры и журнал", "breakers and journal"),
+                    p.text,
                 );
-                let open_breakers = snap
-                    .providers
-                    .iter()
-                    .filter(|provider| provider.breaker == "open")
-                    .count();
-                kpi(
-                    &mut cols[4],
-                    &p,
-                    tr(lang, "Breaker open", "Breakers open"),
-                    &open_breakers.to_string(),
-                    tr(lang, "провайдеры в блокировке", "providers tripped"),
-                    if open_breakers == 0 { p.ok } else { p.err },
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                dot(ui, if pool_ok { p.ok } else { p.warn }, 3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · {}",
+                        tr(lang, "пул", "pool"),
+                        pool_value,
+                        pool_sub
+                    ))
+                    .size(10.0)
+                    .monospace()
+                    .color(p.dim),
+                );
+                ui.label(RichText::new("·").size(10.0).color(p.faint));
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · {}",
+                        tr(lang, "расход", "spend"),
+                        spend_value,
+                        spend_sub
+                    ))
+                    .size(10.0)
+                    .monospace()
+                    .color(p.faint),
+                );
+                ui.label(RichText::new("·").size(10.0).color(p.faint));
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        tr(lang, "активных", "active"),
+                        gate.active_requests
+                    ))
+                    .size(10.0)
+                    .monospace()
+                    .color(p.faint),
                 );
             });
             ui.add_space(10.0);
-            ui.columns(2, |cols| {
-                card(&mut cols[0], &p, |ui| {
-                    section(
-                        ui,
-                        &p,
-                        tr(lang, "Трафик", "Traffic"),
-                        tr(lang, "90 минут", "last 90 minutes"),
-                    );
-                    ui.add(
-                        Sparkline::new(&self.spark.requests)
-                            .height(82.0)
-                            .color(p.accent),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(tr(lang, "запросы в минуту", "requests per minute"))
-                            .size(10.5)
-                            .color(p.faint),
-                    );
-                    if let Some(usage) = &self.last_usage {
-                        ui.label(
-                            RichText::new(format!(
-                                "usage {} · {} req · {} / {} tok · {}",
-                                usage.day,
-                                usage.requests,
-                                compact_int(usage.prompt_tokens),
-                                compact_int(usage.completion_tokens),
-                                money(usage.cost_cents)
-                            ))
-                            .size(10.0)
-                            .monospace()
-                            .color(p.dim),
-                        );
-                    }
-                });
-                card(&mut cols[1], &p, |ui| {
-                    section(
-                        ui,
-                        &p,
-                        tr(lang, "Доступность пула", "Pool availability"),
-                        tr(lang, "лайны / минута", "lanes / minute"),
-                    );
-                    if let Some(reason) = pool_reason {
-                        if pool.total == 0 {
-                            ui.label(
-                                RichText::new(truncate_text(reason, 160))
-                                    .size(11.0)
-                                    .color(p.warn),
-                            );
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "Нулевые счётчики пула не выдаются за реальные.",
-                                    "Zero pool counters are not presented as real.",
-                                ))
-                                .size(10.5)
-                                .color(p.faint),
-                            );
-                        }
-                    } else if live_pool.is_some() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            dot(ui, if pool_ok { p.ok } else { p.warn }, 3.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {} {} · wrouter",
-                                    pool_up,
-                                    pool_total,
-                                    tr(lang, "подняты", "up")
-                                ))
-                                .size(10.5)
-                                .color(p.dim),
-                            );
-                        });
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "История доступности и лайны — на вкладке «Сеть».",
-                                "Availability history and lanes are in Network.",
-                            ))
-                            .size(10.5)
-                            .color(p.faint),
-                        );
-                    } else {
-                        ui.add(Sparkline::new(&self.spark.pool_up).height(82.0).color(p.ok));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            dot(ui, if pool.up == pool.total { p.ok } else { p.warn }, 3.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {} {} · {} {}",
-                                    pool.up,
-                                    pool.total,
-                                    tr(lang, "подняты", "up"),
-                                    pool.acquire_fail,
-                                    tr(lang, "отказов acquire", "acquire failures")
-                                ))
-                                .size(10.5)
-                                .color(p.dim),
-                            );
-                        });
-                    }
-                });
-            });
+            home_token_chart(ui, &p, lang, &snap.usage_days);
             ui.add_space(10.0);
-            card(ui, &p, |ui| {
-                section(
-                    ui,
-                    &p,
-                    tr(lang, "Провайдеры", "Providers"),
-                    tr(
-                        lang,
-                        "нажмите на имя для деталей",
-                        "click a name for detail",
-                    ),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button(tr(lang, "+ Провайдер", "+ Provider")).clicked() {
-                        open_add = true;
-                    }
-                    if ui
-                        .button(tr(lang, "Healthcheck", "Healthcheck"))
-                        .on_hover_text(tr(
-                            lang,
-                            "проверить маршруты всех провайдеров",
-                            "probe every provider route",
-                        ))
-                        .clicked()
-                    {
-                        healthcheck_all = true;
-                    }
-                });
-                ui.add_space(4.0);
-                provider_table(ui, &p, lang, &snap.providers, &mut open_provider);
-            });
+            home_activity(ui, &p, lang, &snap.usage_days, &snap.usage_models);
             ui.add_space(10.0);
             card(ui, &p, |ui| {
                 section(
@@ -2351,6 +2301,104 @@ impl PanelApp {
                 {
                     self.screen = Screen::Logs;
                 }
+            });
+        }
+        if let Some(action) = pending {
+            self.dispatch_action(action);
+        }
+    }
+
+    fn providers(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        let mut open_provider: Option<String> = None;
+        let mut pending: Option<UiAction> = None;
+        let mut open_add = false;
+        let mut healthcheck_all = false;
+        if self.snap.is_none() {
+            self.empty_state(ui, lang);
+            return;
+        }
+        {
+            let snap = self.snap.as_ref().unwrap();
+            headline(
+                ui,
+                &p,
+                tr(lang, "Провайдеры", "Providers"),
+                tr(
+                    lang,
+                    "маршруты, ключи, брейкеры и healthcheck",
+                    "routes, keys, breakers and healthchecks",
+                ),
+            );
+            let healthy = snap
+                .providers
+                .iter()
+                .filter(|provider| {
+                    provider.keys_healthy > 0
+                        && provider.breaker != "open"
+                        && provider.state != ProviderState::Disabled
+                })
+                .count();
+            let open_breakers = snap
+                .providers
+                .iter()
+                .filter(|provider| provider.breaker == "open")
+                .count();
+            ui.horizontal_wrapped(|ui| {
+                dot(
+                    ui,
+                    if healthy == snap.providers.len() {
+                        p.ok
+                    } else {
+                        p.warn
+                    },
+                    3.0,
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}/{} · {} {}",
+                        tr(lang, "живы", "healthy"),
+                        healthy,
+                        snap.providers.len(),
+                        open_breakers,
+                        tr(lang, "брейкеров открыто", "breakers open")
+                    ))
+                    .size(10.0)
+                    .monospace()
+                    .color(p.faint),
+                );
+            });
+            ui.add_space(8.0);
+            card(ui, &p, |ui| {
+                section(
+                    ui,
+                    &p,
+                    tr(lang, "Все провайдеры", "All providers"),
+                    tr(
+                        lang,
+                        "нажмите на имя для деталей",
+                        "click a name for detail",
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "+ Провайдер", "+ Provider")).clicked() {
+                        open_add = true;
+                    }
+                    if ui
+                        .button(tr(lang, "Healthcheck", "Healthcheck"))
+                        .on_hover_text(tr(
+                            lang,
+                            "проверить маршруты всех провайдеров",
+                            "probe every provider route",
+                        ))
+                        .clicked()
+                    {
+                        healthcheck_all = true;
+                    }
+                });
+                ui.add_space(4.0);
+                provider_table(ui, &p, lang, &snap.providers, &mut open_provider);
             });
         }
         if open_add && self.provider_add.is_none() {
@@ -3039,7 +3087,7 @@ impl PanelApp {
                         .color(p.faint),
                     );
                 } else {
-                    ui.add(Sparkline::new(&self.spark.pool_up).height(64.0).color(p.ok));
+                    mini_chart(ui, &p, &self.spark.pool_up, p.ok, 64.0, None);
                 }
             });
             ui.add_space(8.0);
@@ -4852,33 +4900,78 @@ impl PanelApp {
             return;
         }
         let mut pending: Vec<UiAction> = Vec::new();
-        headline(
+        let mode = self.mode();
+        let row_count = self
+            .snap
+            .as_ref()
+            .map(|snap| snap.requests.len())
+            .unwrap_or(0);
+        let sub = format!(
+            "{} · {} {}",
+            mode.label(),
+            row_count,
+            tr(lang, "записей в снимке", "rows in snapshot")
+        );
+        hero_header(
             ui,
             &p,
+            &format!("AI-ROUTER · {}", tr(lang, "ЖУРНАЛ", "JOURNAL")),
             tr(lang, "Журналы", "Logs"),
-            tr(
-                lang,
-                "демон, журнал запросов и egress-события",
-                "daemon, request journal and egress events",
-            ),
+            tr(lang, "запросов и egress", "requests and egress"),
+            &sub,
+            mode.label(),
+            if mode == ApiMode::Mock { p.warn } else { p.ok },
+            None,
         );
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            for (branch, ru, en) in [
-                (crate::journal::LogsBranch::Daemon, "Демон", "Daemon"),
-                (crate::journal::LogsBranch::Request, "Запросы", "Requests"),
-                (crate::journal::LogsBranch::Egress, "Egress", "Egress"),
-            ] {
-                if ui
-                    .selectable_label(self.journal.branch == branch, tr(lang, ru, en))
-                    .clicked()
-                {
-                    self.journal.branch = branch;
-                    self.journal.error = None;
-                    self.journal.notice = None;
-                }
-            }
-        });
+        ui.add_space(2.0);
+        Frame::new()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0, p.stroke))
+            .corner_radius(CORNER_SM)
+            .inner_margin(Margin::symmetric(3, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (branch, ru, en) in [
+                        (crate::journal::LogsBranch::Daemon, "Демон", "Daemon"),
+                        (crate::journal::LogsBranch::Request, "Запросы", "Requests"),
+                        (crate::journal::LogsBranch::Egress, "Egress", "Egress"),
+                    ] {
+                        let selected = self.journal.branch == branch;
+                        let response = ui.add(
+                            Button::new(
+                                RichText::new(tr(lang, ru, en))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if selected { p.text } else { p.dim }),
+                            )
+                            .selected(selected)
+                            .fill(if selected {
+                                p.raised
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .min_size(egui::vec2(92.0, 25.0)),
+                        );
+                        if selected {
+                            let rect = response.rect;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 14.0, rect.bottom() - 2.0),
+                                    egui::vec2(rect.width() - 28.0, 2.0),
+                                ),
+                                CornerRadius::same(1),
+                                p.accent,
+                            );
+                        }
+                        if response.clicked() {
+                            self.journal.branch = branch;
+                            self.journal.error = None;
+                            self.journal.notice = None;
+                        }
+                    }
+                });
+            });
         ui.add_space(6.0);
         match self.journal.branch {
             crate::journal::LogsBranch::Daemon => self.daemon_logs(ui, &mut pending),
@@ -4975,118 +5068,130 @@ impl PanelApp {
         p: &Palette,
         lang: Lang,
     ) {
+        // The page is small (limit <= 2000). A local copy gives the table
+        // stable references while the search box and level chips mutate
+        // JournalState in the same frame.
+        let display_rows = self.journal.rows.clone();
+        let searched: Vec<&RequestRow> = display_rows
+            .iter()
+            .filter(|row| journal_matches(row, &self.journal.local_q))
+            .collect();
+        let counts = [
+            searched
+                .iter()
+                .filter(|row| journal_level(row) == JournalLevel::Ok)
+                .count(),
+            searched
+                .iter()
+                .filter(|row| journal_level(row) == JournalLevel::Retry)
+                .count(),
+            searched
+                .iter()
+                .filter(|row| journal_level(row) == JournalLevel::Warn)
+                .count(),
+            searched
+                .iter()
+                .filter(|row| journal_level(row) == JournalLevel::Err)
+                .count(),
+        ];
         ui.horizontal_wrapped(|ui| {
-            let f = &mut self.journal.filters;
-            ui.label(tr(lang, "Модель", "Model"));
-            ui.add(
-                TextEdit::singleline(&mut f.model)
-                    .desired_width(140.0)
-                    .hint_text("muse"),
-            );
-            ui.label(tr(lang, "Статус", "Status"));
-            ui.add(
-                TextEdit::singleline(&mut f.status)
-                    .desired_width(90.0)
-                    .hint_text("ok / error"),
-            );
-            ui.label(tr(lang, "С", "Since"));
-            ui.add(
-                TextEdit::singleline(&mut f.since)
-                    .desired_width(130.0)
-                    .hint_text("2026-12-11"),
-            );
-            ui.label(tr(lang, "Текст", "Text"));
-            ui.add(
-                TextEdit::singleline(&mut f.q)
-                    .desired_width(160.0)
-                    .hint_text("trace / error"),
-            );
-            ui.label("limit");
-            ui.add(egui::DragValue::new(&mut self.journal.limit).range(1..=2_000));
-        });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tr(lang, "Найти", "Query")).clicked() {
-                self.journal.offset = 0;
-                self.journal.loading = true;
-                pending.push(self.journal.query_action());
-            }
-            if ui
-                .button(tr(lang, "Сбросить фильтры", "Reset filters"))
-                .clicked()
-            {
-                self.journal.filters = crate::journal::JournalFilters::default();
-            }
-            if ui
-                .add_enabled(self.journal.can_prev(), Button::new("‹"))
-                .clicked()
-            {
-                self.journal.prev_page();
-                self.journal.loading = true;
-                pending.push(self.journal.query_action());
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{}–{} / {}",
-                    self.journal.offset + 1,
-                    (self.journal.offset + self.journal.limit).min(self.journal.total as u32),
-                    self.journal.total
-                ))
-                .size(10.5)
-                .monospace()
-                .color(p.dim),
-            );
-            if ui
-                .add_enabled(self.journal.can_next(), Button::new("›"))
-                .clicked()
-            {
-                self.journal.next_page();
-                self.journal.loading = true;
-                pending.push(self.journal.query_action());
-            }
-            ui.separator();
-            let export_format = egui::ComboBox::from_id_salt("journal-export-format")
-                .width(70.0)
-                .selected_text(&self.journal.export_format)
-                .show_ui(ui, |ui| {
-                    for fmt in ["csv", "json"] {
-                        ui.selectable_value(&mut self.journal.export_format, fmt.to_owned(), fmt);
-                    }
-                });
-            name_widget(
-                &export_format.response,
-                egui::accesskit::Role::ComboBox,
-                "export format",
-            );
-            if ui
-                .button(tr(lang, "Экспорт", "Export"))
-                .on_hover_text(tr(
+            let search = TextEdit::singleline(&mut self.journal.local_q)
+                .hint_text(tr(
                     lang,
-                    "export_logs: путь пишет демон, содержимое копируется",
-                    "export_logs: daemon writes the file; content is copied",
+                    "модель, провайдер, ошибка, ID",
+                    "model, provider, error, id",
                 ))
-                .clicked()
-            {
-                pending.push(self.journal.export_action());
+                .desired_width(246.0);
+            name_widget(&ui.add(search), egui::accesskit::Role::Search, "journal search");
+            ui.add_space(2.0);
+            if journal_level_chip(
+                ui,
+                p,
+                lang,
+                JournalLevel::Ok,
+                counts[0],
+                !self.journal.hide_ok,
+            ) {
+                self.journal.hide_ok = !self.journal.hide_ok;
             }
-            let clear_label = if self.journal.confirm_clear {
-                tr(lang, "Очистить? ещё раз", "Clear? click again")
-            } else {
-                tr(lang, "Очистить", "Clear")
-            };
-            if ui.button(RichText::new(clear_label).color(p.err)).clicked() {
-                if self.journal.confirm_clear {
-                    self.journal.confirm_clear = false;
-                    pending.push(self.journal.clear_action());
+            if journal_level_chip(
+                ui,
+                p,
+                lang,
+                JournalLevel::Retry,
+                counts[1],
+                !self.journal.hide_retry,
+            ) {
+                self.journal.hide_retry = !self.journal.hide_retry;
+            }
+            if journal_level_chip(
+                ui,
+                p,
+                lang,
+                JournalLevel::Warn,
+                counts[2],
+                !self.journal.hide_warn,
+            ) {
+                self.journal.hide_warn = !self.journal.hide_warn;
+            }
+            if journal_level_chip(
+                ui,
+                p,
+                lang,
+                JournalLevel::Err,
+                counts[3],
+                !self.journal.hide_err,
+            ) {
+                self.journal.hide_err = !self.journal.hide_err;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clear_label = if self.journal.confirm_clear {
+                    tr(lang, "Очистить? ещё раз", "Clear? click again")
                 } else {
-                    self.journal.confirm_clear = true;
+                    tr(lang, "Очистить", "Clear")
+                };
+                if ui.button(RichText::new(clear_label).color(p.err)).clicked() {
+                    if self.journal.confirm_clear {
+                        self.journal.confirm_clear = false;
+                        pending.push(self.journal.clear_action());
+                    } else {
+                        self.journal.confirm_clear = true;
+                    }
                 }
-            }
-            if self.journal.loading {
-                ui.spinner();
-            }
+                if ui
+                    .button(tr(lang, "Экспорт", "Export"))
+                    .on_hover_text(tr(
+                        lang,
+                        "export_logs: путь пишет демон, содержимое копируется",
+                        "export_logs: daemon writes the file; content is copied",
+                    ))
+                    .clicked()
+                {
+                    pending.push(self.journal.export_action());
+                }
+                let export_format = egui::ComboBox::from_id_salt("journal-export-format")
+                    .width(64.0)
+                    .selected_text(&self.journal.export_format)
+                    .show_ui(ui, |ui| {
+                        for fmt in ["csv", "json"] {
+                            ui.selectable_value(
+                                &mut self.journal.export_format,
+                                fmt.to_owned(),
+                                fmt,
+                            );
+                        }
+                    });
+                name_widget(
+                    &export_format.response,
+                    egui::accesskit::Role::ComboBox,
+                    "export format",
+                );
+                if self.journal.loading {
+                    ui.spinner();
+                }
+            });
         });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         if let Some(err) = &self.journal.error {
             ui.label(
                 RichText::new(format!("query_requests: {}", truncate_text(err, 200)))
@@ -5104,104 +5209,211 @@ impl PanelApp {
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "показан хвост из snapshot; «Найти» включает серверные фильтры и пагинацию",
-                    "showing the snapshot tail; Query enables server filters and pagination",
+                    "хвост из snapshot; серверные фильтры и пагинация ниже",
+                    "snapshot tail; server filters and paging below",
                 ))
-                .size(10.0)
+                .size(9.5)
                 .color(p.faint),
             );
         }
-        ui.add_space(4.0);
-        let rows = self.journal.rows.clone();
+        egui::CollapsingHeader::new(
+            RichText::new(tr(lang, "Серверные фильтры", "Server filters"))
+                .size(10.5)
+                .color(p.dim),
+        )
+        .id_salt("journal-server-filters")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let f = &mut self.journal.filters;
+                ui.label(tr(lang, "Модель", "Model"));
+                ui.add(
+                    TextEdit::singleline(&mut f.model)
+                        .desired_width(140.0)
+                        .hint_text("muse"),
+                );
+                ui.label(tr(lang, "Статус", "Status"));
+                ui.add(
+                    TextEdit::singleline(&mut f.status)
+                        .desired_width(90.0)
+                        .hint_text("ok / error"),
+                );
+                ui.label(tr(lang, "С", "Since"));
+                ui.add(
+                    TextEdit::singleline(&mut f.since)
+                        .desired_width(120.0)
+                        .hint_text("2026-12-11"),
+                );
+                ui.label(tr(lang, "Текст", "Text"));
+                ui.add(
+                    TextEdit::singleline(&mut f.q)
+                        .desired_width(150.0)
+                        .hint_text("trace / error"),
+                );
+                ui.label("limit");
+                ui.add(egui::DragValue::new(&mut self.journal.limit).range(1..=2_000));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tr(lang, "Найти", "Query")).clicked() {
+                    self.journal.offset = 0;
+                    self.journal.loading = true;
+                    pending.push(self.journal.query_action());
+                }
+                if ui
+                    .button(tr(lang, "Сбросить фильтры", "Reset filters"))
+                    .clicked()
+                {
+                    self.journal.filters = crate::journal::JournalFilters::default();
+                }
+                if ui
+                    .add_enabled(self.journal.can_prev(), Button::new("‹"))
+                    .clicked()
+                {
+                    self.journal.prev_page();
+                    self.journal.loading = true;
+                    pending.push(self.journal.query_action());
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}–{} / {}",
+                        self.journal.offset + 1,
+                        (self.journal.offset + self.journal.limit)
+                            .min(self.journal.total as u32),
+                        self.journal.total
+                    ))
+                    .size(9.5)
+                    .monospace()
+                    .color(p.dim),
+                );
+                if ui
+                    .add_enabled(self.journal.can_next(), Button::new("›"))
+                    .clicked()
+                {
+                    self.journal.next_page();
+                    self.journal.loading = true;
+                    pending.push(self.journal.query_action());
+                }
+            });
+        });
+        ui.add_space(5.0);
+        let visible: Vec<&RequestRow> = searched
+            .iter()
+            .copied()
+            .filter(|row| match journal_level(row) {
+                JournalLevel::Ok => !self.journal.hide_ok,
+                JournalLevel::Retry => !self.journal.hide_retry,
+                JournalLevel::Warn => !self.journal.hide_warn,
+                JournalLevel::Err => !self.journal.hide_err,
+            })
+            .collect();
+        journal_ribbon(ui, p, lang, &visible);
+        let rows = visible;
         Frame::new()
-            .fill(p.panel)
+            .fill(p.bg)
             .stroke(Stroke::new(1.0, p.stroke))
             .corner_radius(CORNER)
-            .inner_margin(Margin::symmetric(8, 6))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ScrollArea::both()
                     .id_salt("request-journal-scroll")
-                    .max_height((ui.available_height() - 24.0).max(160.0))
+                    .max_height((ui.available_height() - 24.0).max(140.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("request-journal-grid")
-                            .num_columns(11)
-                            .spacing([10.0, 5.0])
-                            .striped(true)
+                            .num_columns(7)
+                            .spacing([16.0, 8.0])
+                            .striped(false)
                             .show(ui, |ui| {
                                 table_head(
                                     ui,
                                     p,
                                     &[
-                                        tr(lang, "Время", "Time"),
-                                        "ID",
-                                        tr(lang, "Модель", "Model"),
-                                        tr(lang, "Провайдер", "Provider"),
-                                        tr(lang, "Статус", "Status"),
-                                        "att",
-                                        "wait",
-                                        "retry",
-                                        "lane / acc",
-                                        "g64",
-                                        tr(lang, "Ошибка", "Error"),
+                                        tr(lang, "ВРЕМЯ", "TIME"),
+                                        tr(lang, "СТАТУС", "STATUS"),
+                                        tr(lang, "МОДЕЛЬ", "MODEL"),
+                                        tr(lang, "ПРОВАЙДЕР", "PROVIDER"),
+                                        tr(lang, "ДЛИТ.", "DUR."),
+                                        tr(lang, "ТОКЕНЫ", "TOKENS"),
+                                        "HTTP",
                                     ],
                                 );
-                                for row in &rows {
-                                    ui.label(mono(&row.time_label(), 10.0, p.dim));
+                                for row in rows.iter().copied() {
+                                    let level = journal_level(row);
                                     if ui
-                                        .link(mono(&row.id.to_string(), 10.0, p.info))
-                                        .on_hover_text(tr(
-                                            lang,
-                                            "request_detail: попытки и upstream-события",
-                                            "request_detail: attempts and upstream events",
-                                        ))
+                                        .link(mono(&journal_time(row), 10.0, p.dim))
+                                        .on_hover_text(row.time_label())
                                         .clicked()
                                     {
                                         pending.push(UiAction::RequestDetail { id: row.id });
                                     }
-                                    ui.label(mono(&row.requested_model, 10.0, p.text))
-                                        .on_hover_text(&row.model);
-                                    ui.label(mono(&row.provider, 10.0, p.dim));
-                                    let (color, label) = if row.ok() {
-                                        (p.ok, row.status.clone())
+                                    let status = journal_status_chip(ui, p, lang, row, level);
+                                    if status.clicked() {
+                                        pending.push(UiAction::RequestDetail { id: row.id });
+                                    }
+                                    let model = if row.requested_model.is_empty() {
+                                        row.model.as_str()
                                     } else {
-                                        (
-                                            p.err,
-                                            if row.http_status > 0 {
-                                                row.http_status.to_string()
-                                            } else {
-                                                row.status.clone()
-                                            },
-                                        )
+                                        row.requested_model.as_str()
                                     };
-                                    ui.label(mono(&label, 10.0, color));
-                                    ui.label(mono(&row.attempts.to_string(), 10.0, p.dim));
-                                    ui.label(mono(&format!("{}ms", row.waited_ms), 10.0, p.faint));
-                                    ui.label(mono(&format!("{}ms", row.retry_ms), 10.0, p.faint));
-                                    let lane = if row.account.is_empty() {
-                                        row.lane_id.clone()
-                                    } else {
-                                        format!("{} / {}", row.lane_id, row.account)
-                                    };
-                                    ui.label(mono(&truncate_text(&lane, 26), 10.0, p.dim))
+                                    ui.label(mono(&truncate_text(model, 30), 10.0, p.text))
                                         .on_hover_text(format!(
-                                            "{}\nip: {}\ncombo: {} {}",
-                                            lane,
+                                            "{}\nid {}\nlane {}\nip {}\nacc {}",
+                                            row.model,
+                                            row.id,
+                                            row.lane_id,
                                             row.public_ip,
-                                            row.combo_name,
-                                            row.combo_path.join(" -> ")
+                                            row.account
                                         ));
-                                    ui.label(mono(&row.group64, 10.0, p.faint));
-                                    ui.label(
-                                        RichText::new(truncate_text(&row.error, 80))
-                                            .size(10.0)
-                                            .color(if row.error.is_empty() {
-                                                p.faint
-                                            } else {
-                                                p.err
-                                            }),
-                                    )
-                                    .on_hover_text(&row.error);
+                                    ui.label(mono(
+                                        if row.provider.is_empty() {
+                                            "—"
+                                        } else {
+                                            row.provider.as_str()
+                                        },
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    let duration =
+                                        row.duration_ms.max(row.waited_ms.max(0) as u64);
+                                    ui.label(mono(
+                                        &human_ms(duration),
+                                        10.0,
+                                        if level == JournalLevel::Warn
+                                            || level == JournalLevel::Err
+                                        {
+                                            p.warn
+                                        } else {
+                                            p.faint
+                                        },
+                                    ));
+                                    let tokens = row.prompt.saturating_add(row.completion);
+                                    ui.label(mono(
+                                        &if tokens > 0 {
+                                            compact_int(tokens)
+                                        } else {
+                                            "—".to_owned()
+                                        },
+                                        10.0,
+                                        p.dim,
+                                    ));
+                                    let http = if row.http_status > 0 {
+                                        row.http_status.to_string()
+                                    } else {
+                                        "—".to_owned()
+                                    };
+                                    ui.label(mono(
+                                        &http,
+                                        10.0,
+                                        if row.http_status >= 400 {
+                                            p.err
+                                        } else {
+                                            p.dim
+                                        },
+                                    ))
+                                    .on_hover_text(if row.error.is_empty() {
+                                        row.status.clone()
+                                    } else {
+                                        row.error.clone()
+                                    });
                                     ui.end_row();
                                 }
                             });
@@ -5387,15 +5599,62 @@ impl PanelApp {
         ui.add_space(4.0);
         let rows = self.journal.egress.clone();
         if rows.is_empty() {
-            ui.label(
-                RichText::new(if self.journal.egress_loaded {
-                    tr(lang, "egress-событий нет", "no egress events")
-                } else {
-                    tr(lang, "нажмите «Загрузить egress»", "press Load egress")
-                })
-                .size(10.5)
-                .color(p.warn),
-            );
+            card(ui, p, |ui| {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        mono(
+                            &format!(
+                                "AI-ROUTER · {}",
+                                tr(lang, "EGRESS-ЖУРНАЛ", "EGRESS JOURNAL")
+                            ),
+                            9.5,
+                            p.accent,
+                        )
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if self.journal.egress_loaded {
+                            tr(lang, "За этот период событий нет", "No events in this window")
+                        } else {
+                            tr(lang, "Журнал egress не загружен", "Egress journal is not loaded")
+                        })
+                        .size(16.0)
+                        .strong()
+                        .color(p.text),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(if self.journal.egress_loaded {
+                            tr(
+                                lang,
+                                "Прокси не переключались и деградаций не было.",
+                                "No proxy switches or degradations were recorded.",
+                            )
+                        } else {
+                            tr(
+                                lang,
+                                "Здесь видны переключения прокси, 429 и деградации каналов.",
+                                "Proxy switches, 429s and lane degradations appear here.",
+                            )
+                        })
+                        .size(11.0)
+                        .color(p.faint),
+                    );
+                    if !self.journal.egress_loaded {
+                        ui.add_space(10.0);
+                        if ui
+                            .button(tr(lang, "Загрузить egress", "Load egress"))
+                            .clicked()
+                        {
+                            self.journal.loading = true;
+                            pending.push(self.journal.egress_query_action());
+                        }
+                    }
+                });
+                ui.add_space(18.0);
+            });
             return;
         }
         ScrollArea::both()
@@ -5567,13 +5826,29 @@ impl PanelApp {
             );
         });
         ui.add_space(10.0);
+        let first_day = payload
+            .days
+            .first()
+            .map(|day| day.day.clone())
+            .unwrap_or_default();
+        let last_day = payload
+            .days
+            .last()
+            .map(|day| day.day.clone())
+            .unwrap_or_default();
         ui.columns(2, |cols| {
             card(&mut cols[0], &p, |ui| {
                 section(
                     ui,
                     &p,
                     tr(lang, "Дневные запросы", "Daily requests"),
-                    &format!("{} · {}", window, payload.note),
+                    &format!(
+                        "{} {} · {} {}",
+                        window,
+                        tr(lang, "дней", "days"),
+                        payload.days.len(),
+                        tr(lang, "точек", "points")
+                    ),
                 );
                 let series = UsageState::request_series(&payload);
                 if series.is_empty() {
@@ -5587,7 +5862,14 @@ impl PanelApp {
                         .color(p.warn),
                     );
                 } else {
-                    ui.add(Sparkline::new(&series).height(78.0).color(p.accent));
+                    mini_chart(
+                        ui,
+                        &p,
+                        &series,
+                        p.accent,
+                        82.0,
+                        Some((&first_day, &last_day)),
+                    );
                 }
             });
             card(&mut cols[1], &p, |ui| {
@@ -5595,7 +5877,7 @@ impl PanelApp {
                     ui,
                     &p,
                     tr(lang, "Completion по дням", "Daily completion tokens"),
-                    tr(lang, "daily_usage.series", "daily_usage.series"),
+                    tr(lang, "по дням", "by day"),
                 );
                 let series = UsageState::completion_series(&payload);
                 if series.is_empty() {
@@ -5605,7 +5887,14 @@ impl PanelApp {
                             .color(p.faint),
                     );
                 } else {
-                    ui.add(Sparkline::new(&series).height(78.0).color(p.err));
+                    mini_chart(
+                        ui,
+                        &p,
+                        &series,
+                        p.info,
+                        82.0,
+                        Some((&first_day, &last_day)),
+                    );
                 }
             });
         });
@@ -5694,42 +5983,58 @@ impl PanelApp {
                         .color(p.warn),
                 );
             } else {
-                egui::Grid::new("usage-providers-grid")
-                    .num_columns(5)
-                    .spacing([12.0, 6.0])
-                    .striped(true)
+                ScrollArea::horizontal()
+                    .id_salt("usage-providers-scroll")
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        table_head(
-                            ui,
-                            &p,
-                            &[
-                                tr(lang, "Провайдер", "Provider"),
-                                tr(lang, "Запросы", "Requests"),
-                                tr(lang, "Токены", "Tokens"),
-                                tr(lang, "Ошибки", "Errors"),
-                                tr(lang, "Расход", "Cost"),
-                            ],
-                        );
-                        for row in &payload.providers {
-                            ui.label(mono(&row.provider, 10.5, p.text));
-                            ui.label(mono(&compact_int(row.requests.max(0) as u64), 10.5, p.text));
-                            ui.label(mono(
-                                &compact_int(if row.total > 0 {
-                                    row.total.max(0) as u64
-                                } else {
-                                    row.prompt.max(0).saturating_add(row.completion.max(0)) as u64
-                                }),
-                                10.5,
-                                p.dim,
-                            ));
-                            ui.label(mono(
-                                &compact_int(row.errors.max(0) as u64),
-                                10.5,
-                                if row.errors > 0 { p.warn } else { p.faint },
-                            ));
-                            ui.label(mono(&money(row.cost_cents.max(0) as u64), 10.5, p.dim));
-                            ui.end_row();
-                        }
+                        egui::Grid::new("usage-providers-grid")
+                            .num_columns(5)
+                            .spacing([12.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                table_head(
+                                    ui,
+                                    &p,
+                                    &[
+                                        tr(lang, "Провайдер", "Provider"),
+                                        tr(lang, "Запросы", "Requests"),
+                                        tr(lang, "Токены", "Tokens"),
+                                        tr(lang, "Ошибки", "Errors"),
+                                        tr(lang, "Расход", "Cost"),
+                                    ],
+                                );
+                                for row in &payload.providers {
+                                    ui.label(mono(&row.provider, 10.5, p.text));
+                                    ui.label(mono(
+                                        &compact_int(row.requests.max(0) as u64),
+                                        10.5,
+                                        p.text,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(if row.total > 0 {
+                                            row.total.max(0) as u64
+                                        } else {
+                                            row.prompt
+                                                .max(0)
+                                                .saturating_add(row.completion.max(0))
+                                                as u64
+                                        }),
+                                        10.5,
+                                        p.dim,
+                                    ));
+                                    ui.label(mono(
+                                        &compact_int(row.errors.max(0) as u64),
+                                        10.5,
+                                        if row.errors > 0 { p.warn } else { p.faint },
+                                    ));
+                                    ui.label(mono(
+                                        &money(row.cost_cents.max(0) as u64),
+                                        10.5,
+                                        p.dim,
+                                    ));
+                                    ui.end_row();
+                                }
+                            });
                     });
             }
         });
@@ -6209,9 +6514,10 @@ impl PanelApp {
                 ),
             );
             let mut text = self.config.text.clone();
+            let rows = self.config.text.lines().count().clamp(8, 24);
             let response = ui.add(
                 egui::TextEdit::multiline(&mut text)
-                    .desired_rows(22)
+                    .desired_rows(rows)
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Monospace)
                     .code_editor(),
@@ -6665,10 +6971,19 @@ impl PanelApp {
                 RichText::new(tr(lang, "Провайдер не найден", "Provider not found")).color(p.err),
             );
             if ui.button(tr(lang, "Назад", "Back")).clicked() {
-                self.screen = Screen::Home;
+                self.screen = Screen::Providers;
             }
             return;
         };
+        ui.label(
+            mono(
+                &format!("AI-ROUTER · {}", tr(lang, "ПРОВАЙДЕР", "PROVIDER")),
+                9.5,
+                p.accent,
+            )
+            .strong(),
+        );
+        ui.add_space(4.0);
         if keys_form
             .as_ref()
             .is_none_or(|form| form.provider != provider.name)
@@ -7032,6 +7347,7 @@ impl PanelApp {
         });
         ui.add_space(10.0);
         card(ui, &p, |ui| {
+            ui.set_min_width(ui.available_width());
             section(
                 ui,
                 &p,
@@ -7622,7 +7938,7 @@ impl PanelApp {
             }
         });
         if back {
-            self.screen = Screen::Home;
+            self.screen = Screen::Providers;
         }
         self.provider_edit = if edit_saved || edit_cancelled {
             None
@@ -7705,6 +8021,7 @@ impl PanelApp {
 fn screen_key(screen: Screen) -> &'static str {
     match screen {
         Screen::Home => "screen-home",
+        Screen::Providers => "screen-providers",
         Screen::Keys => "screen-keys",
         Screen::Pool => "screen-pool",
         Screen::Logs => "screen-logs",
@@ -7753,15 +8070,6 @@ fn age_label(age: Option<Duration>) -> String {
                 format!("{}h{}m ago", secs / 3_600, (secs % 3_600) / 60)
             }
         }
-    }
-}
-
-fn conn_color(p: &Palette, state: ConnectionState) -> Color32 {
-    match state {
-        ConnectionState::Connected => p.ok,
-        ConnectionState::Connecting => p.info,
-        ConnectionState::Reconnecting => p.warn,
-        ConnectionState::Unauthorized | ConnectionState::Stopped => p.err,
     }
 }
 
@@ -7862,15 +8170,1136 @@ fn request_table(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[RequestRow]) {
         });
 }
 
+fn outline_pill(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
+    let _ = p;
+    Frame::new()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(CORNER_SM)
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .size(9.5)
+                    .monospace()
+                    .color(color),
+            );
+        });
+}
+
+fn hero_header(
+    ui: &mut Ui,
+    p: &Palette,
+    eyebrow: &str,
+    title: &str,
+    emphasis: &str,
+    sub: &str,
+    pill: &str,
+    pill_color: Color32,
+    extra: Option<(&str, Color32)>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(mono(eyebrow, 9.5, p.accent).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            outline_pill(ui, p, pill, pill_color);
+            if let Some((text, color)) = extra {
+                outline_pill(ui, p, text, color);
+            }
+        });
+    });
+    ui.add_space(5.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(25.0).strong().color(p.text));
+        if !emphasis.is_empty() {
+            ui.label(RichText::new(emphasis).size(25.0).strong().color(p.accent));
+        }
+    });
+    if !sub.is_empty() {
+        ui.label(RichText::new(sub).size(11.0).color(p.faint));
+    }
+    ui.add_space(10.0);
+}
+
+fn mini_chart(
+    ui: &mut Ui,
+    p: &Palette,
+    values: &[f32],
+    color: Color32,
+    height: f32,
+    labels: Option<(&str, &str)>,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let label_h = if labels.is_some() { 13.0 } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height + label_h),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 44.0, rect.top() + 7.0),
+        egui::pos2(rect.right() - 6.0, rect.bottom() - 7.0 - label_h),
+    );
+    let max = values.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+    for tick in 0..=2 {
+        let frac = tick as f32 / 2.0;
+        let y = plot.bottom() - plot.height() * frac;
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, p.stroke.gamma_multiply(0.55)),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 7.0, y),
+            egui::Align2::RIGHT_CENTER,
+            compact_int((max * frac) as u64),
+            egui::FontId::monospace(8.5),
+            p.faint,
+        );
+    }
+    let points: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = if values.len() > 1 {
+                plot.left() + plot.width() * index as f32 / (values.len() - 1) as f32
+            } else {
+                plot.center().x
+            };
+            let y = plot.bottom() - plot.height() * (*value / max).clamp(0.0, 1.0);
+            egui::pos2(x, y)
+        })
+        .collect();
+    let mut mesh = egui::Mesh::default();
+    let fill = color.gamma_multiply(0.12);
+    for point in &points {
+        mesh.colored_vertex(*point, fill);
+        mesh.colored_vertex(egui::pos2(point.x, plot.bottom()), fill);
+    }
+    for index in 0..points.len().saturating_sub(1) {
+        let base = (index * 2) as u32;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.4, color)));
+    if let Some(last) = points.last() {
+        painter.circle_filled(*last, 2.0, color);
+    }
+    if let Some((left, right)) = labels {
+        let baseline = egui::pos2(plot.left(), rect.bottom() - 1.0);
+        painter.text(
+            baseline,
+            egui::Align2::LEFT_BOTTOM,
+            left,
+            egui::FontId::monospace(8.5),
+            p.faint,
+        );
+        painter.text(
+            egui::pos2(plot.right(), rect.bottom() - 1.0),
+            egui::Align2::RIGHT_BOTTOM,
+            right,
+            egui::FontId::monospace(8.5),
+            p.faint,
+        );
+    }
+}
+
+fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::UsageDay]) {
+    let slice = if days.len() > 30 {
+        &days[days.len() - 30..]
+    } else {
+        days
+    };
+    card(ui, p, |ui| {
+        let range = match (slice.first(), slice.last()) {
+            (Some(first), Some(last)) => format!("{} · {}", first.day, last.day),
+            _ => String::new(),
+        };
+        caption(
+            ui,
+            p,
+            &format!(
+                "{} · 30 {}",
+                tr(lang, "ТОКЕНЫ", "TOKENS"),
+                tr(lang, "ДНЕЙ", "DAYS")
+            ),
+            &range,
+        );
+        if slice.is_empty() {
+            ui.label(
+                RichText::new(tr(lang, "по дням данных нет", "no per-day data"))
+                .size(11.0)
+                .color(p.faint),
+            );
+            return;
+        }
+        let values: Vec<f64> = slice
+            .iter()
+            .map(|day| day.prompt.saturating_add(day.completion).max(0) as f64)
+            .collect();
+        let max = values.iter().fold(0.0_f64, |acc, value| acc.max(*value)).max(1.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 232.0),
+            Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 52.0, rect.top() + 8.0),
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 24.0),
+        );
+        for tick in 0..=4 {
+            let frac = tick as f32 / 4.0;
+            let y = plot.bottom() - plot.height() * frac;
+            painter.line_segment(
+                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                Stroke::new(1.0, p.stroke.gamma_multiply(0.55)),
+            );
+            painter.text(
+                egui::pos2(plot.left() - 8.0, y),
+                egui::Align2::RIGHT_CENTER,
+                compact_int((max * frac as f64) as u64),
+                egui::FontId::monospace(9.0),
+                p.faint,
+            );
+        }
+        let points: Vec<egui::Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let x = if values.len() > 1 {
+                    plot.left() + plot.width() * index as f32 / (values.len() - 1) as f32
+                } else {
+                    plot.center().x
+                };
+                let y = plot.bottom() - plot.height() * (*value / max) as f32;
+                egui::pos2(x, y)
+            })
+            .collect();
+        let mut mesh = egui::Mesh::default();
+        let fill = p.accent.gamma_multiply(0.14);
+        for point in &points {
+            mesh.colored_vertex(*point, fill);
+            mesh.colored_vertex(egui::pos2(point.x, plot.bottom()), fill);
+        }
+        for index in 0..points.len().saturating_sub(1) {
+            let base = (index * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::line(
+            points.clone(),
+            Stroke::new(1.6, p.accent),
+        ));
+        for point in &points {
+            painter.circle_filled(*point, 1.7, p.accent);
+        }
+        let label_count = values.len().min(5);
+        for slot in 0..label_count {
+            let index = if label_count > 1 {
+                slot * (values.len() - 1) / (label_count - 1)
+            } else {
+                0
+            };
+            let day = slice[index].day.as_str();
+            let short = day.get(5..).unwrap_or(day);
+            let (x, align) = if slot == 0 {
+                (plot.left(), egui::Align2::LEFT_TOP)
+            } else if slot + 1 == label_count {
+                (plot.right(), egui::Align2::RIGHT_TOP)
+            } else {
+                (points[index].x, egui::Align2::CENTER_TOP)
+            };
+            painter.text(
+                egui::pos2(x, plot.bottom() + 7.0),
+                align,
+                short,
+                egui::FontId::monospace(9.0),
+                p.faint,
+            );
+        }
+        if let Some(pointer) = response.hover_pos() {
+            if plot.contains(pointer) {
+                let ratio = ((pointer.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+                let index = ((ratio * (values.len() - 1) as f32).round() as usize)
+                    .min(values.len().saturating_sub(1));
+                let point = points[index];
+                painter.line_segment(
+                    [egui::pos2(point.x, plot.top()), egui::pos2(point.x, plot.bottom())],
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.6)),
+                );
+                painter.circle_stroke(point, 3.2, Stroke::new(1.2, p.accent));
+                let tooltip = egui::Rect::from_min_size(
+                    egui::pos2(
+                        (point.x + 10.0).min(rect.right() - 156.0),
+                        (point.y - 46.0).max(rect.top() + 4.0),
+                    ),
+                    egui::vec2(150.0, 38.0),
+                );
+                painter.rect_filled(tooltip, CORNER_SM, p.raised);
+                painter.rect_stroke(
+                    tooltip,
+                    CORNER_SM,
+                    Stroke::new(1.0, p.stroke),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    tooltip.left_top() + egui::vec2(8.0, 6.0),
+                    egui::Align2::LEFT_TOP,
+                    slice[index].day.as_str(),
+                    egui::FontId::monospace(9.0),
+                    p.dim,
+                );
+                painter.text(
+                    tooltip.left_top() + egui::vec2(8.0, 20.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "{} tok · {} req",
+                        compact_int(values[index].max(0.0) as u64),
+                        slice[index].requests.max(0)
+                    ),
+                    egui::FontId::monospace(9.0),
+                    p.text,
+                );
+            }
+        }
+    });
+}
+
+fn home_activity(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    days: &[crate::model::UsageDay],
+    models: &[crate::model::UsageModel],
+) {
+    let slice = if days.len() > 90 {
+        &days[days.len() - 90..]
+    } else {
+        days
+    };
+    if slice.is_empty() && models.is_empty() {
+        return;
+    }
+    ui.columns(2, |cols| {
+        card(&mut cols[0], &p, |ui| {
+            let active_days = slice.iter().filter(|day| day.requests > 0).count();
+            caption(
+                ui,
+                p,
+                &format!(
+                    "{} · 90 {}",
+                    tr(lang, "АКТИВНОСТЬ", "ACTIVITY"),
+                    tr(lang, "ДНЕЙ", "DAYS")
+                ),
+                &format!(
+                    "{} {}",
+                    active_days,
+                    tr(lang, "активных", "active")
+                ),
+            );
+            if slice.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "нет данных", "no data"))
+                        .size(10.5)
+                        .color(p.faint),
+                );
+                return;
+            }
+            let values: Vec<i64> = slice
+                .iter()
+                .map(|day| day.prompt.saturating_add(day.completion).max(0))
+                .collect();
+            let max = values.iter().copied().max().unwrap_or(0).max(1);
+            let gap = if values.len() > 45 { 1.0 } else { 3.0 };
+            let cell = ((ui.available_width() - gap * (values.len().saturating_sub(1)) as f32)
+                / values.len().max(1) as f32)
+                .clamp(2.0, 12.0);
+            let width = cell * values.len() as f32 + gap * (values.len().saturating_sub(1)) as f32;
+            let bar_area = (cell * 4.0).max(24.0);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, bar_area + 20.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            for (index, value) in values.iter().enumerate() {
+                let frac = (*value as f32 / max as f32).clamp(0.0, 1.0);
+                let height = (bar_area * frac).max(2.0);
+                let color = if *value <= 0 {
+                    p.panel_alt
+                } else {
+                    p.accent.gamma_multiply(0.22 + 0.72 * frac)
+                };
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.left() + index as f32 * (cell + gap),
+                        rect.top() + bar_area - height,
+                    ),
+                    egui::vec2(cell, height),
+                );
+                painter.rect_filled(bar_rect, CornerRadius::same(1), color);
+            }
+            painter.text(
+                egui::pos2(rect.left(), rect.top() + bar_area + 5.0),
+                egui::Align2::LEFT_TOP,
+                slice
+                    .first()
+                    .map(|day| day.day.get(5..).unwrap_or(day.day.as_str()))
+                    .unwrap_or(""),
+                egui::FontId::monospace(8.5),
+                p.faint,
+            );
+            painter.text(
+                egui::pos2(rect.right(), rect.top() + bar_area + 5.0),
+                egui::Align2::RIGHT_TOP,
+                slice
+                    .last()
+                    .map(|day| day.day.get(5..).unwrap_or(day.day.as_str()))
+                    .unwrap_or(""),
+                egui::FontId::monospace(8.5),
+                p.faint,
+            );
+        });
+        card(&mut cols[1], &p, |ui| {
+            caption(
+                ui,
+                p,
+                tr(lang, "ТОП-3 МОДЕЛИ", "TOP-3 MODELS"),
+                    tr(lang, "по токенам", "by tokens"),
+            );
+            let mut ranked: Vec<&crate::model::UsageModel> = models.iter().collect();
+            ranked.sort_by(|a, b| {
+                b.total
+                    .cmp(&a.total)
+                    .then_with(|| b.requests.cmp(&a.requests))
+            });
+            if ranked.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "нет данных", "no data"))
+                        .size(10.5)
+                        .color(p.faint),
+                );
+                return;
+            }
+            let max = ranked.first().map(|row| row.total.max(1)).unwrap_or(1);
+            for (index, row) in ranked.into_iter().take(3).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{:02}", index + 1))
+                            .size(9.5)
+                            .monospace()
+                            .color(p.faint),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(truncate_text(&row.model, 34))
+                                .size(11.5)
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} req · {} err",
+                                if row.provider.is_empty() {
+                                    "—"
+                                } else {
+                                    row.provider.as_str()
+                                },
+                                row.requests.max(0),
+                                row.errors.max(0)
+                            ))
+                            .size(9.0)
+                            .color(p.faint),
+                        );
+                        bar(
+                            ui,
+                            p,
+                            Some(row.total.max(0) as f32 / max as f32),
+                            p.accent,
+                            ui.available_width().min(210.0),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(compact_int(row.total.max(0) as u64))
+                                .size(10.5)
+                                .monospace()
+                                .color(p.dim),
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+            }
+        });
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalLevel {
+    Ok,
+    Retry,
+    Warn,
+    Err,
+}
+
+fn journal_color(level: JournalLevel, p: &Palette) -> Color32 {
+    match level {
+        JournalLevel::Ok => p.ok,
+        JournalLevel::Retry => p.retry,
+        JournalLevel::Warn => p.warn,
+        JournalLevel::Err => p.err,
+    }
+}
+
+fn journal_level_label(level: JournalLevel, lang: Lang) -> &'static str {
+    match level {
+        JournalLevel::Ok => "ok",
+        JournalLevel::Retry => tr(lang, "ретрай", "retry"),
+        JournalLevel::Warn => tr(lang, "медл", "slow"),
+        JournalLevel::Err => "err",
+    }
+}
+
+fn journal_level(row: &RequestRow) -> JournalLevel {
+    if !row.ok() || row.http_status >= 400 {
+        JournalLevel::Err
+    } else if row.attempts > 1 || row.retry_ms > 0 {
+        JournalLevel::Retry
+    } else if row.duration_ms >= 2_500 || row.waited_ms >= 3_000 {
+        JournalLevel::Warn
+    } else {
+        JournalLevel::Ok
+    }
+}
+
+fn journal_matches(row: &RequestRow, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {} {} {} {} {} {} {} {} {}",
+        row.id,
+        row.model,
+        row.requested_model,
+        row.provider,
+        row.status,
+        row.error,
+        row.lane_id,
+        row.account,
+        row.public_ip,
+        row.group64,
+        row.proxy,
+        row.rid,
+        row.path
+    )
+    .to_ascii_lowercase();
+    haystack.contains(&needle)
+}
+
+fn journal_clock(row: &RequestRow) -> String {
+    let label = row.time_label();
+    if let Some((date, time)) = label.split_once('T') {
+        let day = date.get(5..).unwrap_or(date);
+        return format!("{day} {}", time.trim_end_matches('Z'));
+    }
+    if let Some((date, time)) = label.rsplit_once(' ') {
+        let day = date.get(5..).unwrap_or(date);
+        return format!("{day} {time}");
+    }
+    label
+}
+
+fn journal_time(row: &RequestRow) -> String {
+    let label = row.time_label();
+    if let Some((_, time)) = label.split_once('T') {
+        return time.trim_end_matches('Z').to_owned();
+    }
+    if let Some((_, time)) = label.rsplit_once(' ') {
+        return time.to_owned();
+    }
+    label
+}
+
+fn human_ms(ms: u64) -> String {
+    if ms == 0 {
+        "—".to_owned()
+    } else if ms >= 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn journal_level_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    level: JournalLevel,
+    count: usize,
+    active: bool,
+) -> bool {
+    let color = journal_color(level, p);
+    ui.add(
+        Button::new(
+            RichText::new(format!(
+                "● {} {}",
+                journal_level_label(level, lang),
+                count
+            ))
+            .size(9.5)
+            .monospace()
+            .color(if active { color } else { p.faint }),
+        )
+        .fill(if active {
+            color.gamma_multiply(0.08)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                color.gamma_multiply(0.30)
+            } else {
+                p.stroke
+            },
+        ))
+        .corner_radius(CORNER_SM)
+        .min_size(egui::vec2(78.0, 23.0)),
+    )
+    .clicked()
+}
+
+fn journal_status_chip(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    row: &RequestRow,
+    level: JournalLevel,
+) -> egui::Response {
+    let color = journal_color(level, p);
+    ui.add(
+        Button::new(
+            RichText::new(journal_level_label(level, lang))
+                .size(9.0)
+                .monospace()
+                .color(color),
+        )
+        .fill(color.gamma_multiply(0.08))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.30)))
+        .corner_radius(CORNER_SM)
+        .min_size(egui::vec2(58.0, 20.0)),
+    )
+    .on_hover_text(format!(
+        "HTTP {} · attempts {} · wait {} · retry {}\n{}\n{}\n{}\n{}",
+        row.http_status,
+        row.attempts,
+        row.waited_ms,
+        row.retry_ms,
+        row.status,
+        row.error,
+        row.lane_id,
+        row.group64
+    ))
+}
+
+fn percentile_ms(values: &[u64], q: f64) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let index = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
+    let ok_2xx = rows
+        .iter()
+        .filter(|row| (200..300).contains(&row.http_status))
+        .count();
+    let n_429 = rows
+        .iter()
+        .filter(|row| row.http_status == 429)
+        .count();
+    let n_5xx = rows
+        .iter()
+        .filter(|row| (500..600).contains(&row.http_status))
+        .count();
+    let durations: Vec<u64> = rows
+        .iter()
+        .map(|row| row.duration_ms.max(row.waited_ms.max(0) as u64))
+        .filter(|value| *value > 0)
+        .collect();
+    let p50 = percentile_ms(&durations, 0.50);
+    let p95 = percentile_ms(&durations, 0.95);
+    let tokens: u64 = rows
+        .iter()
+        .map(|row| row.prompt.saturating_add(row.completion))
+        .sum();
+    // The table is newest-first; the ribbon reads oldest-to-newest.
+    let ordered: Vec<&RequestRow> = rows.iter().rev().copied().collect();
+    let first = ordered
+        .first()
+        .map(|row| journal_clock(row))
+        .unwrap_or_default();
+    let last = ordered
+        .last()
+        .map(|row| journal_clock(row))
+        .unwrap_or_default();
+    let range = if first.is_empty() {
+        String::new()
+    } else if first == last {
+        first.clone()
+    } else {
+        format!("{first} · {last}")
+    };
+    Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.stroke))
+        .corner_radius(CORNER)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "ЛЕНТА ЗАПРОСОВ", "REQUEST RIBBON"))
+                        .size(9.5)
+                        .monospace()
+                        .strong()
+                        .color(p.dim),
+                );
+                ui.label(RichText::new(range).size(9.0).monospace().color(p.faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {} p50 · {} p95 · {} {}",
+                            rows.len(),
+                            tr(lang, "запросов", "requests"),
+                            human_ms(p50),
+                            human_ms(p95),
+                            compact_int(tokens),
+                            tr(lang, "токенов", "tokens")
+                        ))
+                        .size(9.0)
+                        .monospace()
+                        .color(p.faint),
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} × 2xx · {} × 429 · {} × 5xx",
+                        ok_2xx, n_429, n_5xx
+                    ))
+                    .size(9.0)
+                    .monospace()
+                    .color(p.dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for level in [
+                        JournalLevel::Err,
+                        JournalLevel::Warn,
+                        JournalLevel::Retry,
+                        JournalLevel::Ok,
+                    ] {
+                        ui.label(
+                            RichText::new(format!(
+                                "● {}",
+                                journal_level_label(level, lang)
+                            ))
+                            .size(8.5)
+                            .monospace()
+                            .color(journal_color(level, p)),
+                        );
+                    }
+                });
+            });
+            ui.add_space(3.0);
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 128.0),
+                Sense::hover(),
+            );
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CORNER_SM, p.bg);
+            let plot = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 32.0, rect.top() + 6.0),
+                egui::pos2(rect.right() - 8.0, rect.bottom() - 16.0),
+            );
+            if rows.is_empty() {
+                painter.text(
+                    plot.center(),
+                    egui::Align2::CENTER_CENTER,
+                    tr(lang, "нет строк", "no rows"),
+                    egui::FontId::monospace(10.0),
+                    p.faint,
+                );
+                return;
+            }
+            let buckets = ((plot.width() / 20.0).floor() as usize).clamp(8, 48);
+            let mut counts = vec![[0_usize; 4]; buckets];
+            let use_clock = ordered.iter().all(|row| row.ts_ms > 0)
+                && ordered.first().map(|row| row.ts_ms)
+                    != ordered.last().map(|row| row.ts_ms);
+            let first_ts = ordered.first().map(|row| row.ts_ms).unwrap_or(0);
+            let last_ts = ordered.last().map(|row| row.ts_ms).unwrap_or(0);
+            for (index, row) in ordered.iter().enumerate() {
+                let bucket = if use_clock && last_ts > first_ts {
+                    (((row.ts_ms - first_ts) as f64 / (last_ts - first_ts) as f64
+                        * (buckets.saturating_sub(1)) as f64)
+                        .round() as usize)
+                        .min(buckets - 1)
+                } else if rows.len() > 1 {
+                    index * buckets / rows.len()
+                } else {
+                    0
+                };
+                let slot = match journal_level(row) {
+                    JournalLevel::Ok => 0,
+                    JournalLevel::Retry => 1,
+                    JournalLevel::Warn => 2,
+                    JournalLevel::Err => 3,
+                };
+                counts[bucket][slot] += 1;
+            }
+            let max = counts
+                .iter()
+                .map(|bucket| bucket.iter().sum::<usize>())
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            for tick in 0..=3 {
+                let frac = tick as f32 / 3.0;
+                let y = plot.bottom() - plot.height() * frac;
+                painter.line_segment(
+                    [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                    Stroke::new(1.0, p.stroke.gamma_multiply(0.45)),
+                );
+                if tick == 0 || tick == 3 {
+                    painter.text(
+                        egui::pos2(plot.left() - 6.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        ((max as f32 * frac).round() as usize).to_string(),
+                        egui::FontId::monospace(8.5),
+                        p.faint,
+                    );
+                }
+            }
+            let bar_width = plot.width() / buckets as f32;
+            for (bucket, counts) in counts.iter().enumerate() {
+                let x = plot.left() + bucket as f32 * bar_width;
+                let mut y = plot.bottom();
+                for (slot, count) in counts.iter().enumerate() {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let height = plot.height() * *count as f32 / max as f32;
+                    let level = match slot {
+                        0 => JournalLevel::Ok,
+                        1 => JournalLevel::Retry,
+                        2 => JournalLevel::Warn,
+                        _ => JournalLevel::Err,
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x + 1.0, y - height),
+                            egui::pos2(x + bar_width - 1.0, y),
+                        ),
+                        CornerRadius::same(1),
+                        journal_color(level, p),
+                    );
+                    y -= height;
+                }
+            }
+            let labels = [
+                ordered.first().map(|row| journal_clock(row)),
+                ordered.last().map(|row| journal_clock(row)),
+            ];
+            if let Some(Some(first)) = labels.first() {
+                painter.text(
+                    egui::pos2(plot.left(), plot.bottom() + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    first,
+                    egui::FontId::monospace(8.5),
+                    p.faint,
+                );
+            }
+            if let Some(Some(last)) = labels.last() {
+                painter.text(
+                    egui::pos2(plot.right(), plot.bottom() + 4.0),
+                    egui::Align2::RIGHT_TOP,
+                    last,
+                    egui::FontId::monospace(8.5),
+                    p.faint,
+                );
+            }
+        });
+    ui.add_space(8.0);
+}
+
+#[derive(Clone, Copy)]
+enum NavIcon {
+    Home,
+    Providers,
+    Key,
+    Pool,
+    Journal,
+    Sliders,
+    Network,
+    Usage,
+    Combos,
+    Config,
+}
+
+fn nav_icon(screen: Screen) -> NavIcon {
+    match screen {
+        Screen::Home => NavIcon::Home,
+        Screen::Providers | Screen::ProviderDetail => NavIcon::Providers,
+        Screen::Keys => NavIcon::Key,
+        Screen::Pool => NavIcon::Pool,
+        Screen::Logs => NavIcon::Journal,
+        Screen::Settings => NavIcon::Sliders,
+        Screen::Network => NavIcon::Network,
+        Screen::Usage => NavIcon::Usage,
+        Screen::Combos => NavIcon::Combos,
+        Screen::Config => NavIcon::Config,
+    }
+}
+
+/// A full-width sidebar row with a hand-drawn line icon.  The previous
+/// implementation stacked bordered buttons, which read as a form rather than
+/// navigation; the Go panel uses plain rows with a red active block.
+fn nav_row(ui: &mut Ui, p: &Palette, label: &str, icon: NavIcon, selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+    let painter = ui.painter();
+    let fill = if selected {
+        p.accent.gamma_multiply(0.14)
+    } else if response.hovered() {
+        p.panel_alt
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    if selected {
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(1.0, 7.0),
+                egui::vec2(2.0, (rect.height() - 14.0).max(4.0)),
+            ),
+            CornerRadius::same(1),
+            p.accent,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    draw_nav_icon(
+        painter,
+        icon_rect,
+        icon,
+        if selected { p.text } else { p.dim },
+    );
+    painter.text(
+        egui::pos2(rect.left() + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        if selected { p.text } else { p.dim },
+    );
+    name_widget(&response, egui::accesskit::Role::Button, label);
+    response
+}
+
+fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+    let c = rect.center();
+    match icon {
+        NavIcon::Home => {
+            painter.line_segment(
+                [egui::pos2(l + 2.0, c.y - 1.0), egui::pos2(c.x, t + 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, t + 2.0), egui::pos2(r - 2.0, c.y - 1.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(l + 4.0, c.y), egui::pos2(l + 4.0, b - 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 4.0, c.y), egui::pos2(r - 4.0, b - 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(l + 4.0, b - 2.0), egui::pos2(r - 4.0, b - 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 2.0, b - 2.0), egui::pos2(c.x - 2.0, c.y + 4.0)],
+                s,
+            );
+        }
+        NavIcon::Providers => {
+            for index in 0..3 {
+                let y = t + 3.0 + index as f32 * 5.0;
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(
+                        egui::pos2(l + 2.0, y),
+                        egui::pos2(r - 2.0, y + 3.0),
+                    ),
+                    CornerRadius::same(1),
+                    s,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        NavIcon::Key => {
+            painter.circle_stroke(egui::pos2(l + 5.0, c.y), 3.2, s);
+            painter.line_segment([egui::pos2(l + 8.0, c.y), egui::pos2(r - 2.0, c.y)], s);
+            painter.line_segment(
+                [egui::pos2(r - 6.0, c.y), egui::pos2(r - 6.0, c.y + 4.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 10.0, c.y), egui::pos2(r - 10.0, c.y + 3.0)],
+                s,
+            );
+        }
+        NavIcon::Pool => {
+            for index in 0..3 {
+                let y = t + 3.0 + index as f32 * 5.0;
+                painter.line_segment(
+                    [egui::pos2(l + 3.0, y), egui::pos2(r - 5.0, y)],
+                    s,
+                );
+                painter.circle_filled(egui::pos2(r - 3.0, y), 1.4, color);
+            }
+        }
+        NavIcon::Journal => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(egui::pos2(l + 3.0, t + 2.0), egui::pos2(r - 3.0, b - 2.0)),
+                CornerRadius::same(1),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            for index in 0..3 {
+                let y = t + 6.0 + index as f32 * 3.0;
+                painter.line_segment(
+                    [egui::pos2(l + 5.5, y), egui::pos2(r - 5.5, y)],
+                    Stroke::new(1.0, color),
+                );
+            }
+        }
+        NavIcon::Sliders => {
+            for (index, y) in [t + 4.0, c.y, b - 4.0].into_iter().enumerate() {
+                painter.line_segment([egui::pos2(l + 2.0, y), egui::pos2(r - 2.0, y)], s);
+                let x = match index {
+                    0 => l + 6.0,
+                    1 => r - 6.0,
+                    _ => c.x,
+                };
+                painter.circle_filled(egui::pos2(x, y), 2.0, color);
+            }
+        }
+        NavIcon::Network => {
+            painter.circle_stroke(egui::pos2(l + 4.0, t + 4.0), 2.0, s);
+            painter.circle_stroke(egui::pos2(r - 4.0, t + 4.0), 2.0, s);
+            painter.circle_stroke(egui::pos2(c.x, b - 3.0), 2.0, s);
+            painter.line_segment(
+                [egui::pos2(l + 5.0, t + 5.0), egui::pos2(c.x - 1.0, b - 4.0)],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [egui::pos2(r - 5.0, t + 5.0), egui::pos2(c.x + 1.0, b - 4.0)],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [egui::pos2(l + 6.0, t + 4.0), egui::pos2(r - 6.0, t + 4.0)],
+                Stroke::new(1.0, color),
+            );
+        }
+        NavIcon::Usage => {
+            let base = b - 2.0;
+            for (index, height) in [6.0, 10.0, 8.0].into_iter().enumerate() {
+                let x = l + 3.5 + index as f32 * 4.2;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, base - height),
+                        egui::vec2(2.4, height),
+                    ),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+        NavIcon::Combos => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(egui::pos2(l + 3.0, t + 3.0), egui::pos2(c.x + 2.0, b - 3.0)),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_min_max(egui::pos2(c.x - 1.0, t + 3.0), egui::pos2(r - 3.0, b - 3.0)),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Inside,
+            );
+        }
+        NavIcon::Config => {
+            painter.line_segment(
+                [egui::pos2(l + 6.0, t + 3.0), egui::pos2(l + 3.0, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(l + 3.0, c.y), egui::pos2(l + 6.0, b - 3.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 6.0, t + 3.0), egui::pos2(r - 3.0, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 3.0, c.y), egui::pos2(r - 6.0, b - 3.0)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + 2.0, t + 2.0), egui::pos2(c.x - 2.0, b - 2.0)],
+                Stroke::new(1.0, color),
+            );
+        }
+    }
+}
+
 fn headline(ui: &mut Ui, p: &Palette, title: &str, sub: &str) {
+    // Every non-overview page carries the same instrument header: mono
+    // eyebrow, one large title, a muted description. Without it the other
+    // tabs looked like a different, unfinished app next to Home and Logs.
+    ui.label(
+        mono(
+            &format!("AI-ROUTER · {}", title.to_uppercase()),
+            9.5,
+            p.accent,
+        )
+        .strong(),
+    );
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(20.0).strong().color(p.text));
+            ui.label(RichText::new(title).size(24.0).strong().color(p.text));
             if !sub.is_empty() {
                 ui.label(RichText::new(sub).size(11.0).color(p.faint));
             }
         });
     });
+    ui.add_space(10.0);
 }
 
 fn mono(text: &str, size: f32, color: Color32) -> RichText {
@@ -8179,7 +9608,77 @@ fn log_color(p: &Palette, level: LogLevel) -> Color32 {
 impl eframe::App for PanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ui(ui);
+        maybe_capture_window(ui);
     }
+}
+
+/// Test/evidence hook: `RR_PANEL_SHOT=<path>.bmp` captures the rendered
+/// window once and writes a 24-bit BMP. Used by the visual QA scripts; it has
+/// no effect unless the variable is set.
+fn maybe_capture_window(ui: &egui::Ui) {
+    let Ok(path) = std::env::var("RR_PANEL_SHOT") else {
+        return;
+    };
+    let id = egui::Id::unique("rr_panel_shot_frame");
+    let frame = ui
+        .ctx()
+        .data(|data| data.get_temp::<u64>(id).unwrap_or(0));
+    if frame >= 1000 {
+        return;
+    }
+    if frame < 6 {
+        ui.ctx().data_mut(|data| data.insert_temp(id, frame + 1));
+        ui.ctx().request_repaint();
+        return;
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(id, 1000u64));
+    let path = std::path::PathBuf::from(path);
+    let callback = egui::ScreenshotCallback::new(move |image| {
+        if let Err(err) = write_bmp(&path, &image) {
+            eprintln!("RR_PANEL_SHOT: save {}: {err}", path.display());
+        } else {
+            println!("RR_PANEL_SHOT: wrote {}", path.display());
+        }
+    });
+    ui.ctx()
+        .send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+    ui.ctx().request_repaint();
+}
+
+fn write_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    use std::io::Write;
+    let (width, height) = (image.resolution()[0], image.resolution()[1]);
+    let row = width * 3;
+    let pad = (4 - row % 4) % 4;
+    let data_size = (row + pad) * height;
+    let mut out = Vec::with_capacity(54 + data_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + data_size) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let color = image.pixels()[y * width + x];
+            out.push(color.b());
+            out.push(color.g());
+            out.push(color.r());
+        }
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    std::fs::File::create(path)?.write_all(&out)
 }
 
 /// How the native panel creates its graphics context.
@@ -8353,9 +9852,16 @@ pub fn run_native_with(app: PanelApp, requested: RendererChoice) -> eframe::Resu
     let plan = plan_renderer(requested);
     print_renderer_plan(&plan);
     prepare_renderer(&plan);
+    let size = std::env::var("RR_PANEL_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (width, height) = raw.split_once('x')?;
+            Some([width.trim().parse().ok()?, height.trim().parse().ok()?])
+        })
+        .unwrap_or([1280.0, 800.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(size)
             .with_min_inner_size([960.0, 600.0])
             .with_title("rust-router panel"),
         renderer: eframe::Renderer::Glow,
@@ -8393,7 +9899,9 @@ pub fn run_native_with(app: PanelApp, requested: RendererChoice) -> eframe::Resu
             // The style is applied on the first update; nothing here needs a
             // WebView or a backend binding.
             app.configure(&cc.egui_ctx);
-            app.attach_tray(crate::tray::Tray::start());
+            if std::env::var_os("RR_PANEL_NO_TRAY").is_none() {
+                app.attach_tray(crate::tray::Tray::start());
+            }
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
@@ -8817,16 +10325,17 @@ mod tests {
         for (lang, home, bypass, combos, usage) in [
             (
                 Lang::Ru,
-                "Главная",
+                "Сводка",
                 "Bypass (proxy pool)",
                 "Комбо",
                 "Аналитика",
             ),
-            (Lang::En, "Home", "Bypass (proxy pool)", "Combos", "Usage"),
+            (Lang::En, "Summary", "Bypass (proxy pool)", "Combos", "Usage"),
         ] {
             app.prefs.lang = lang;
             for screen in [
                 Screen::Home,
+                Screen::Providers,
                 Screen::Keys,
                 Screen::Pool,
                 Screen::Settings,

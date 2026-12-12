@@ -63,6 +63,13 @@ pub enum JournalSource {
 pub struct JournalState {
     pub branch: LogsBranch,
     pub filters: JournalFilters,
+    /// Local, page-scoped search. Kept separate from the server filters so
+    /// typing never fires a `query_requests`; the Query button does that.
+    pub local_q: String,
+    pub hide_ok: bool,
+    pub hide_retry: bool,
+    pub hide_warn: bool,
+    pub hide_err: bool,
     pub limit: u32,
     pub offset: u32,
     pub rows: Vec<RequestRow>,

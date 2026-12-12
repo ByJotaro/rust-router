@@ -20,26 +20,33 @@ pub struct Palette {
     pub warn: Color32,
     pub err: Color32,
     pub info: Color32,
+    /// Retry/attempt marker in journals. Wave-blue, never a success colour.
+    pub retry: Color32,
 }
 
 pub const PALETTE: Palette = Palette {
-    bg: Color32::from_rgb(0x0b, 0x0d, 0x0f),
-    panel: Color32::from_rgb(0x12, 0x16, 0x1a),
-    panel_alt: Color32::from_rgb(0x17, 0x1c, 0x21),
-    raised: Color32::from_rgb(0x1d, 0x23, 0x29),
-    stroke: Color32::from_rgb(0x27, 0x2f, 0x37),
-    text: Color32::from_rgb(0xd9, 0xdf, 0xe6),
-    dim: Color32::from_rgb(0x8a, 0x96, 0xa2),
-    faint: Color32::from_rgb(0x5d, 0x68, 0x73),
-    accent: Color32::from_rgb(0x59, 0xd3, 0xc0),
-    ok: Color32::from_rgb(0x5f, 0xcf, 0x8a),
-    warn: Color32::from_rgb(0xe0, 0xb2, 0x5c),
-    err: Color32::from_rgb(0xef, 0x6b, 0x6b),
-    info: Color32::from_rgb(0x6a, 0xa9, 0xff),
+    bg: Color32::from_rgb(0x0f, 0x0f, 0x11),
+    panel: Color32::from_rgb(0x1a, 0x1a, 0x1e),
+    panel_alt: Color32::from_rgb(0x21, 0x21, 0x25),
+    raised: Color32::from_rgb(0x2a, 0x2a, 0x30),
+    stroke: Color32::from_rgb(0x30, 0x30, 0x36),
+    text: Color32::from_rgb(0xf4, 0xf4, 0xf5),
+    dim: Color32::from_rgb(0xb4, 0xb4, 0xbb),
+    faint: Color32::from_rgb(0x7d, 0x7d, 0x86),
+    accent: Color32::from_rgb(0xb0, 0x20, 0x27),
+    // Semantic colours stay on the mono surface: one accent red, one success
+    // green, one warning amber and one informational wave-blue.  A green LIVE
+    // pill and amber paused/limit state are what make the panel read as a live
+    // instrument instead of a white-on-black mock.
+    ok: Color32::from_rgb(0x5f, 0xc9, 0x8c),
+    warn: Color32::from_rgb(0xd8, 0xa8, 0x4a),
+    err: Color32::from_rgb(0xe0, 0x56, 0x5c),
+    info: Color32::from_rgb(0x7c, 0xbc, 0xdf),
+    retry: Color32::from_rgb(0x7c, 0xbc, 0xdf),
 };
 
-pub const CORNER: CornerRadius = CornerRadius::same(5);
-pub const CORNER_SM: CornerRadius = CornerRadius::same(3);
+pub const CORNER: CornerRadius = CornerRadius::same(8);
+pub const CORNER_SM: CornerRadius = CornerRadius::same(5);
 
 pub fn apply(ctx: &Context) {
     ctx.set_theme(eframe::egui::Theme::Dark);
@@ -50,7 +57,7 @@ pub fn apply(ctx: &Context) {
     visuals.extreme_bg_color = p.bg;
     visuals.faint_bg_color = p.panel_alt;
     visuals.text_edit_bg_color = Some(p.panel_alt);
-    visuals.selection.bg_fill = p.accent.gamma_multiply(0.30);
+    visuals.selection.bg_fill = p.accent.gamma_multiply(0.16);
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
     visuals.hyperlink_color = p.info;
     visuals.window_stroke = Stroke::new(1.0, p.stroke);
@@ -84,29 +91,29 @@ pub fn apply(ctx: &Context) {
 
     ctx.all_styles_mut(|style| {
         style.visuals = visuals.clone();
-        style.spacing.item_spacing = eframe::egui::vec2(8.0, 6.0);
+        style.spacing.item_spacing = eframe::egui::vec2(9.0, 7.0);
         style.spacing.button_padding = eframe::egui::vec2(10.0, 5.0);
         style.spacing.menu_margin = eframe::egui::Margin::same(6);
         style.spacing.indent = 16.0;
 
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(21.0, FontFamily::Proportional),
+            FontId::new(20.0, FontFamily::Proportional),
         );
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.5, FontFamily::Proportional),
+            FontId::new(13.0, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(11.0, FontFamily::Proportional),
+            FontId::new(10.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(12.5, FontFamily::Monospace),
+            FontId::new(12.0, FontFamily::Monospace),
         );
     });
 }
