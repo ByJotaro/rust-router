@@ -8467,6 +8467,23 @@ fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::
     });
 }
 
+ fn mini_stat(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(8.5)
+                .monospace()
+                .color(p.faint),
+        );
+        ui.label(
+            RichText::new(value)
+                .size(12.0)
+                .monospace()
+                .color(p.text),
+        );
+    });
+}
+
 fn home_activity(
     ui: &mut Ui,
     p: &Palette,
@@ -8517,7 +8534,7 @@ fn home_activity(
                 / values.len().max(1) as f32)
                 .clamp(2.0, 12.0);
             let width = cell * values.len() as f32 + gap * (values.len().saturating_sub(1)) as f32;
-            let bar_area = (cell * 4.0).max(24.0);
+            let bar_area = (cell * 6.0).clamp(36.0, 80.0);
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, bar_area + 20.0), Sense::hover());
             let painter = ui.painter_at(rect);
@@ -8558,6 +8575,21 @@ fn home_activity(
                 egui::FontId::monospace(8.5),
                 p.faint,
             );
+            let total: u64 = values.iter().map(|value| (*value).max(0) as u64).sum();
+            let per_day = total / active_days.max(1) as u64;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                mini_stat(
+                    ui,
+                    p,
+                    tr(lang, "В ДЕНЬ", "PER DAY"),
+                    &compact_int(per_day),
+                );
+                ui.add_space(20.0);
+                mini_stat(ui, p, tr(lang, "ПИК", "PEAK"), &compact_int(max as u64));
+                ui.add_space(20.0);
+                mini_stat(ui, p, tr(lang, "СУММА", "TOTAL"), &compact_int(total));
+            });
         });
         card(&mut cols[1], &p, |ui| {
             caption(
