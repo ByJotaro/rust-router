@@ -25,10 +25,12 @@ use futures_util::{Stream, StreamExt};
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use http::{HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bypass::{
     rename_schema_props, rename_tool_call_args, rewrap_sse_tool_args, BypassKit, BypassStore,
@@ -646,6 +648,10 @@ pub struct Router {
     /// at once but is only redrawn after its last stream ends: redrawing on
     /// arrival would cut other turns that already own that egress.
     lane_activity: Arc<LaneTracker>,
+    /// Temporary replacement lanes held while a refused lane drains a live
+    /// stream (Go `spawnWideLane`): recovering a busy lane must not shrink
+    /// the serving set for the duration of the drain.
+    spare_lanes: Option<Arc<SpareLanes>>,
     /// Per-provider circuits, created on first use from the configured
     /// policy. A provider edit keeps the existing circuit (fresh config must
     /// not erase live health); deleting a provider drops it.
@@ -696,6 +702,165 @@ struct LaneActivity {
 #[derive(Default)]
 struct LaneTracker {
     lanes: Mutex<HashMap<String, LaneActivity>>,
+}
+
+/// Book of temporary replacement lanes currently held by recovery jobs.
+///
+/// Go solves the same problem with `spawnWideLane`: when a refused lane has a
+/// live stream it sets `pendingRedraw` instead of cutting the stream, and a
+/// wide lane on a new port serves in its place until the old one drains.
+/// The pool here owns the lane set, so the equivalent is one extra managed
+/// lane per busy recovering lane, resized back once the drain completes.
+#[derive(Default)]
+struct RecoveryBook {
+    /// Replacement lanes this process asked the pool to hold.
+    outstanding: usize,
+    /// Lane count before the first replacement; `None` when idle.
+    base: Option<usize>,
+}
+
+struct SpareLanes {
+    pool: Arc<PoolClient>,
+    book: Mutex<RecoveryBook>,
+    /// Serializes pool_size/set_size pairs so concurrent recoveries grow by
+    /// exactly one lane each instead of overwriting each other.
+    growth: AsyncMutex<()>,
+}
+
+struct RecoverySpare {
+    lanes: Arc<SpareLanes>,
+}
+
+impl SpareLanes {
+    fn new(pool: Arc<PoolClient>) -> Self {
+        Self {
+            pool,
+            book: Mutex::new(RecoveryBook::default()),
+            growth: AsyncMutex::new(()),
+        }
+    }
+
+    /// Ask the pool for one replacement lane. Returns `None` when the pool
+    /// reports no size, refuses the resize, or does not actually grow (for
+    /// example a static cache at its account cap); recovery then falls back
+    /// to waiting for the drain before redrawing, exactly as before.
+    async fn reserve(self: &Arc<Self>) -> Option<RecoverySpare> {
+        let _growth = self.growth.lock().await;
+        let current = match self.pool.pool_size().await {
+            Ok(size) => size,
+            Err(e) => {
+                tracing::warn!(error = %e, "gate recovery: cannot read pool size for a spare lane");
+                return None;
+            }
+        };
+        let target = {
+            let mut book = self
+                .book
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match book.base {
+                Some(base) if current < base.saturating_add(book.outstanding) => {
+                    // The pool shrank outside recovery; rebase instead of
+                    // requesting a size that cannot restore capacity.
+                    book.base = Some(current.saturating_sub(book.outstanding));
+                }
+                Some(_) => {}
+                None => book.base = Some(current),
+            }
+            book.base
+                .unwrap_or(current)
+                .saturating_add(book.outstanding)
+                .saturating_add(1)
+        };
+        match self.pool.set_size(target).await {
+            Ok(actual) if actual > current => {
+                self.book
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .outstanding += 1;
+                tracing::info!(
+                    from = current,
+                    to = actual,
+                    "gate recovery: replacement lane added while the refused lane drains"
+                );
+                Some(RecoverySpare {
+                    lanes: self.clone(),
+                })
+            }
+            Ok(actual) => {
+                tracing::warn!(
+                    current,
+                    requested = target,
+                    actual,
+                    "gate recovery: pool did not grow a replacement lane"
+                );
+                self.forget_base_if_idle();
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "gate recovery: spare lane resize failed");
+                self.forget_base_if_idle();
+                None
+            }
+        }
+    }
+
+    fn forget_base_if_idle(&self) {
+        let mut book = self
+            .book
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if book.outstanding == 0 {
+            book.base = None;
+        }
+    }
+
+    /// Return the lane count to its pre-recovery base. Runs under the growth
+    /// lock and recomputes the target from the live book, so a recovery that
+    /// started while this shrink was queued is not cut off.
+    async fn shrink(self: Arc<Self>) {
+        let _growth = self.growth.lock().await;
+        let target = {
+            let mut book = self
+                .book
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.outstanding = book.outstanding.saturating_sub(1);
+            let Some(base) = book.base else {
+                return;
+            };
+            if book.outstanding == 0 {
+                book.base = None;
+            }
+            base.saturating_add(book.outstanding)
+        };
+        match self.pool.set_size(target).await {
+            Ok(actual) => tracing::info!(
+                target,
+                actual,
+                "gate recovery: replacement lane returned after the drain"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, target, "gate recovery: shrinking the spare lane failed")
+            }
+        }
+    }
+}
+
+impl Drop for RecoverySpare {
+    fn drop(&mut self) {
+        let lanes = self.lanes.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move { lanes.shrink().await });
+            }
+            Err(_) => {
+                // No runtime (shutdown): leave the extra lane; the pool
+                // supervisor owns its lifetime from here.
+                tracing::warn!("gate recovery: spare lane kept, no runtime to shrink it");
+            }
+        }
+    }
 }
 
 /// Counts one gate turn on a lane and performs the deferred redraw when the
@@ -799,6 +964,19 @@ impl Drop for KeyAttempt<'_> {
 
 fn key_id(key: &str) -> String {
     rr_control::hash_secret(key).as_str().to_string()
+}
+
+/// Go `KeyProxies`: one account always leaves through one egress. The key is
+/// identified by its SHA-256 hash, the same identity the panel and key feed
+/// use, so the map never contains plaintext secrets.
+fn key_proxy_for(provider: &ProviderConfig, key: Option<&String>) -> Option<String> {
+    let key = key?;
+    provider
+        .key_proxies
+        .get(&key_id(key))
+        .map(|proxy| proxy.trim())
+        .filter(|proxy| !proxy.is_empty())
+        .map(str::to_string)
 }
 
 fn unix_ms() -> i64 {
@@ -1042,6 +1220,7 @@ impl Router {
             gate_lane_streak: Mutex::new(HashMap::new()),
             last_gate_fleet_rotate_ms: AtomicI64::new(0),
             lane_activity: Arc::new(LaneTracker::default()),
+            spare_lanes: None,
             breakers: Mutex::new(HashMap::new()),
             lockout,
             breaker_policy,
@@ -1264,6 +1443,7 @@ impl Router {
         }
         let recovering = self.gate_recovering.clone();
         let tracker = self.lane_activity.clone();
+        let spares = self.spare_lanes.clone();
         let lane_id = lane.id.clone();
         let proxy = lane.proxy_url.clone();
         let model = model.to_string();
@@ -1281,6 +1461,7 @@ impl Router {
                     model,
                     user_agent: ua,
                     tracker,
+                    spares,
                 }
                 .run()
                 .await;
@@ -1573,6 +1754,7 @@ impl Router {
 
     /// Attach the pool control client used to lease an egress per gate attempt.
     pub fn with_pool(mut self, pool: Arc<PoolClient>) -> Self {
+        self.spare_lanes = Some(Arc::new(SpareLanes::new(pool.clone())));
         self.pool = Some(pool);
         self
     }
@@ -2059,6 +2241,11 @@ impl Router {
                     } else {
                         Some(&provider.api_keys[(attempt as usize) % provider.api_keys.len()])
                     };
+                    // A key pinned to its own egress always leaves there, even
+                    // on a provider that otherwise carries a static proxy or a
+                    // pool transport (Go `doRequestWithLease`: `key.Proxy`
+                    // wins over `lease.Client`).
+                    let key_proxy = key_proxy_for(&provider, key);
                     let mut key_attempt = key.map(|key| KeyAttempt {
                         router: self,
                         provider: provider.name.clone(),
@@ -2155,6 +2342,18 @@ impl Router {
                         let mut lease: Option<PoolLane> = sticky_gate_lease.take();
                         let mut proxy: Option<String> = sticky_gate_proxy.take();
                         let mut public_ip = std::mem::take(&mut sticky_gate_ip);
+                        // Key-pinned egress: skip the shared transport exactly
+                        // like Go (`keyPinned := key.Proxy != ""`). A sticky
+                        // lease from a short-window retry belongs to the old
+                        // key and must be returned, not reused.
+                        if let Some(pinned) = key_proxy.as_ref() {
+                            if let Some(sticky) = lease.take() {
+                                self.release_lane(sticky).await;
+                            }
+                            drop(sticky_gate_guard.take());
+                            proxy = Some(pinned.clone());
+                            public_ip.clear();
+                        }
                         let had_sticky = lease.is_some() || proxy.is_some();
                         let acquire_started = if !had_sticky && self.pool.is_some() {
                             Some(Instant::now())
@@ -2814,7 +3013,7 @@ impl Router {
                             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                             .collect(),
                         body: upstream_body.clone(),
-                        proxy: provider.proxy.clone(),
+                        proxy: key_proxy.clone().or_else(|| provider.proxy.clone()),
                         wait_ms: 0,
                         retry_ms,
                         lane_id: None,
@@ -2829,7 +3028,12 @@ impl Router {
 
                     let sent = tokio::time::timeout_at(
                         deadline.into(),
-                        self.send_with_redirects(&url, &headers, upstream_body.clone()),
+                        self.send_with_redirects(
+                            &url,
+                            &headers,
+                            upstream_body.clone(),
+                            key_proxy.as_deref(),
+                        ),
                     )
                     .await;
                     let sent: Result<_, String> = match sent {
@@ -3196,11 +3400,17 @@ impl Router {
         url: &str,
         headers: &HeaderMap,
         body: Bytes,
+        proxy: Option<&str>,
     ) -> Result<http::Response<hyper::body::Incoming>, String> {
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
-            let req = build_request(&current, headers, body.clone())?;
-            let resp = self.client.request(req).await.map_err(|e| e.to_string())?;
+            let resp = match proxy {
+                Some(proxy) => send_via_proxy(proxy, &current, headers, body.clone()).await?,
+                None => {
+                    let req = build_request(&current, headers, body.clone())?;
+                    self.client.request(req).await.map_err(|e| e.to_string())?
+                }
+            };
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = resp.headers().get(LOCATION) {
@@ -3215,6 +3425,79 @@ impl Router {
             "redirect chain exceeded {MAX_REDIRECTS} hops for {url}"
         ))
     }
+}
+
+/// One HTTP/1.1 POST through an HTTP CONNECT proxy. Used for a key pinned to
+/// its own egress (Go `clientThroughProxy`: the request leaves through exactly
+/// that proxy, independent of the shared client). A fresh connection per hop
+/// keeps the proxy binding unambiguous.
+async fn send_via_proxy(
+    proxy: &str,
+    url: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<http::Response<hyper::body::Incoming>, String> {
+    let scheme = proxy
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !scheme.is_empty() && scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "key proxy {proxy}: only HTTP CONNECT egress is supported (got {scheme})"
+        ));
+    }
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("invalid upstream url {url}: {e}"))?;
+    if uri.scheme_str() != Some("http") {
+        return Err(format!(
+            "key proxy for direct provider needs an http upstream; {url} is {}",
+            uri.scheme_str().unwrap_or("scheme-less")
+        ));
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("upstream url {url} has no host"))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or(80);
+    let tunnel = rr_net::connect_via_proxy(proxy, &host, port)
+        .await
+        .map_err(|e| format!("key proxy {proxy} CONNECT {host}:{port}: {e}"))?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(tunnel))
+        .await
+        .map_err(|e| format!("key proxy {proxy} HTTP handshake: {e}"))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!(error = %e, "key proxy connection closed");
+        }
+    });
+    let target: Uri = uri
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/")
+        .parse()
+        .map_err(|e| format!("invalid request target for {url}: {e}"))?;
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(target)
+        .body(Full::new(body))
+        .map_err(|e| e.to_string())?;
+    *req.headers_mut() = headers.clone();
+    if !req.headers().contains_key(http::header::HOST) {
+        let authority = if port == 80 {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        req.headers_mut().insert(
+            http::header::HOST,
+            HeaderValue::from_str(&authority).map_err(|e| e.to_string())?,
+        );
+    }
+    sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("key proxy {proxy} upstream {url}: {e}"))
 }
 
 /// Releases a streaming lease when the response body is finished or dropped.
@@ -4107,6 +4390,7 @@ struct GateRecoveryJob {
     model: String,
     user_agent: String,
     tracker: Arc<LaneTracker>,
+    spares: Option<Arc<SpareLanes>>,
 }
 
 impl GateRecoveryJob {
@@ -4148,7 +4432,19 @@ impl GateRecoveryJob {
     async fn run(self) {
         let mut pause = 3u64;
         let mut fail_rot = 0u32;
+        let mut spare: Option<RecoverySpare> = None;
         loop {
+            // A lane with a live stream cannot be redrawn without cutting the
+            // answer. Keep the serving set whole while it drains: the Go
+            // transport spawns a replacement lane here (`spawnWideLane` on a
+            // busy proxy, `pendingRedraw` on the old one). The pool owns the
+            // lane set, so ask it for one extra managed lane for this
+            // recovery and give it back once the redraw has landed.
+            if spare.is_none() && lane_busy_in(&self.tracker, &self.lane_id) {
+                if let Some(spares) = self.spares.as_ref() {
+                    spare = spares.reserve().await;
+                }
+            }
             while lane_busy_in(&self.tracker, &self.lane_id) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -4157,6 +4453,11 @@ impl GateRecoveryJob {
                 Ok(outcome) => {
                     public_ip = outcome.public_ip;
                     fail_rot = 0;
+                    // The old lane drained and was redrawn: capacity is back,
+                    // so the replacement lane is no longer needed.
+                    if outcome.state.eq_ignore_ascii_case("up") {
+                        spare = None;
+                    }
                     tracing::info!(
                         lane = %self.lane_id,
                         state = %outcome.state,
@@ -5390,5 +5691,176 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(*calls.lock().unwrap(), 4);
+    }
+
+    /// A refused lane with a live stream must not shrink the serving set
+    /// while it drains: the recovery task grows the pool by one lane before
+    /// waiting, and returns that lane after the redraw. This is the Rust
+    /// equivalent of Go `spawnWideLane`/`pendingRedraw`
+    /// (`transport_cli.go:3865-3965`).
+    #[tokio::test]
+    async fn busy_lane_recovery_holds_a_replacement_lane() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct FakePool {
+            size: Arc<AtomicUsize>,
+            events: Arc<StdMutex<Vec<String>>>,
+        }
+        async fn status(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+        ) -> axum::Json<serde_json::Value> {
+            axum::Json(
+                serde_json::json!({"enabled": true, "size": pool.size.load(Ordering::SeqCst)}),
+            )
+        }
+        async fn set_size(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+            body: Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value["enabled"], true,
+                "a size change must not disable the pool"
+            );
+            let size = value["size"].as_u64().unwrap() as usize;
+            pool.size.store(size, Ordering::SeqCst);
+            pool.events.lock().unwrap().push(format!("size:{size}"));
+            axum::Json(serde_json::json!({"enabled": true, "size": size}))
+        }
+        async fn redraw(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+        ) -> axum::Json<serde_json::Value> {
+            pool.events.lock().unwrap().push("redraw".into());
+            axum::Json(serde_json::json!({"id": "lane-1", "state": "up", "public_ip": "10.0.0.9"}))
+        }
+        async fn mark(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+        ) -> axum::Json<serde_json::Value> {
+            pool.events.lock().unwrap().push("mark".into());
+            axum::Json(serde_json::json!({"marked": true}))
+        }
+        let fake = FakePool::default();
+        fake.size.store(2, Ordering::SeqCst);
+        let app = axum::Router::new()
+            .route("/api/v1/pool", axum::routing::get(status).post(set_size))
+            .route("/api/v1/pool/redraw", axum::routing::post(redraw))
+            .route("/api/v2/pool/mark", axum::routing::post(mark))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Plain-HTTP mock upstream plus a CONNECT proxy, so the recovery probe
+        // uses the same shaped gate path the live lane uses.
+        let upstream = axum::Router::new().route(
+            GATE_CHAT_PATH,
+            axum::routing::post(|| async { axum::Json(serde_json::json!({"choices": []})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if client.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let Ok(mut server) = tokio::net::TcpStream::connect(upstream_addr).await else {
+                        return;
+                    };
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await
+                        .ok();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+
+        let mut provider = prov("gate", &["m"]);
+        provider.base_url = format!("http://{upstream_addr}/inference/v1");
+        provider.transport = "gate".into();
+        let pool = PoolClient::new(format!("http://{pool_addr}"), None);
+        let router = Router::new(
+            Config {
+                providers: vec![provider.clone()],
+                data_root: String::new(),
+                ..Config::default()
+            },
+            Arc::new(crate::ledger::NoopLedger),
+        )
+        .with_pool(pool)
+        .with_gate_client(
+            "gate",
+            Arc::new(rr_gate::GateClient::new(Arc::new(
+                rr_gate::transport::PlainTcp,
+            ))),
+        );
+
+        let busy = router.lane_use("lane-1");
+        let lane = PoolLane {
+            id: "lane-1".into(),
+            lease_id: "lease-1".into(),
+            proxy_url: format!("http://{proxy_addr}"),
+            public_ip: "10.0.0.1".into(),
+            group64: None,
+            country: String::new(),
+            anycast: false,
+            account: None,
+        };
+        router.enter_gate_recovery(&provider, &lane, "m");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && !fake.events.lock().unwrap().iter().any(|e| e == "size:3")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            fake.events.lock().unwrap().iter().any(|e| e == "size:3"),
+            "a busy refused lane must grow the pool before draining: {:?}",
+            fake.events.lock().unwrap()
+        );
+        drop(busy);
+
+        while Instant::now() < deadline
+            && !fake.events.lock().unwrap().iter().any(|e| e == "size:2")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let events = fake.events.lock().unwrap().clone();
+        let position = |name: &str| events.iter().position(|e| e == name);
+        assert!(
+            position("size:3") < position("redraw"),
+            "the replacement lane must start before the redraw: {events:?}"
+        );
+        assert!(
+            position("redraw") < position("mark"),
+            "the probe must follow the redraw: {events:?}"
+        );
+        // Capacity is restored the moment the drained lane is redrawn; the
+        // probe/mark is the gate verdict that follows and does not need the
+        // replacement lane to stay up.
+        assert!(
+            position("size:3") < position("size:2"),
+            "the spare must be returned: {events:?}"
+        );
     }
 }

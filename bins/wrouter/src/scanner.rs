@@ -9,12 +9,15 @@
 //! supported (`ipv4=false` selects the IPv6 prefixes, exactly like the Go
 //! `useV4/useV6` pair).
 //!
-//! Probing is bounded: a fixed worker pool (64 by default) drains a candidate
-//! plan capped at [`DEFAULT_MAX_PROBES`] (IP, port) pairs, so a scan can never
-//! spawn one thread per candidate. The deadline, an optional [`ScanControl`],
-//! and plan exhaustion all stop the workers promptly. Progress is time based
-//! and reported through the existing `ProgressFn` used by the control API, so
-//! the panel/job shape is unchanged.
+//! Probing is bounded by a fixed worker pool (64 by default) and by the scan
+//! deadline, not by a truncated candidate list: the plan is generated lazily
+//! from the prefixes, so a focused scan covers every host of the focused `/24`
+//! set and a deep scan covers every `/24` of the Go `deepPrefixes` ranges
+//! (`DEFAULT_MAX_PROBES = 0` means "the whole plan"). Tests and callers can
+//! still set an explicit probe cap through `with_scan_config`. The deadline,
+//! an optional [`ScanControl`], and plan exhaustion all stop the workers
+//! promptly. Progress is time based and reported through the existing
+//! `ProgressFn` used by the control API, so the panel/job shape is unchanged.
 //!
 //! Colo enrichment: the real probe (`WarpEndpointProbe`) handshakes first,
 //! then — when trace enrichment is enabled — opens a short-lived `WarpLane`
@@ -91,10 +94,10 @@ const DEEP_V4: &[&str] = &[
 /// configured `scan_max_rtt_ms`, so the cap stays a parameter.
 const DEFAULT_WORKERS: usize = 64;
 const MAX_WORKERS: usize = 256;
-/// The plan is materialized so workers never allocate per iteration. 120k
-/// pairs covers every focused `/24` host on all 58 ports and still leaves the
-/// whole scan time-bounded.
-const DEFAULT_MAX_PROBES: usize = 120_000;
+/// 0 = no truncation: the lazy plan covers the whole selected prefix set and
+/// the scan timeout is the bound. The Go scanner likewise walks the whole
+/// generated stream until its context deadline.
+const DEFAULT_MAX_PROBES: usize = 0;
 const MAX_PROBE_TIME: Duration = Duration::from_secs(4);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -241,6 +244,26 @@ impl Prefix {
         }
     }
 
+    fn contains_prefix(&self, other: &Prefix) -> bool {
+        match (*self, *other) {
+            (
+                Self::V4 { base, bits },
+                Self::V4 {
+                    base: ob,
+                    bits: obits,
+                },
+            ) => obits >= bits && (ob & mask_v4(bits)) == base,
+            (
+                Self::V6 { base, bits },
+                Self::V6 {
+                    base: ob,
+                    bits: obits,
+                },
+            ) => obits >= bits && (ob & mask_v6(bits)) == base,
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
@@ -256,6 +279,55 @@ fn parse_prefixes(values: &[&str]) -> Result<Vec<Prefix>, String> {
         .iter()
         .map(|value| Prefix::parse(value).ok_or_else(|| format!("invalid scan prefix {value:?}")))
         .collect()
+}
+
+/// Go `deepPrefixes` expanded to the `/24` granularity the scanner walks.
+fn deep_v4_prefixes() -> Vec<Prefix> {
+    let mut out = Vec::new();
+    for value in DEEP_V4 {
+        let Some(prefix) = Prefix::parse(value) else {
+            continue;
+        };
+        let Prefix::V4 { base, bits } = prefix else {
+            continue;
+        };
+        let host = 32 - bits;
+        if host < 8 {
+            out.push(prefix);
+            continue;
+        }
+        let count = 1u64 << (host - 8);
+        for n in 0..count {
+            out.push(Prefix::V4 {
+                base: base.wrapping_add((n as u32) << 8),
+                bits: 24,
+            });
+        }
+    }
+    out
+}
+
+/// Remove prefixes contained in another selected prefix so an overlapping
+/// focused `/24` (or a narrower `/32`) is never probed twice. Sorted by
+/// prefix length: a broader prefix wins.
+fn dedupe_prefixes(prefixes: Vec<Prefix>) -> Vec<Prefix> {
+    let mut sorted = prefixes;
+    sorted.sort_by_key(|prefix| match prefix {
+        Prefix::V4 { base, bits } => (0u8, *bits, *base as u128),
+        Prefix::V6 { base, bits } => (1u8, *bits, *base),
+    });
+    let mut kept: Vec<Prefix> = Vec::new();
+    for prefix in sorted {
+        if kept.iter().any(|known| known.contains_prefix(&prefix)) {
+            continue;
+        }
+        kept.push(prefix);
+    }
+    kept.sort_by_key(|prefix| match prefix {
+        Prefix::V4 { base, bits } => (0u8, *bits, *base as u128),
+        Prefix::V6 { base, bits } => (1u8, *bits, *base),
+    });
+    kept
 }
 
 #[derive(Clone, Debug)]
@@ -287,16 +359,13 @@ impl ScanTargets {
             self.v6.clone()
         };
         if deep && ipv4 {
-            let mut seen: HashSet<Prefix> = prefixes.iter().copied().collect();
-            for value in DEEP_V4 {
-                if let Some(prefix) = Prefix::parse(value) {
-                    if seen.insert(prefix) {
-                        prefixes.push(prefix);
-                    }
-                }
-            }
+            // Go `deepPrefixes` returns broad ranges which the ipscanner
+            // expands into /24s (`internal/scanner/scanner.go:406-436`).
+            // Expanding here is what makes the deep scan an AS13335 sweep
+            // instead of a four-address sample.
+            prefixes.extend(deep_v4_prefixes());
         }
-        prefixes
+        dedupe_prefixes(prefixes)
     }
 }
 
@@ -306,6 +375,149 @@ impl ScanTargets {
 struct ScanTask {
     endpoint: String,
     ip: IpAddr,
+}
+
+/// One selected prefix plus the cursor information needed to derive its
+/// `round`-th address without materializing every host.
+struct PlanUnit {
+    prefix: Prefix,
+    first: u64,
+    count: u64,
+    samples: Vec<IpAddr>,
+}
+
+impl PlanUnit {
+    fn ip_count(&self) -> u64 {
+        if self.samples.is_empty() {
+            self.count
+        } else {
+            self.samples.len() as u64
+        }
+    }
+
+    fn ip_at(&self, step: u64) -> Option<IpAddr> {
+        if !self.samples.is_empty() {
+            return self.samples.get(step as usize).copied();
+        }
+        (step < self.count).then(|| self.prefix.nth(self.first + step))
+    }
+}
+
+/// Lazy (address, port) stream. Only per-prefix cursors and per-round active
+/// unit lists are stored, so the deep AS13335 sweep is O(prefixes x rounds)
+/// metadata rather than millions of strings.
+struct ScanPlan {
+    explicit: Vec<ScanTask>,
+    units: Vec<PlanUnit>,
+    ports: Vec<u16>,
+    round_offsets: Vec<usize>,
+    round_units: Vec<Vec<u32>>,
+    generated: usize,
+}
+
+impl ScanPlan {
+    fn new(
+        explicit: Vec<ScanTask>,
+        prefixes: &[Prefix],
+        ports: &[u16],
+        generated_cap: usize,
+    ) -> Self {
+        let mut units = Vec::new();
+        if !ports.is_empty() && generated_cap > 0 {
+            let mut rng = rand::thread_rng();
+            for prefix in prefixes {
+                let unit = if let Some(total) = prefix.enumerable_len() {
+                    let usable_start = if total > 2 { 1 } else { 0 };
+                    let usable_end = if total > 2 { total - 1 } else { total };
+                    PlanUnit {
+                        prefix: *prefix,
+                        first: usable_start,
+                        count: usable_end.saturating_sub(usable_start),
+                        samples: Vec::new(),
+                    }
+                } else {
+                    // Large prefix: a bounded random sample, one entry per
+                    // round, matching the Go ipscanner's random generator.
+                    let mut samples = Vec::new();
+                    let mut seen = HashSet::new();
+                    for _ in 0..256 {
+                        let ip = prefix.sample(&mut rng);
+                        if seen.insert(ip) {
+                            samples.push(ip);
+                        }
+                    }
+                    PlanUnit {
+                        prefix: *prefix,
+                        first: 0,
+                        count: 0,
+                        samples,
+                    }
+                };
+                if unit.ip_count() > 0 {
+                    units.push(unit);
+                }
+            }
+        }
+        let max_ips = units.iter().map(PlanUnit::ip_count).max().unwrap_or(0);
+        let mut round_offsets = vec![0usize];
+        let mut round_units: Vec<Vec<u32>> = Vec::new();
+        let mut acc = 0usize;
+        for round in 0..max_ips {
+            let active: Vec<u32> = units
+                .iter()
+                .enumerate()
+                .filter(|(_, unit)| unit.ip_count() > round)
+                .map(|(idx, _)| idx as u32)
+                .collect();
+            if active.is_empty() {
+                break;
+            }
+            acc = acc.saturating_add(active.len().saturating_mul(ports.len()));
+            round_offsets.push(acc);
+            round_units.push(active);
+            if acc >= generated_cap {
+                break;
+            }
+        }
+        let generated = acc.min(generated_cap);
+        Self {
+            explicit,
+            units,
+            ports: ports.to_vec(),
+            round_offsets,
+            round_units,
+            generated,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.explicit.len().saturating_add(self.generated)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<ScanTask> {
+        if index < self.explicit.len() {
+            return self.explicit.get(index).cloned();
+        }
+        let index = index - self.explicit.len();
+        if index >= self.generated || self.ports.is_empty() || self.round_units.is_empty() {
+            return None;
+        }
+        let round = self.round_offsets.partition_point(|&off| off <= index) - 1;
+        let local = index - self.round_offsets[round];
+        let unit_slot = local / self.ports.len();
+        let port = self.ports[local % self.ports.len()];
+        let unit_idx = *self.round_units.get(round)?.get(unit_slot)? as usize;
+        let unit = self.units.get(unit_idx)?;
+        let ip = unit.ip_at(round as u64)?;
+        Some(ScanTask {
+            endpoint: format_endpoint(ip, port),
+            ip,
+        })
+    }
 }
 
 pub struct EndpointScanner {
@@ -385,23 +597,27 @@ impl EndpointScanner {
         Ok(())
     }
 
-    /// Build the bounded probe plan: explicit configured/cached endpoints
-    /// first (they are the best-known servers), then an interleaved walk of
-    /// the selected CIDR prefixes. Small prefixes are enumerated (network and
-    /// broadcast skipped), large ones are sampled. Every (address, port) pair
-    /// appears once.
-    fn build_plan(&self, prefixes: &[Prefix]) -> Vec<ScanTask> {
-        let mut out = Vec::with_capacity(self.targets.max_probes.min(4096));
+    /// Build a lazy probe plan: explicit configured/cached endpoints first
+    /// (they are the best-known servers), then an interleaved walk of the
+    /// selected CIDR prefixes. The plan materializes only one IP per prefix
+    /// per round; `get(i)` derives the address and port, so a full AS13335
+    /// sweep does not allocate millions of `(ip, port)` strings up front.
+    fn build_plan(&self, prefixes: &[Prefix]) -> ScanPlan {
+        let mut explicit = Vec::new();
         let mut seen_endpoints = HashSet::new();
-        let mut seen_ips = HashSet::new();
 
         let cached = self
             .endpoints
             .lock()
             .map(|eps| eps.iter().map(|e| e.addr.clone()).collect::<Vec<_>>())
             .unwrap_or_default();
+        let cap = if self.targets.max_probes == 0 {
+            usize::MAX
+        } else {
+            self.targets.max_probes
+        };
         for addr in self.configured.iter().chain(cached.iter()) {
-            if out.len() >= self.targets.max_probes {
+            if explicit.len() >= cap {
                 break;
             }
             let addr = addr.trim();
@@ -411,73 +627,19 @@ impl EndpointScanner {
             let Some(ip) = split_endpoint(addr) else {
                 continue;
             };
-            out.push(ScanTask {
+            explicit.push(ScanTask {
                 endpoint: addr.to_string(),
                 ip,
             });
         }
 
-        if self.targets.ports.is_empty() || out.len() >= self.targets.max_probes {
-            return out;
-        }
-
-        // One address per prefix per round, then all ports for it, so the
-        // scan spreads across the ranges instead of exhausting one prefix.
-        let mut cursors: Vec<u64> = vec![0; prefixes.len()];
-        let mut done = vec![false; prefixes.len()];
-        let mut rng = rand::thread_rng();
-        let mut rounds_without_progress = 0usize;
-        loop {
-            if out.len() >= self.targets.max_probes || rounds_without_progress > 64 {
-                break;
-            }
-            let mut progressed = false;
-            for (index, prefix) in prefixes.iter().enumerate() {
-                if done[index] {
-                    continue;
-                }
-                if out.len() >= self.targets.max_probes {
-                    break;
-                }
-                let ip = if let Some(total) = prefix.enumerable_len() {
-                    let usable_start = if total > 2 { 1 } else { 0 };
-                    let usable_end = if total > 2 { total - 1 } else { total };
-                    let cursor = cursors[index];
-                    if cursor + usable_start >= usable_end {
-                        done[index] = true;
-                        continue;
-                    }
-                    cursors[index] += 1;
-                    prefix.nth(usable_start + cursor)
-                } else {
-                    // Large prefix: sample, tolerating collisions.
-                    let Some(ip) = sample_unique(prefix, &seen_ips, &mut rng) else {
-                        done[index] = true;
-                        continue;
-                    };
-                    ip
-                };
-                if !seen_ips.insert(ip) {
-                    continue;
-                }
-                for port in &self.targets.ports {
-                    if out.len() >= self.targets.max_probes {
-                        break;
-                    }
-                    let endpoint = format_endpoint(ip, *port);
-                    if seen_endpoints.insert(endpoint.clone()) {
-                        out.push(ScanTask { endpoint, ip });
-                    }
-                }
-                progressed = true;
-            }
-            if !progressed {
-                rounds_without_progress += 1;
-            } else {
-                rounds_without_progress = 0;
-            }
-        }
-        out
+        let explicit_len = explicit.len();
+        ScanPlan::new(
+            explicit,
+            prefixes,
+            &self.targets.ports,
+            cap.saturating_sub(explicit_len.min(cap)),
+        )
     }
 
     fn merge_found(&self, found: Vec<ServerEndpoint>) -> Result<Vec<ServerEndpoint>, String> {
@@ -694,16 +856,6 @@ fn format_endpoint(ip: IpAddr, port: u16) -> String {
     }
 }
 
-fn sample_unique(prefix: &Prefix, seen: &HashSet<IpAddr>, rng: &mut impl Rng) -> Option<IpAddr> {
-    for _ in 0..16 {
-        let ip = prefix.sample(rng);
-        if !seen.contains(&ip) {
-            return Some(ip);
-        }
-    }
-    None
-}
-
 fn sort_endpoints(mut endpoints: Vec<ServerEndpoint>) -> Vec<ServerEndpoint> {
     endpoints.sort_by(|a, b| {
         a.dead
@@ -893,6 +1045,10 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn root_path(root: &std::path::Path, name: &str) -> PathBuf {
+        root.join(name)
     }
 
     fn scanner_with(
@@ -1163,6 +1319,62 @@ mod tests {
     }
 
     #[test]
+    fn lazy_plan_covers_the_whole_focused_and_deep_sets() {
+        let root = scratch("plan-coverage");
+        let (scanner, root) = {
+            let scanner = EndpointScanner::new(
+                root_path(&root, "endpoints.json"),
+                root_path(&root, "selected.txt"),
+                Vec::new(),
+                800,
+                Arc::new(|_, _| Err("unreachable".into())),
+            );
+            (scanner, root)
+        };
+        let focused = scanner.build_plan(&scanner.targets.for_mode(true, false));
+        assert_eq!(
+            focused.len(),
+            14 * 254 * 58,
+            "every focused /24 host x every Go scan port"
+        );
+        let first = focused.get(0).unwrap();
+        assert_eq!(first.endpoint, "162.159.192.1:443");
+        let deep = scanner.build_plan(&scanner.targets.for_mode(true, true));
+        assert_eq!(
+            deep.len(),
+            216 * 254 * 58,
+            "deep sweep spans the whole 216-prefix /24 set"
+        );
+        for index in [0usize, 1, deep.len() / 2, deep.len() - 1] {
+            let task = deep.get(index).expect("task");
+            let (host, _) = task.endpoint.rsplit_once(':').unwrap();
+            let ip: IpAddr = host.trim_matches(['[', ']']).parse().unwrap();
+            assert!(matches!(ip, IpAddr::V4(_)));
+            let last = match ip {
+                IpAddr::V4(ip) => u32::from(ip) & 0xff,
+                IpAddr::V6(_) => unreachable!(),
+            };
+            assert!(
+                last != 0 && last != 255,
+                "network/broadcast probed: {task:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn explicit_probe_cap_truncates_without_materializing_past_it() {
+        let probe: ProbeFn = Arc::new(|_, _| Ok(ProbeReply::rtt(10)));
+        let (scanner, root) =
+            scanner_with("cap", &["192.0.2.0/24"], &[], &[2408, 443], 2, 7, probe);
+        let plan = scanner.build_plan(&scanner.targets.for_mode(true, false));
+        assert_eq!(plan.len(), 7);
+        assert!(plan.get(6).is_some());
+        assert!(plan.get(7).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn default_targets_match_go_prefixes_and_ports() {
         let targets = ScanTargets::default();
         assert_eq!(targets.v4.len(), 14);
@@ -1171,10 +1383,16 @@ mod tests {
         assert_eq!(targets.ports[0], 443);
         assert_eq!(targets.ports[34], 2408);
         let deep = targets.for_mode(true, true);
-        assert_eq!(deep.len(), 18);
+        // Go deep = focused prefixes + the four deep ranges expanded to /24:
+        // 208 /24 in the deep ranges; the 8 focused 162.159.19x /24s sit
+        // outside 162.159.0.0/18, so the union is 216.
+        assert_eq!(deep.len(), 216, "Go deep ranges expand to 216 /24s");
         assert!(deep
             .iter()
             .any(|p| p.contains("104.16.0.1".parse().unwrap())));
+        assert!(deep
+            .iter()
+            .all(|p| matches!(p, Prefix::V4 { bits: 24, .. })));
         assert_eq!(targets.for_mode(false, true).len(), 4);
     }
 }

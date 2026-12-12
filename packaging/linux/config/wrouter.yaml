@@ -1,0 +1,30 @@
+# wrouter production template. Installed as ~/.config/rust-router/wrouter.yaml
+# only when no such file exists. The bearer token and proxy credentials come
+# from router.env (WROUTER_TOKEN), never from this file.
+api:
+  host: 127.0.0.1
+  port: 8787
+  allow_lan: false
+
+# warp = real WARP lanes. @ACCOUNTS_DIR@ is substituted by install.sh; point it
+# at a copy of the Go identity directory. Keep pool.enabled: false until the
+# directory contains accounts.
+driver: warp
+accounts_dir: "@ACCOUNTS_DIR@"
+
+pool:
+  enabled: false
+  size: 0
+  base_socks: 1080
+  base_http: 8118
+  rotation: sticky_destination
+  rotation_ttl_s: 600
+  health_interval_ms: 1000
+
+# The dataplane proxy listeners are owned by wrouter when enabled. Keep them
+# loopback-only; use auth_mode token for anything non-loopback.
+proxy:
+  enabled: false
+  http_listen: 127.0.0.1:8118
+  socks_listen: 127.0.0.1:1080
+  upstream: direct

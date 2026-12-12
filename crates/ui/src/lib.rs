@@ -24,7 +24,7 @@ pub mod tray;
 pub mod usage;
 pub mod widgets;
 
-pub use app::{render_headless, run_native, HeadlessReport, PanelApp};
+pub use app::{render_headless, render_headless_sized, run_native, HeadlessReport, PanelApp};
 pub use eframe::egui;
 pub use session::{ConnectionState, LiveMsg, RemoteSession};
 

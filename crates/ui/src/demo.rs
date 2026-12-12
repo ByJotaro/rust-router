@@ -603,6 +603,9 @@ impl UiApi for DemoApi {
                     ActionResult::err(format!("key {name} not found"))
                 }
             }
+            UiAction::ConfigGet => ActionResult::ok("config loaded").with_data(
+                serde_json::json!({ "config": st.snapshot.config_yaml, "path": "demo://config" }),
+            ),
             UiAction::SaveConfig { config } => {
                 if config.trim().is_empty() {
                     ActionResult::err("invalid config: empty")
@@ -901,6 +904,8 @@ impl UiApi for DemoApi {
                 st.snapshot.bypass.lanes.clear();
                 ActionResult::ok("bypass reset")
             }
+            UiAction::ProxyConnect { .. } => ActionResult::ok("proxy connect (demo)"),
+            UiAction::ProxyDisconnect => ActionResult::ok("proxy disconnect (demo)"),
             UiAction::ClearLogs { kind } => {
                 if kind == "request" {
                     st.snapshot.requests.clear();

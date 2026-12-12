@@ -182,16 +182,24 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         models.push("*".into());
     }
     let mut keys = decrypt_keys(name, &p.api_keys, warnings);
+    // Go `keyfeed.Merge`: the feed's second column binds a key to its own
+    // egress by SHA-256 hash, the same identity `key_proxies` uses.
+    let mut key_proxies = p.key_proxies.clone();
     match load_keys_file(&p.keys_file) {
         Ok(extra) => {
             for (key, proxy) in extra {
+                if let Some(proxy) = proxy {
+                    if valid_key_proxy(&proxy) {
+                        key_proxies
+                            .insert(rr_control::hash_secret(&key).as_str().to_string(), proxy);
+                    } else {
+                        warnings.push(format!(
+                            "provider {name}: keys_file proxy {proxy:?} is not an http(s)/socks5 URL; the key still loads without it"
+                        ));
+                    }
+                }
                 if !keys.contains(&key) {
                     keys.push(key);
-                }
-                if proxy.is_some() {
-                    warnings.push(format!(
-                        "provider {name}: keys_file proxy column is not applied; the key still loads"
-                    ));
                 }
             }
         }
@@ -200,11 +208,6 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
             p.keys_file
         )),
     }
-    if !p.key_proxies.is_empty() {
-        warnings.push(format!(
-            "provider {name}: key_proxies is not applied by the Rust runtime"
-        ));
-    }
     ProviderConfig {
         name: name.to_string(),
         base_url: p.base_url.clone(),
@@ -212,7 +215,7 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         api_keys: keys,
         model_map: p.model_map.clone(),
         fallbacks: p.fallback.clone(),
-        key_proxies: p.key_proxies.clone(),
+        key_proxies,
         transport: transport.to_string(),
         proxy,
         auth_mode: p.auth_mode.clone(),
@@ -275,6 +278,14 @@ fn load_keys_file(path: &str) -> Result<Vec<(String, Option<String>)>, String> {
     Ok(out)
 }
 
+/// Go `keyfeed.validProxy`: the feed only carries proxy URLs, never a bare
+/// host, so a malformed second column cannot silently become a CONNECT target.
+fn valid_key_proxy(proxy: &str) -> bool {
+    ["http://", "https://", "socks5://", "socks5h://"]
+        .iter()
+        .any(|scheme| proxy.starts_with(scheme))
+}
+
 fn is_gate_mode(mode: &str) -> bool {
     matches!(
         mode.trim().to_ascii_lowercase().as_str(),
@@ -335,7 +346,7 @@ keys:
     fn keys_file_appends_plaintext_keys() {
         let dir = tempfile::tempdir().unwrap();
         let feed = dir.path().join("keys.txt");
-        std::fs::write(&feed, "sk-one\nsk-two\t127.0.0.1:1080\n# comment\n").unwrap();
+        std::fs::write(&feed, "sk-one\nsk-two\thttp://127.0.0.1:1080\n# comment\n").unwrap();
         let yaml = format!(
             r#"
 providers:
@@ -352,10 +363,13 @@ providers:
         let out = convert(&go);
         let lane = &out.config.providers[0];
         assert_eq!(lane.api_keys, vec!["sk-base", "sk-one", "sk-two"]);
-        assert!(out
-            .warnings
-            .iter()
-            .any(|w| w.contains("keys_file proxy column")));
+        assert_eq!(
+            lane.key_proxies
+                .get(rr_control::hash_secret("sk-two").as_str())
+                .map(String::as_str),
+            Some("http://127.0.0.1:1080"),
+            "the feed's proxy column binds the key by hash"
+        );
     }
 
     #[test]

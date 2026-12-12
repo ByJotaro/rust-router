@@ -64,9 +64,22 @@ Every process gets its own `--data-root` under `.run/<name>/`; configs and SQLit
 - Shadow run on separate accounts/endpoints; 72 h through a UTC reset; chaos tests.
 - Linux: pathladder, TUN privileges, systemd, packaging; no copy of Windows-only code.
 
+Status 2026-12-12: the 72 h shadow plan is documented
+(`docs/RUNBOOK.md` 7.6) and the paired replay harness is executable, but the
+72 h run itself is **not executed**. Linux systemd user units, the installer,
+desktop/autostart entries and the TUN privilege notes are in
+`packaging/linux`; they are syntax-checked but not yet verified on a real
+systemd host. MASQUE/TUN dataplane modes remain deferred.
+
 ### Phase 6 - cutover (owner: main)
 - Runbook: stop/drain/start, autostart (HKCU/systemd), backup/restore, two rollback rehearsals.
 - Acceptance: no live regression, rollback tested, observability complete.
+
+Status 2026-12-12: one rollback rehearsal is executed on test ports (13/13,
+`port/reports/ROLLBACK-REHEARSAL.md`), including the Linux launcher's
+systemd/guard neutralization path in scripts. Two **live** rollback rehearsals
+and the live cutover are still pending a maintenance window and owner
+approval.
 
 ## 3. Ownership (one writer per path)
 

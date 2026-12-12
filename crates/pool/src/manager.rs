@@ -16,6 +16,7 @@ use rr_common::LaneState;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::child::{ChildSpec, ChildStatus, ChildSupervisor};
 use crate::driver::{LaneDriver, LaneRuntime, ProbeInfo};
 use crate::error::{PoolError, PoolErrorKind};
 use crate::lane::{http_url, BackendView, Lane, LaneSeed};
@@ -31,7 +32,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
     inner.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
@@ -126,6 +127,16 @@ pub struct PoolOptions {
     /// The driver owns identity selection (WARP accounts on disk); the
     /// manager must not fabricate `acct-NN` placeholders for its lanes.
     pub accounts_managed_by_driver: bool,
+    /// Optional provider process (mihomo fleet, static-lane endpoint) that
+    /// this daemon owns: single-instance, stderr-logged, restart-backoff and
+    /// killed with the daemon. `None` keeps the external-fleet model.
+    pub child: Option<ChildSpec>,
+    /// Upper bound on concurrently draining replacement lanes. A redraw of a
+    /// leased lane allocates a spare port; this caps the transient growth.
+    pub replacement_slots: usize,
+    /// How long a replaced lane stays reachable for active leases before its
+    /// runtime is retired (its own lease TTL is the hard ceiling).
+    pub replacement_drain_s: u64,
 }
 
 impl Default for PoolOptions {
@@ -146,6 +157,9 @@ impl Default for PoolOptions {
             restore_attempts: 12,
             restore_delay_ms: 3_000,
             accounts_managed_by_driver: false,
+            child: None,
+            replacement_slots: 8,
+            replacement_drain_s: 120,
         }
     }
 }
@@ -243,6 +257,12 @@ pub struct PoolStatus {
 pub struct BackendStat {
     pub id: String,
     pub state: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,6 +294,8 @@ pub struct PoolStats {
     pub state: String,
     pub size: usize,
     pub total: usize,
+    /// Serving lanes available to new leases (`!draining && !retired`).
+    pub serving: usize,
     pub up: usize,
     pub starting: usize,
     pub down: usize,
@@ -300,6 +322,8 @@ pub struct PoolStats {
     pub backends: Vec<BackendStat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -307,6 +331,7 @@ pub struct PoolStats {
 pub struct PoolHealth {
     pub enabled: bool,
     pub total: usize,
+    /// Lanes that can accept new leases. Draining/retired lanes excluded.
     pub up: usize,
     pub healthy: bool,
     pub rotation: String,
@@ -339,6 +364,12 @@ pub struct AcquireResult {
 pub struct RedrawResult {
     pub slot: usize,
     pub id: String,
+    /// The redraw allocated a replacement lane on a fresh port and left the
+    /// old lane draining its active leases (`replaced_id`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replacement: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub replaced_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub http_addr: String,
     pub state: String,
@@ -411,6 +442,14 @@ pub struct PoolManager {
     /// Shared `<data-root>/state.json` when the daemon runs this pool live.
     /// Tests and library callers leave it `None`, so nothing is written.
     state_path: Option<PathBuf>,
+    /// Single supervised provider process, when configured.
+    child: Mutex<ChildSlot>,
+}
+
+#[derive(Default)]
+struct ChildSlot {
+    supervisor: Option<Arc<ChildSupervisor>>,
+    error: Option<String>,
 }
 
 /// Operator overrides persisted in `state.json` under [`POOL_STATE_KEY`].
@@ -422,6 +461,16 @@ struct PersistedPoolOptions {
     size: Option<usize>,
     #[serde(default)]
     rotation: Option<String>,
+}
+
+impl Drop for PoolManager {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(supervisor) = slot.supervisor.take() {
+                supervisor.stop();
+            }
+        }
+    }
 }
 
 impl PoolManager {
@@ -540,6 +589,7 @@ impl PoolManager {
             rotate_busy: AtomicBool::new(false),
             self_ref: std::sync::OnceLock::new(),
             state_path,
+            child: Mutex::new(ChildSlot::default()),
         });
         let _ = manager.self_ref.set(Arc::downgrade(&manager));
         manager
@@ -552,6 +602,7 @@ impl PoolManager {
     /// Start every configured lane with bounded parallelism. Idempotent while
     /// the pool is already running (returns the lane count without respawning).
     pub fn start(&self) -> usize {
+        self.ensure_child_started();
         let runtimes = {
             let mut inner = lock(&self.inner);
             if !inner.enabled || inner.started {
@@ -626,7 +677,65 @@ impl PoolManager {
     }
 
     pub fn lane_count(&self) -> usize {
-        lock(&self.inner).lanes.len()
+        lock(&self.inner)
+            .lanes
+            .iter()
+            .filter(|lane| !lane.retired)
+            .count()
+    }
+
+    fn ensure_child_started(&self) {
+        let spec = lock(&self.inner).options.child.clone();
+        let Some(spec) = spec else { return };
+        let mut slot = lock(&self.child);
+        if slot.supervisor.is_some() {
+            return;
+        }
+        let base = self
+            .state_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match ChildSupervisor::start(spec.clone(), &base) {
+            Ok(supervisor) => {
+                tracing::info!(
+                    child = %spec.name,
+                    pid = supervisor.status().pid.unwrap_or(0),
+                    "supervised child started"
+                );
+                slot.error = None;
+                slot.supervisor = Some(Arc::new(supervisor));
+            }
+            Err(err) => {
+                tracing::error!(child = %spec.name, error = %err, "supervised child start failed");
+                slot.error = Some(err);
+            }
+        }
+    }
+
+    fn stop_child(&self) {
+        let supervisor = lock(&self.child).supervisor.take();
+        if let Some(supervisor) = supervisor {
+            supervisor.stop();
+        }
+    }
+
+    fn child_status(&self) -> Option<ChildStatus> {
+        let spec = lock(&self.inner).options.child.clone();
+        let slot = lock(&self.child);
+        if let Some(supervisor) = slot.supervisor.as_ref() {
+            let mut status = supervisor.status();
+            if let Some(err) = slot.error.as_ref() {
+                status.last_error = Some(err.clone());
+            }
+            return Some(status);
+        }
+        let spec = spec?;
+        if !spec.is_configured() {
+            return None;
+        }
+        Some(ChildStatus::stopped(&spec, slot.error.clone()))
     }
 
     pub fn lane(&self, id: &str) -> Option<rr_common::Lane> {
@@ -645,13 +754,14 @@ impl PoolManager {
             enabled: inner.enabled,
             state: state_locked(&inner),
             size: status_size_locked(&inner),
-            up: inner
+            up: inner.lanes.iter().filter(|lane| lane.serving()).count(),
+            unique_groups: unique_groups_locked(&inner),
+            lanes: inner
                 .lanes
                 .iter()
-                .filter(|l| l.state == LaneState::Up)
-                .count(),
-            unique_groups: unique_groups_locked(&inner),
-            lanes: inner.lanes.iter().map(Lane::to_dto).collect(),
+                .filter(|lane| !lane.retired)
+                .map(Lane::to_dto)
+                .collect(),
         }
     }
 
@@ -662,6 +772,7 @@ impl PoolManager {
         inner
             .lanes
             .iter()
+            .filter(|lane| !lane.retired)
             .map(crate::lane::LaneDetail::from_lane)
             .collect()
     }
@@ -697,7 +808,7 @@ impl PoolManager {
         inner
             .lanes
             .iter()
-            .find(|lane| lane.state == LaneState::Up && lane.public_ip.is_some())
+            .find(|lane| lane.serving() && lane.public_ip.is_some())
             .map(crate::lane::LaneDetail::from_lane)
     }
 
@@ -706,7 +817,7 @@ impl PoolManager {
         lock(&self.inner)
             .lanes
             .iter()
-            .any(|lane| lane.managed && lane.state == LaneState::Up)
+            .any(|lane| lane.managed && lane.serving())
     }
 
     /// v1 `GET /api/v1/pool` shape (Go `pool.Backend` fields).
@@ -721,6 +832,9 @@ impl PoolManager {
         let shared = anycast_set_locked(&inner);
         let mut backends = Vec::with_capacity(inner.lanes.len());
         for lane in &inner.lanes {
+            if lane.retired {
+                continue;
+            }
             let ip = lane.public_ip.as_deref().filter(|ip| !ip.is_empty());
             backends.push(BackendView::from_lane(
                 lane,
@@ -737,14 +851,22 @@ impl PoolManager {
 
     pub fn stats(&self) -> PoolStats {
         let driver_spares = self.driver.spare_accounts();
+        let child = self.child_status();
         let inner = lock(&self.inner);
         let now = now_ms();
         let mut up = 0usize;
+        let mut serving = 0usize;
         let mut starting = 0usize;
         let mut down = 0usize;
         let mut uniq = HashSet::new();
         let mut shared_counts: HashMap<String, usize> = HashMap::new();
         for lane in &inner.lanes {
+            if lane.retired {
+                continue;
+            }
+            if lane.serving() {
+                serving += 1;
+            }
             if lane.state == LaneState::Up {
                 up += 1;
                 if let Some(ip) = lane.public_ip.as_deref().filter(|ip| !ip.is_empty()) {
@@ -757,13 +879,22 @@ impl PoolManager {
                 down += 1;
             }
         }
-        let anycast = shared_counts.values().filter(|&&n| n > 1).count();
+        // Go counts distinct egress IPs that are shared by two or more healthy
+        // lanes, not the number of shared groups: two addresses inside one
+        // /48 are two anycast egresses.
+        let anycast = shared_counts
+            .iter()
+            .filter(|(_, count)| **count > 1)
+            .map(|(ip, _)| ip.clone())
+            .collect::<HashSet<_>>()
+            .len();
         let started_at = inner.started_at_ms.map(|ms| ms / 1000);
         let uptime_s = inner.started_at_ms.map(|ms| ((now - ms).max(0)) / 1000);
         let spares = driver_spares.unwrap_or_else(|| {
             let bound: HashSet<&str> = inner
                 .lanes
                 .iter()
+                .filter(|lane| !lane.retired)
                 .filter_map(|lane| lane.account.as_deref())
                 .collect();
             inner
@@ -776,7 +907,8 @@ impl PoolManager {
             enabled: inner.enabled,
             state: state_locked(&inner),
             size: status_size_locked(&inner),
-            total: inner.lanes.len(),
+            total: inner.lanes.iter().filter(|lane| !lane.retired).count(),
+            serving,
             up,
             starting,
             down,
@@ -797,9 +929,13 @@ impl PoolManager {
             backends: inner
                 .lanes
                 .iter()
+                .filter(|lane| !lane.retired)
                 .map(|lane| BackendStat {
                     id: lane.id.clone(),
                     state: lane.v1_state().to_string(),
+                    managed: lane.managed,
+                    draining: lane.draining,
+                    replacement_of: lane.replacement_of.clone(),
                     public_ip: lane.public_ip.clone(),
                     country: lane.country.clone(),
                     socks_addr: lane.socks.clone(),
@@ -817,16 +953,13 @@ impl PoolManager {
                 })
                 .collect(),
             api: inner.options.api_url.clone(),
+            child,
         }
     }
 
     pub fn health(&self) -> PoolHealth {
         let inner = lock(&self.inner);
-        let up = inner
-            .lanes
-            .iter()
-            .filter(|l| l.state == LaneState::Up)
-            .count();
+        let up = inner.lanes.iter().filter(|lane| lane.serving()).count();
         let rotation = if inner.options.rotation.is_empty() {
             DEFAULT_ROTATION.to_string()
         } else {
@@ -839,7 +972,7 @@ impl PoolManager {
         };
         PoolHealth {
             enabled: inner.enabled,
-            total: inner.lanes.len(),
+            total: inner.lanes.iter().filter(|lane| !lane.retired).count(),
             up,
             healthy: inner.enabled && up > 0,
             rotation,
@@ -927,7 +1060,11 @@ impl PoolManager {
         if !inner.enabled {
             return Err(PoolError::disabled());
         }
-        if inner.lanes.iter().any(|lane| lane.id == lease_id) {
+        if inner
+            .lanes
+            .iter()
+            .any(|lane| lane.id == lease_id && !lane.retired)
+        {
             inner.release_total += 1;
             Ok(())
         } else {
@@ -1160,6 +1297,12 @@ impl PoolManager {
             }
             for idx in 0..inner.lanes.len() {
                 let lane = &mut inner.lanes[idx];
+                if lane.retired || lane.draining {
+                    // A replaced lane serves only its existing leases; it is
+                    // never restarted, probed or picked. `reap_draining`
+                    // retires it when the last lease is gone.
+                    continue;
+                }
                 match lane.state {
                     LaneState::Cooldown
                         if lane.cooldown_until_ms.map(|at| now >= at).unwrap_or(true) =>
@@ -1219,6 +1362,60 @@ impl PoolManager {
             });
         }
         self.prune_duplicate_groups();
+        self.reap_draining(now);
+    }
+
+    /// Retire replaced lanes whose drain window elapsed and whose active
+    /// leases are gone. The lease TTL bounds the wait even if a client never
+    /// calls release.
+    fn reap_draining(&self, now: i64) {
+        let mut retire: Vec<(usize, LaneRuntime)> = Vec::new();
+        {
+            let inner = lock(&self.inner);
+            if !inner.enabled {
+                return;
+            }
+            for (idx, lane) in inner.lanes.iter().enumerate() {
+                if !lane.draining || lane.retired {
+                    continue;
+                }
+                let deadline = lane.drain_deadline_ms.unwrap_or(now);
+                if deadline > now {
+                    continue;
+                }
+                if live_lease_count_locked(&inner, &lane.id, now) > 0 {
+                    continue;
+                }
+                retire.push((idx, runtime_of(lane)));
+            }
+        }
+        for (idx, runtime) in retire {
+            self.driver.stop(&runtime);
+            let mut inner = lock(&self.inner);
+            let epoch = inner.epoch;
+            let retired_id = if let Some(lane) = inner.lanes.get_mut(idx) {
+                if lane.id == runtime.id && lane.draining {
+                    lane.state = LaneState::Dead;
+                    lane.draining = false;
+                    lane.retired = true;
+                    lane.last_error = Some("draining lane retired".to_string());
+                    Some(lane.id.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(id) = retired_id {
+                emit_locked(
+                    &mut inner,
+                    "pool.replaced_lane_retired",
+                    epoch,
+                    now,
+                    Some(json!({"id": id, "slot": idx})),
+                );
+            }
+        }
     }
 
     /// Mark a lane for a controlled restart and return the old/new runtimes.
@@ -1410,7 +1607,7 @@ impl PoolManager {
             let mut inner = lock(&self.inner);
             let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
             for (idx, lane) in inner.lanes.iter().enumerate() {
-                if lane.state != LaneState::Up || !lane.managed {
+                if lane.state != LaneState::Up || !lane.managed || lane.draining || lane.retired {
                     continue;
                 }
                 if let Some(group) = lane.group64.as_deref().filter(|group| !group.is_empty()) {
@@ -1504,7 +1701,7 @@ impl PoolManager {
     pub fn redraw(&self, selector: RedrawSelector) -> Result<RedrawResult, PoolError> {
         let _guard = self.begin_rotate()?;
         let now = now_ms();
-        let slot = {
+        let (slot, lease_holders) = {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return Err(PoolError::disabled());
@@ -1525,17 +1722,39 @@ impl PoolManager {
                     format!("slot {slot} out of range (size {})", inner.lanes.len()),
                 ));
             }
-            if !inner.lanes[slot].managed {
+            let old = &inner.lanes[slot];
+            if !old.managed {
                 return Err(PoolError::new(
                     PoolErrorKind::StaticLane,
-                    format!("slot {slot} is a static backend (no worker to redraw)"),
+                    format!(
+                        "slot {slot} is a static backend (externally rotated by the fleet; no worker to redraw)"
+                    ),
                 ));
             }
+            if old.retired {
+                return Err(PoolError::new(
+                    PoolErrorKind::NotFound,
+                    format!("slot {slot} is retired; redraw its replacement"),
+                ));
+            }
+            if old.draining {
+                return Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    format!(
+                        "slot {slot} is draining after replacement; redraw the replacement {}",
+                        old.replacement_of.clone().unwrap_or_default()
+                    ),
+                ));
+            }
+            let leases = live_lease_count_locked(&inner, &old.id, now);
             inner.epoch += 1;
             inner.last_rotate_at_ms = Some(now);
             inner.restarts = inner.restarts.saturating_add(1);
-            slot
+            (slot, leases)
         };
+        if lease_holders > 0 {
+            return self.redraw_with_replacement(slot, now);
+        }
         let Some(plan) = self.prepare_restart(slot, false, true) else {
             return Err(PoolError::new(
                 PoolErrorKind::NotFound,
@@ -1550,6 +1769,8 @@ impl PoolManager {
         let result = RedrawResult {
             slot: lane.slot,
             id: lane.id.clone(),
+            replacement: false,
+            replaced_id: String::new(),
             http_addr: lane.proxy.trim_start_matches("http://").to_string(),
             state: lane.v1_state().to_string(),
             public_ip: lane.public_ip.clone().unwrap_or_default(),
@@ -1564,6 +1785,201 @@ impl PoolManager {
             "pool redraw one"
         );
         Ok(result)
+    }
+
+    /// Redraw a lane that still has live v2 leases. The Go recovery keeps the
+    /// old lane draining on its port and starts a replacement on a new port
+    /// (`ai-router transport_cli.go:3865-3965` pendingRedraw/spawnWideLane), so
+    /// serving capacity never drops before the replacement is verified. This
+    /// is the managed-lane equivalent: allocate a spare slot+port pair, start
+    /// and verify it, and only then mark the old lane draining. A failed
+    /// replacement leaves the old lane untouched.
+    fn redraw_with_replacement(
+        &self,
+        old_slot: usize,
+        now: i64,
+    ) -> Result<RedrawResult, PoolError> {
+        let (old_id, old_proxy, new_slot, runtime) = {
+            let mut inner = lock(&self.inner);
+            let old_id = inner.lanes[old_slot].id.clone();
+            let old_proxy = inner.lanes[old_slot].proxy.clone();
+            if inner.options.template.is_none() {
+                return Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    format!(
+                        "lane {old_id} has live leases but this pool has no port template for a replacement"
+                    ),
+                ));
+            }
+            let draining = inner
+                .lanes
+                .iter()
+                .filter(|lane| lane.draining && !lane.retired)
+                .count();
+            if draining >= inner.options.replacement_slots.max(1) {
+                self.emit_busy_locked(
+                    &mut inner,
+                    "pool.replacement_refused",
+                    now,
+                    json!({"reason": "replacement slots exhausted", "lane": old_id}),
+                );
+                return Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    format!(
+                        "replacement slots exhausted ({draining}/{}); release a drained lane lease first",
+                        inner.options.replacement_slots
+                    ),
+                ));
+            }
+            let (slot, seed) = allocate_replacement_locked(&inner, now)?;
+            let mut lane = Lane::new(slot, seed);
+            lane.generation = 1;
+            lane.state = LaneState::Starting;
+            lane.replacement_of = Some(old_id.clone());
+            let runtime = runtime_of(&lane);
+            if slot < inner.lanes.len() {
+                if !inner.lanes[slot].retired {
+                    return Err(PoolError::new(
+                        PoolErrorKind::Busy,
+                        format!("replacement slot {slot} is not free"),
+                    ));
+                }
+                inner.lanes[slot] = lane;
+            } else {
+                // The allocator may skip a port pair that another process
+                // holds. Keep the `slot == index` invariant with retired
+                // placeholders, then append the real replacement.
+                while inner.lanes.len() < slot {
+                    let placeholder_slot = inner.lanes.len();
+                    let placeholder = template_seed_for_lane(&inner, placeholder_slot);
+                    let mut tombstone = Lane::new(placeholder_slot, placeholder);
+                    tombstone.state = LaneState::Dead;
+                    tombstone.retired = true;
+                    tombstone.last_error = Some("reserved replacement slot".to_string());
+                    inner.lanes.push(tombstone);
+                }
+                if slot != inner.lanes.len() {
+                    return Err(PoolError::new(
+                        PoolErrorKind::Busy,
+                        "replacement slot allocator produced a gap",
+                    ));
+                }
+                inner.lanes.push(lane);
+            }
+            let epoch = inner.epoch;
+            emit_locked(
+                &mut inner,
+                "pool.replacement_starting",
+                epoch,
+                now,
+                Some(json!({"slot": slot, "replaces": old_id, "old_slot": old_slot})),
+            );
+            (old_id, old_proxy, slot, runtime)
+        };
+        match self.driver.start(&runtime) {
+            Ok(info) => {
+                self.apply_ok(&runtime, info);
+                let now = now_ms();
+                let mut inner = lock(&self.inner);
+                let new_lane = inner.lanes.get(new_slot).ok_or_else(|| {
+                    PoolError::new(PoolErrorKind::NotFound, "replacement lane vanished")
+                })?;
+                if new_lane.state != LaneState::Up {
+                    let err = new_lane
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "replacement did not become serving".to_string());
+                    if let Some(candidate) = inner.lanes.get_mut(new_slot) {
+                        candidate.draining = false;
+                        candidate.retired = true;
+                    }
+                    self.emit_busy_locked(
+                        &mut inner,
+                        "pool.replacement_failed",
+                        now,
+                        json!({"old_id": old_id, "new_slot": new_slot, "error": err}),
+                    );
+                    return Err(PoolError::new(
+                        PoolErrorKind::Busy,
+                        format!(
+                            "replacement did not become serving: {err}; lane {old_id} is still serving its leases"
+                        ),
+                    ));
+                }
+                let result = RedrawResult {
+                    slot: new_lane.slot,
+                    id: new_lane.id.clone(),
+                    replacement: true,
+                    replaced_id: old_id.clone(),
+                    http_addr: new_lane.proxy.trim_start_matches("http://").to_string(),
+                    state: new_lane.v1_state().to_string(),
+                    public_ip: new_lane.public_ip.clone().unwrap_or_default(),
+                    rolled_back: false,
+                    error: None,
+                };
+                let deadline = now + (inner.options.replacement_drain_s as i64) * 1000;
+                if let Some(old) = inner.lanes.get_mut(old_slot) {
+                    if old.id == old_id {
+                        old.draining = true;
+                        old.drain_deadline_ms = Some(deadline);
+                        old.last_error = Some(format!(
+                            "draining for active leases; replacement {} on port {}",
+                            result.id, result.http_addr
+                        ));
+                    }
+                }
+                let epoch = inner.epoch;
+                emit_locked(
+                    &mut inner,
+                    "pool.replaced",
+                    epoch,
+                    now,
+                    Some(json!({
+                        "old_id": old_id,
+                        "old_slot": old_slot,
+                        "old_proxy": old_proxy,
+                        "new_id": result.id,
+                        "new_slot": new_slot,
+                        "drain_deadline_ms": deadline,
+                    })),
+                );
+                tracing::info!(
+                    old = %old_id,
+                    new = %result.id,
+                    slot = result.slot,
+                    "pool redraw replacement started; old lane draining"
+                );
+                Ok(result)
+            }
+            Err(err) => {
+                let mut inner = lock(&self.inner);
+                if let Some(candidate) = inner.lanes.get_mut(new_slot) {
+                    if candidate.id == runtime.id {
+                        candidate.state = LaneState::Dead;
+                        candidate.draining = false;
+                        candidate.retired = true;
+                        candidate.errors = candidate.errors.saturating_add(1);
+                        candidate.last_error = Some(format!("replacement start failed: {err}"));
+                    }
+                }
+                self.emit_busy_locked(
+                    &mut inner,
+                    "pool.replacement_failed",
+                    now,
+                    json!({"old_id": old_id, "new_slot": new_slot, "error": err}),
+                );
+                Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    format!(
+                        "replacement start failed: {err}; lane {old_id} is still serving its leases"
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn emit_busy_locked(&self, inner: &mut Inner, kind: &str, now: i64, data: Value) {
+        emit_locked(inner, kind, inner.epoch, now, Some(data));
     }
 
     /// Re-handshake every serving managed lane on its current account and
@@ -1714,6 +2130,7 @@ impl PoolManager {
                 inner.lanes.iter().map(runtime_of).collect::<Vec<_>>()
             };
             self.persist_pool_state();
+            self.ensure_child_started();
             let count = runtimes.len();
             self.spawn_lanes(runtimes, true);
             Ok(count)
@@ -1731,6 +2148,7 @@ impl PoolManager {
                 lanes.iter().map(runtime_of).collect::<Vec<_>>()
             };
             self.persist_pool_state();
+            self.stop_child();
             self.spawn_lanes(runtimes, false);
             Ok(0)
         }
@@ -1761,7 +2179,11 @@ impl PoolManager {
             if !inner.enabled {
                 inner.options.size = size;
             } else {
-                let managed_before = inner.lanes.iter().filter(|lane| lane.managed).count();
+                let managed_before = inner
+                    .lanes
+                    .iter()
+                    .filter(|lane| lane.managed && !lane.retired && lane.replacement_of.is_none())
+                    .count();
                 if size < managed_before {
                     // Remove managed lanes from the tail; static fronts are not
                     // part of `size` and stay untouched.
@@ -1769,7 +2191,10 @@ impl PoolManager {
                     let mut i = inner.lanes.len();
                     while i > 0 && removed < managed_before - size {
                         i -= 1;
-                        if inner.lanes[i].managed {
+                        if inner.lanes[i].managed
+                            && !inner.lanes[i].retired
+                            && inner.lanes[i].replacement_of.is_none()
+                        {
                             let lane = inner.lanes.remove(i);
                             to_stop.push(runtime_of(&lane));
                             removed += 1;
@@ -2209,8 +2634,9 @@ fn strip_front_scheme(addr: &str) -> &str {
 }
 
 fn status_size_locked(inner: &Inner) -> usize {
-    if !inner.lanes.is_empty() {
-        inner.lanes.len()
+    let active = inner.lanes.iter().filter(|lane| !lane.retired).count();
+    if active > 0 {
+        active
     } else if inner.options.size > 0 {
         inner.options.size
     } else {
@@ -2293,7 +2719,7 @@ fn best_candidate(lanes: &[Lane], rr: usize, seen: &HashSet<String>) -> Option<(
     for offset in 0..n {
         let idx = (rr + offset) % n;
         let lane = &lanes[idx];
-        if !lane.is_available() {
+        if !lane.is_available() || lane.draining || lane.retired {
             continue;
         }
         if best_any
@@ -2362,13 +2788,90 @@ fn is_anycast_locked(inner: &Inner, ip: Option<&str>) -> bool {
 fn unique_groups_locked(inner: &Inner) -> usize {
     let mut groups = BTreeSet::new();
     for lane in &inner.lanes {
-        if lane.state == LaneState::Up {
+        if lane.state == LaneState::Up && !lane.draining && !lane.retired {
             if let Some(group) = &lane.group64 {
                 groups.insert(group.clone());
             }
         }
     }
     groups.len()
+}
+
+/// Choose a spare slot for a replacement lane. Retired tombstones are reused
+/// first; otherwise a new slot is appended. The candidate's two listener
+/// ports must be free. The pool may transiently exceed the configured size by
+/// `replacement_slots`, never more.
+fn template_seed_for_lane(inner: &Inner, slot: usize) -> LaneSeed {
+    inner
+        .options
+        .template
+        .as_ref()
+        .map(|template| template.seed(slot))
+        .unwrap_or_else(|| LaneSeed::managed(format!("reserved-{slot}"), "", ""))
+}
+
+fn allocate_replacement_locked(inner: &Inner, _now: i64) -> Result<(usize, LaneSeed), PoolError> {
+    let template = inner.options.template.as_ref().ok_or_else(|| {
+        PoolError::new(
+            PoolErrorKind::Busy,
+            "no lane template: cannot allocate a replacement port pair",
+        )
+    })?;
+    let limit = inner
+        .lanes
+        .len()
+        .saturating_add(inner.options.replacement_slots.max(1).saturating_sub(1));
+    let mut candidates: Vec<usize> = inner
+        .lanes
+        .iter()
+        .filter(|lane| lane.retired)
+        .map(|lane| lane.slot)
+        .collect();
+    candidates.extend(inner.lanes.len()..=limit.min(599));
+    for slot in candidates {
+        if slot >= 600 {
+            break;
+        }
+        let seed = template.seed(slot);
+        if listener_pair_free(&seed.socks, &seed.http) {
+            return Ok((slot, seed));
+        }
+    }
+    Err(PoolError::new(
+        PoolErrorKind::Busy,
+        "no free port pair for a replacement lane (replacement_slots bound reached)",
+    ))
+}
+
+fn listener_pair_free(socks: &str, http: &str) -> bool {
+    fn free(addr: &str) -> bool {
+        let addr = addr
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_start_matches("socks5://")
+            .trim_start_matches("socks://");
+        match addr.parse::<std::net::SocketAddr>() {
+            Ok(addr) => std::net::TcpListener::bind(addr).is_ok(),
+            Err(_) => false,
+        }
+    }
+    let socks_free = free(socks);
+    if !socks_free {
+        return false;
+    }
+    if socks == http {
+        return true;
+    }
+    free(http)
+}
+
+fn live_lease_count_locked(inner: &Inner, backend_id: &str, now: i64) -> usize {
+    inner
+        .leases
+        .values()
+        .filter(|lease| lease.backend_id == backend_id && now / 1000 < lease.expires_at)
+        .count()
 }
 
 fn sweep_expired_locked(inner: &mut Inner, now: i64) {
@@ -2863,6 +3366,157 @@ mod tests {
             )),
             "lane transitions are reported: {rotated_events:?}"
         );
+    }
+
+    #[test]
+    fn redraw_of_a_leased_lane_starts_a_replacement_before_the_old_one_drains() {
+        let manager = mock_manager(2);
+        let leases = manager
+            .acquire_leases(1, 60, Some("gate".into()), None)
+            .unwrap();
+        let old_id = leases[0].backend_id.clone();
+        let old_slot = leases[0].lease_id.clone();
+        let result = manager
+            .redraw(RedrawSelector {
+                id: Some(old_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(result.replacement, "{result:?}");
+        assert_eq!(result.replaced_id, old_id);
+        assert_ne!(result.id, old_id);
+        assert_eq!(result.state, "up");
+        {
+            let inner = lock(&manager.inner);
+            let old = inner.lanes.iter().find(|lane| lane.id == old_id).unwrap();
+            assert!(old.draining, "old lane must keep serving its lease");
+            assert_eq!(old.state, LaneState::Up);
+            let new = inner
+                .lanes
+                .iter()
+                .find(|lane| lane.id == result.id)
+                .unwrap();
+            assert_eq!(new.replacement_of.as_deref(), Some(old_id.as_str()));
+        }
+        let stats = manager.stats();
+        assert_eq!(stats.serving, 2, "{stats:?}");
+        assert_eq!(stats.up, 3, "draining lanes still report their real state");
+
+        // No new lease may land on the draining lane.
+        for _ in 0..8 {
+            let lease = manager.acquire().unwrap();
+            assert_ne!(lease.id, old_id, "draining lane was picked: {lease:?}");
+        }
+
+        manager.release_leases(&[old_slot]).unwrap();
+        // Expire the drain window without waiting the configured two minutes.
+        {
+            let mut inner = lock(&manager.inner);
+            for lane in &mut inner.lanes {
+                if lane.id == old_id {
+                    lane.drain_deadline_ms = Some(now_ms() - 1);
+                }
+            }
+        }
+        manager.health_tick();
+        let stats = manager.stats();
+        assert_eq!(stats.serving, 2, "{stats:?}");
+        assert_eq!(stats.total, 2, "the drained lane is retired: {stats:?}");
+        assert!(
+            manager
+                .snapshot()
+                .lanes
+                .iter()
+                .all(|lane| lane.id != old_id),
+            "retired lane left in the snapshot"
+        );
+    }
+
+    #[test]
+    fn replacement_slots_bound_returns_busy_not_a_silent_noop() {
+        let mut options = pool_options(2);
+        options.replacement_slots = 1;
+        let manager = PoolManager::new(options, Arc::new(MockDriver::new()));
+        manager.start();
+        let configured: Vec<String> = manager
+            .snapshot()
+            .lanes
+            .iter()
+            .map(|lane| lane.id.clone())
+            .collect();
+        let first = manager.acquire_leases(1, 60, None, None).unwrap();
+        let first_id = first[0].backend_id.clone();
+        let other_id = configured
+            .iter()
+            .find(|id| **id != first_id)
+            .cloned()
+            .unwrap();
+        manager
+            .redraw(RedrawSelector {
+                id: Some(first_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Lease the other configured lane, then ask for its redraw.
+        let mut second_id = String::new();
+        for _ in 0..24 {
+            let lease = manager.acquire_leases(1, 60, None, None).unwrap();
+            if lease[0].backend_id == other_id {
+                second_id = lease[0].backend_id.clone();
+                break;
+            }
+        }
+        assert!(!second_id.is_empty(), "no second lane acquired");
+        let err = manager
+            .redraw(RedrawSelector {
+                id: Some(second_id.clone()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, PoolErrorKind::Busy);
+        assert!(err.message.contains("replacement slots exhausted"), "{err}");
+        let inner = lock(&manager.inner);
+        let lane = inner
+            .lanes
+            .iter()
+            .find(|lane| lane.id == second_id)
+            .unwrap();
+        assert!(!lane.draining && !lane.retired);
+    }
+
+    #[test]
+    fn manager_owns_one_supervised_child_and_kills_it_on_stop() {
+        let dir = test_scratch("child-supervision");
+        let spec = crate::child::ChildSpec {
+            name: "mock-child".into(),
+            command: if cfg!(windows) { "cmd.exe" } else { "sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/Q".into(), "/C".into(), "ping -n 30 127.0.0.1 >nul".into()]
+            } else {
+                vec!["-c".into(), "sleep 30".into()]
+            },
+            restart_backoff_ms: 50,
+            max_backoff_ms: 100,
+            ..Default::default()
+        };
+        let mut options = pool_options(1);
+        options.child = Some(spec);
+        let manager = PoolManager::with_state_path(
+            options,
+            Arc::new(MockDriver::new()),
+            Some(dir.join("state.json")),
+        );
+        manager.start();
+        let status = manager.stats().child.expect("child status");
+        assert!(status.running, "{status:?}");
+        let pid = status.pid.expect("child pid");
+        manager.set_enabled(false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::child::process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!crate::child::process_alive(pid), "child {pid} orphaned");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

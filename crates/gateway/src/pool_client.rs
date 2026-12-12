@@ -163,6 +163,96 @@ impl PoolClient {
         serde_json::from_slice(&body).map_err(|e| format!("pool status is not JSON: {e}"))
     }
 
+    /// Current managed lane count. Used to keep serving capacity stable while
+    /// a refused lane is still draining a live stream (Go `spawnWideLane`).
+    pub async fn pool_size(&self) -> Result<usize, String> {
+        let value = self.status_json().await?;
+        value
+            .get("size")
+            .and_then(|size| size.as_u64())
+            .map(|size| size as usize)
+            .ok_or_else(|| "pool status has no size".to_string())
+    }
+
+    /// Resize the managed lane set. The v1 body defaults `enabled` to false,
+    /// so a bare size change would disable the pool: always send it true.
+    /// Returns the size the pool reports after the call.
+    pub async fn set_size(&self, size: usize) -> Result<usize, String> {
+        let body = Bytes::from(json!({"enabled": true, "size": size}).to_string());
+        let (status, resp) = self
+            .call_with_timeout("POST", "/api/v1/pool", Some(body), Duration::from_secs(120))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "pool set size HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        Ok(serde_json::from_slice::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|value| value.get("size").and_then(|v| v.as_u64()))
+            .map(|value| value as usize)
+            .unwrap_or(size))
+    }
+
+    /// Connect the WARP data plane (wrouter `POST /api/v1/connect`). An empty
+    /// server lets the daemon pick the egress, exactly like the Go GUI
+    /// `ProxyConnect` (`internal/gui/proxy.go:204-214`).
+    pub async fn connect_proxy(&self, server: &str) -> Result<String, String> {
+        let body = Bytes::from(json!({"server": server}).to_string());
+        let (status, resp) = self
+            .call_with_timeout(
+                "POST",
+                "/api/v1/connect",
+                Some(body),
+                Duration::from_secs(90),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "proxy connect HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        Ok(serde_json::from_slice::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "connecting".to_string()))
+    }
+
+    /// Disconnect the WARP data plane (wrouter `POST /api/v1/disconnect`).
+    pub async fn disconnect_proxy(&self) -> Result<String, String> {
+        let body = Bytes::from("{}".to_string());
+        let (status, resp) = self
+            .call_with_timeout(
+                "POST",
+                "/api/v1/disconnect",
+                Some(body),
+                Duration::from_secs(90),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "proxy disconnect HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        Ok(serde_json::from_slice::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "disconnected".to_string()))
+    }
+
     pub async fn acquire(&self) -> Result<PoolLane, String> {
         if self.api == "v2" {
             return self.acquire_v2().await;

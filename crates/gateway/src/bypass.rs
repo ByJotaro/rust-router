@@ -517,12 +517,24 @@ impl BypassStore {
         self.set_active(active)
     }
 
-    /// Return the lane to the built-in identity.
+    /// Return the lane to the built-in identity. Reset is the inverse of
+    /// apply: it clears the override in memory AND removes the file. Calling
+    /// set_active here would immediately rewrite the default back to disk and
+    /// leave a file that looks like an active override.
     pub fn reset(&self) -> Result<BypassActive, String> {
+        let active = BypassActive::default();
+        self.ensure_loaded();
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.refresh(active.clone());
+        }
         if !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_file(file_path(&self.dir));
         }
-        self.set_active(BypassActive::default())
+        Ok(active)
     }
 
     /// Latest captured `.req` template, cached for two minutes.
@@ -1458,6 +1470,16 @@ impl Gateway {
                 })
             })
             .collect();
+        // The sweep snapshot freezes the identity it started with. Apply and
+        // reset change the live store while that snapshot stays in place, so
+        // the panel must read the store here or it shows a stale identity
+        // right after the operator adopts a variant.
+        let active = store.active();
+        let active_kit = if active.kit.is_empty() {
+            "camel".to_string()
+        } else {
+            active.kit.clone()
+        };
         json!({
             "running": state.running,
             "phase": state.phase.clone(),
@@ -1467,8 +1489,8 @@ impl Gateway {
             "all_params": state.all_params,
             "catalog": catalog,
             "active": {
-                "tool_kit": if state.active.kit.is_empty() { "camel" } else { &state.active.kit },
-                "ua": state.active.ua_or_default(),
+                "tool_kit": active_kit,
+                "ua": active.ua_or_default(),
                 "session": "",
                 "model": model.clone(),
             },

@@ -1,0 +1,16 @@
+[Unit]
+Description=rust-router egress pool daemon (wrouter)
+Documentation=file:@DOCDIR@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/rust-router/router.env
+ExecStart=@BINDIR@/wrouter --config %h/.config/rust-router/wrouter.yaml --data-root %h/.local/share/rust-router/wrouter --allow-live-ports
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

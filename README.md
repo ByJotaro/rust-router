@@ -6,9 +6,12 @@ per daemon, no sidecar, no WebView, no live-stack coupling**, on Windows and
 Linux.
 
 The core data path is implemented and verified against a copy of the live
-config on test ports. The remaining gaps are listed explicitly in the
-[implemented surface](#implemented-surface) table; this is not a claim of
-complete Go admin-API parity.
+config on test ports. The Go admin surface is either ported or recorded as an
+intentional drop in [`docs/DROPPED.md`](docs/DROPPED.md); the remaining
+environment limits are listed in
+[Verification status](#verification-status-2026-12-12). Acceptance follows
+[`docs/PORTING-RULES.ru.md`](docs/PORTING-RULES.ru.md) (G0/G1/G2), not this
+table.
 
 Acceptance is **not** the parity matrix and not a "port complete" claim. The
 normative rule is [`docs/PORTING-RULES.ru.md`](docs/PORTING-RULES.ru.md): a
@@ -61,14 +64,14 @@ as pending, do not assume it exists because a route or struct is present.
 
 | Component | Implemented now | Pending / not wired |
 |---|---|---|
-| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint; per-key lifetime USD budget; durable SQLite control plane (keys, quotas, idempotency); request journal with detail/export/clear, usage analytics and egress events; provider CRUD, model sync/test, reasoning and retired-model controls, header/log overrides, healthchecks; routing strategies, provider combos and a resident-config editor over an embedded native config file; Responses upstream mode; Go admin routes `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` (live wrouter refresh), `/admin/rotate`, `/admin/bypass*` (bypass sweep subsystem), plus the admin diagnostics `/admin/status`, `/stats`, `/health`, `/health/test`, `/usage`, `/daily`, `/requests`, `/requests/{id}`, `/proxies`, `/config`; removed module/DeepAI/OpenCode/proxy-connect subsystems answer structured 501s | Global config hot-reload, the individual Go Wails UI route table, full Responses input-item coverage |
-| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts and SOCKS5 UDP ASSOCIATE or Shadowsocks UDP carriers; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool observed on the dev machine (230 lanes / 164 distinct `/64`; no retained artifact) | MASQUE/TUN modes, full AS13335 sweep, Go admin-API breadth, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers (add, detail, inline config edit/delete/test, bulk key add/enable/default, model sync/reasoning, healthcheck), Keys (create/quota/revoke/test), Pool, Network (accounts/servers/pool, rotate/swap/delete), Journal, Usage, Combos, Config editor, Bypass catalog, Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Bypass live run/apply controls in the panel (the catalog is read-only; the gateway's bypass subsystem is separate) |
-| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, durable control store, tests | wrouter does not use the SQLite store yet |
+| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint; per-key lifetime USD budget; durable SQLite control plane (keys, quotas, idempotency); request journal with detail/export/clear, usage analytics and egress events; provider CRUD, model sync/test, reasoning and retired-model controls, header/log overrides, healthchecks; routing strategies, provider combos and a resident-config editor over an embedded native config file; Responses upstream mode; Go admin routes `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` (live wrouter refresh), `/admin/rotate`, `/admin/bypass*` (bypass sweep subsystem), plus the admin diagnostics `/admin/status`, `/stats`, `/health`, `/health/test`, `/usage`, `/daily`, `/requests`, `/requests/{id}`, `/proxies`, `/config`; module SDK/OpenCode config merge are dropped (501); DeepAI login and proxy connect/disconnect delegate to the real actions; per-provider rotate is a documented scope drop | Global config hot-reload is an honest 501 (the Go GUI binding itself refuses); the Wails route table is replaced by the snapshot/SSE/actions contract; Responses input-item parity is covered (`docs/PORT-DEVIATION.md`) |
+| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts and SOCKS5 UDP ASSOCIATE or Shadowsocks UDP carriers; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool observed on the dev machine (230 lanes / 164 distinct `/64`; no retained artifact); SQLite/WAL control store `wrouter.db` with first-start Go JSON import; AS13335 focused/deep scan plan; supervised child with backoff; Go fields `mode`, `unique_egresses`/`anycast_egresses`, `tun_adapter`/`connect_step`, and the servers envelope | None; MASQUE/TUN are dropped for the pool workflow (`docs/DROPPED.md`) |
+| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers (add, detail, inline config edit/delete/test, bulk key add/enable/default, model sync/reasoning, healthcheck), Keys (create/quota/revoke/test), Pool, Network (accounts/servers/pool, rotate/swap/delete), Journal, Usage, Combos, Config editor, Bypass catalog, Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`); bypass catalog plus live run/apply/reset controls; Network proxy connect/disconnect; renderer plan/fallback; `--acceptance` end-to-end harness | Full bypass sweep needs an https gate provider (the isolated mock is plain HTTP; the panel renders the backend refusal); snapshot omits `models_all`/`model_reasoning` (honest UI note) |
+| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, durable control store, tests | None; wrouter persists `wrouter.db` (SQLite/WAL) with first-start Go JSON import and mirrored JSON files |
 | `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
 | `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
-| `crates/warp` | One-process WARP tunnels (boringtun + smoltcp), HTTP/SOCKS5 CONNECT fronts, SOCKS5 UDP ASSOCIATE and Shadowsocks UDP transports, registration, retunnel/redraw, spare-account rotation; live-verified | MASQUE, TUN/VPN, separate activation slots |
-| `crates/control`, `crates/responses` | Virtual keys, quota admission, idempotency, Responses <-> Chat translation, durable SQLite control state wired into arouter | Full Responses input-item parity |
+| `crates/warp` | One-process WARP tunnels (boringtun + smoltcp), HTTP/SOCKS5 CONNECT fronts, SOCKS5 UDP ASSOCIATE and Shadowsocks UDP transports, registration, retunnel/redraw, spare-account rotation; live-verified | MASQUE/TUN/VPN are dropped for the pool workflow (`docs/DROPPED.md`); one-process WARP only |
+| `crates/control`, `crates/responses` | Virtual keys, quota admission, idempotency, Responses <-> Chat translation, durable SQLite control state wired into arouter | None; input-item parity complete; intentional stream-shape deviations in `docs/PORT-DEVIATION.md` |
 
 When the arouter UI snapshot's additive `unavailable` list names a subsystem,
 that is a real state, not a rendering placeholder. The current panel ignores
@@ -104,6 +107,16 @@ cargo build --workspace
 The build produces `arouter`, `wrouter`, `panel`, and `mockup` in the Cargo
 target directory; `scripts/build.ps1` additionally copies them to `dist/`.
 
+Linux packaging is in `packaging/linux`: `install.sh` installs the three
+binaries into `~/.local/bin`, systemd user units (`rust-router-wrouter`,
+`rust-router-arouter`, `rust-router-panel`), a desktop entry and optional XDG
+autostart, and generates `~/.config/rust-router/router.env` with mode `0600`
+only when absent. It never overwrites an existing config or token file. The
+supported Linux cutover/rollback path is
+`scripts/start-rust-stack.sh` + `scripts/rollback-go-stack.sh`; the launcher
+records and neutralizes the Go systemd user units/timers before binding the
+live ports. See `packaging/linux/README.md` and `docs/RUNBOOK.md` section 7.0.1.
+
 ## Test
 
 The checked-in gate is:
@@ -127,6 +140,24 @@ The integration stands use loopback only and explicit data roots. See
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for the one-command mock stand and the
 static-pool variant.
 
+CI additionally runs a real stack smoke on Linux (`scripts/ci-smoke.sh`):
+wrouter + arouter + the embedded mock upstream, authenticated pool v1/v2,
+gateway chat, SSE, UI snapshot and the panel in headless mode. Locally the same
+script can be run against `dist` (Windows exe suffix is detected):
+
+```bash
+CI_POOL_PORT=28081 CI_GATEWAY_PORT=28082 CI_UI_PORT=28083 CI_MOCK_PORT=28084 \
+  CI_LANE_BASE=28090 scripts/ci-smoke.sh dist
+```
+
+The shadow A/B driver and the rollback rehearsal are:
+
+```bash
+python scripts/shadow-replay.py --a http://127.0.0.1:28091 --a-token TOKEN \
+  --b http://127.0.0.1:28092 --b-token TOKEN --model mock --requests 20
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-rehearsal.ps1
+```
+
 ## Verification status (2026-12-12)
 
 Executed on the Windows dev host. No test process bound or was pointed at a
@@ -136,41 +167,64 @@ live port, config or data root.
 |---|---|
 | `cargo fmt --all -- --check` | 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 (fixed `collapsible_if` in `bins/port-audit`) |
-| `cargo test --workspace -- --test-threads=1` | 0, full workspace |
+| `cargo test --workspace -- --test-threads=1` | 0; 642 tests in 48 test binaries (final gate, 2026-12-12) |
 | `cargo build --workspace --release` | 0 |
 | 2 h v1/v2 pool soak | v1 15 274/15 274, v2 15 073/15 073; 9 transport timeouts; 0 5xx; all leases drained (`port/reports/POOL-SOAK.json`) |
 | Mock stand `scripts/stand.ps1` | pool v1/v2 2/2 up, two unique `/64`, acquire returns `lz_1`/`lz_2`; mock chat JSON and SSE `[DONE]`; UI snapshot 200 |
-| Panel `--headless` | 10k log rows, RU, 1280x800; steady 6.48 ms/frame; 22.4 MiB RSS |
-| Bypass UI actions on the stand | `bypass_catalog` ok (8 variants), `bypass_reset` ok; `bypass_run`/`bypass_apply` return the documented unsupported/400 result |
+| Panel `--headless` | 10k log rows, RU, 1280x800; 7.57 ms/frame steady over 60 frames (first 479 ms); 22.4 MiB RSS; 13-screen evidence tour; tray selftest ok |
+| Panel unit + acceptance | `cargo test -p rr-ui` 84/84; `panel --acceptance` 48/48 driving real `dispatch_action` calls and every screen |
+| Bypass UI actions on the stand | `bins/panel/src/acceptance.rs`: catalog/state/run/apply/reset controls pass and the backend refusal renders; `crates/gateway/tests/bypass_ui_api.rs` covers the store path (winner persisted, reset removes it); a live sweep needs an https gate provider |
 | Cutover preflight `-PreflightOnly` | PASS; read-only; live Go stack observed and left alone |
-| Rollback preview `-WhatIf` | clean; both live listeners left alone |
+| Rollback rehearsal `scripts/rollback-rehearsal.ps1` | **13/13 PASS** on test ports `28051-28055`/`28070-28071`: Rust up, Go oracle direct + through the Rust v2 pool, stop Rust, Go serves the same gateway port, roll forward, live PIDs unchanged (`port/reports/ROLLBACK-REHEARSAL.md`) |
+| Linux stack smoke `scripts/ci-smoke.sh` | PASS with the final `dist` on test ports `18787`/`19001`/`19002`/`19100`: pool v1/v2, models, chat, SSE `[DONE]`, UI snapshot, panel mock/live headless |
+| Shadow A/B driver `scripts/shadow-replay.py` | 6/6 equal requests Go vs Rust on `28101`/`28102`, 0 errors, ABBA order; this validates the harness, not a 72 h shadow |
+| Linux packaging | `bash -n` on all four shell entry points; install/uninstall flow exercised on Windows with stub release binaries (units, config, tokens, desktop, autostart, custom-prefix reuse); systemd/guard neutralization and rollback `--what-if` simulated with a stub `systemctl` (units recorded, stale records removed, no writes in `--preflight`); `systemd-analyze` is not available here |
+| GitHub workflow YAML | `yaml.safe_load` parses; `check` matrix + `linux-smoke` job with `xvfb-run`; the ubuntu job itself was not run on this host |
+| Linux release build (WSL) | Working tree (after `2fec63d`, pool child fix): `cargo build --workspace --release --locked` PASS (8m04s); panel `--headless --mock` PASS under `xvfb-run` (steady 0.35 ms/frame, 15.2 MiB RSS); committed HEAD `2fec63d` also PASS (6m42s); full logs in `port/reports/LINUX-BUILD-TREE.md` |
 
 Host limits recorded, not hidden:
 
-- **Linux build is CI-only here.** The `x86_64-unknown-linux-gnu` target is
-  installed, but the local `cargo check --target` stops in `aws-lc-sys` because
-  the Windows mingw `as.exe` rejects the Linux `--noexecstack` assembler flag.
-  The CI job on `ubuntu-latest` installs the Linux GUI/GL/wayland dependencies,
-  runs fmt/clippy/tests under `xvfb-run`, the headless panel and the release
-  build; the workflow YAML was parsed and is valid. Do not describe the Linux
-  binary as locally built until CI has run it.
-- **Shadow** was the mock stand plus the 2 h soak and the semantic test suite,
-  not a live-traffic mirror. In the mock example the arouter UI snapshot's pool
-  counters are zero because that example config has no pool client attached;
-  the wrouter pool itself was up. Treat the empty counters as unavailable, per
-  the UI contract, not as a healthy pool.
-- **Rollback** was rehearsed read-only: `start-rust-stack.ps1 -PreflightOnly`
-  and `rollback-go-stack.ps1 -WhatIf`. The actual stop-Rust/start-Go step needs
-  the live ports and a maintenance window, so it was not executed; the live Go
-  processes (`ai-router` 30888, `warp-router` 4740 on this host) remain the
-  running stack.
+- **Linux build:** the current working tree (including the pool child
+  supervisor) built cleanly on a disposable WSL Ubuntu 24.04.3:
+  `cargo build --workspace --release --locked` PASS in 8m04s and the panel
+  headless smoke PASS under `xvfb-run`. Committed HEAD `2fec63d` also passed
+  earlier (6m42s). The Windows full gate passed 642 tests in 48 test binaries.
+  CI remains the authoritative matrix. Details:
+  `port/reports/LINUX-BUILD-TREE.md` and `port/reports/LINUX-BUILD.md`.
+- **Linux packaging** (`packaging/linux`) was not verified with a real
+  `systemd --user` manager: the units and installer were syntax-checked with
+  `bash -n` and the install/uninstall flow was exercised with stub binaries on
+  Windows. The first Linux run must check `systemd-analyze verify` and
+  `systemctl --user status`.
+- **Shadow** is documented as a 72 h plan through the UTC reset in
+  `docs/RUNBOOK.md` section 7.6. Executed evidence is limited to the mock stand,
+  the 2 h pool soak, the semantic suite and a 6-request paired
+  `scripts/shadow-replay.py` harness smoke against the Go oracle; no 72 h
+  traffic mirror has been run. In the mock example the arouter UI snapshot's
+  pool counters are zero because that example config has no pool client
+  attached; the wrouter pool itself was up. Treat the empty counters as
+  unavailable, per the UI contract, not as a healthy pool.
+- **Rollback** was executed on test ports: `scripts/rollback-rehearsal.ps1`
+  passed 13/13, including stop-Rust / start-Go on the same gateway port and
+  roll-forward, with live daemon PIDs unchanged (`port/reports/ROLLBACK-REHEARSAL.md`).
+  The live cutover itself (stop the installed Go daemons, bind `9001`/`8787`)
+  was **not** executed; that still needs a maintenance window and owner
+  approval.
 - **Cutover encryption**: the preflight found 270 `enc:v1` keys on 40
   providers that it could not decrypt (the User `STORAGE_ENCRYPTION_KEY` is
   present but did not decode them). It names the affected providers instead of
   inventing keys. A cutover before those keys decrypt would lose those
   provider keys.
-- **Bypass live run/apply** is not implemented in this build; the panel
-  catalog is read-only and the UI API returns the truthful unsupported error.
+- **Bypass live sweep** controls are wired end to end (catalog, run, apply,
+  reset) and the panel renders the backend's refusal inline. A full live
+  sweep needs an **https** gate provider; the isolated stand's mock upstream
+  is plain HTTP, so `phase:done` was not exercised on it.
+- **Proxy connect against the mock pool** answers "already serving"
+  (409/501); disconnect returns `disconnected`. Both action paths are
+  verified; the conflict is mock-daemon semantics.
+- **Snapshot contract** still omits `models_all`/`model_reasoning`; the panel
+  shows the honest "toggles need sync_provider_models" note and the backend
+  refuses model enable until restart.
 
 ## Test ports and the no-live rule
 

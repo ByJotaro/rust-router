@@ -51,6 +51,16 @@ pub struct MintedKey {
 /// `open` is injected so tests can skip launching a browser; production passes
 /// [`open_browser`].
 pub fn login(open: &dyn Fn(&str) -> Result<(), String>) -> Result<MintedKey, String> {
+    login_with_exchange(open, EXCHANGE_URL)
+}
+
+/// [`login`] with a caller-chosen exchange endpoint. The callback stays on
+/// loopback; tests point `exchange_url` at their own local server so the whole
+/// mint path runs without external network.
+pub fn login_with_exchange(
+    open: &dyn Fn(&str) -> Result<(), String>,
+    exchange_url: &str,
+) -> Result<MintedKey, String> {
     let listener =
         TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("bind loopback callback: {e}"))?;
     let port = listener
@@ -61,7 +71,7 @@ pub fn login(open: &dyn Fn(&str) -> Result<(), String>) -> Result<MintedKey, Str
     let url = format!("{AUTH_URL}?state={}&port={port}", url_encode(&state));
     open(&url)?;
     let code = wait_for_code(&listener, &state, Duration::from_secs(300))?;
-    exchange_code(&code)
+    exchange_code_at(exchange_url, &code)
 }
 
 /// Blocking loopback accept loop. Non-blocking polling keeps the deadline
@@ -328,9 +338,35 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
+            // A single read can stop at the header/body boundary; read the
+            // whole request the way a real server would before asserting.
+            let mut request = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = socket.read(&mut buf).unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]);
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let want = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + want {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
             assert!(request.starts_with("POST /exchange HTTP/1.1"));
             assert!(request.contains("\"code\":\"one-time\""));
             let body = r#"{"api_key":"sk-test","username":"operator","is_pro":false}"#;

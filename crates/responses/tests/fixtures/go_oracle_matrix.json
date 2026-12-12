@@ -1,0 +1,2244 @@
+{
+ "source": "generated from D:/src/ai-router internal/gateway/responses_in.go via a standalone oracle build",
+ "requests": [
+  {
+   "name": "string_input_with_instructions_and_sampling",
+   "request": {
+    "model": "m",
+    "input": "hello",
+    "instructions": "be brief",
+    "stream": false,
+    "max_output_tokens": 512,
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "parallel_tool_calls": false,
+    "metadata": {
+     "a": "b"
+    },
+    "store": true,
+    "previous_response_id": "resp_prev"
+   },
+   "chat": {
+    "max_completion_tokens": 512,
+    "messages": [
+     {
+      "content": "be brief",
+      "role": "system"
+     },
+     {
+      "content": "hello",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "parallel_tool_calls": false,
+    "stream": false,
+    "temperature": 0.5,
+    "top_p": 0.9
+   }
+  },
+  {
+   "name": "input_items_function_call_and_output",
+   "request": {
+    "model": "m",
+    "stream": true,
+    "input": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "input_text",
+        "text": "hi"
+       },
+       {
+        "type": "input_image",
+        "image_url": "data:x"
+       }
+      ]
+     },
+     {
+      "type": "function_call",
+      "call_id": "c1",
+      "name": "read",
+      "arguments": "{}"
+     },
+     {
+      "type": "function_call_output",
+      "call_id": "c1",
+      "output": "ok"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "name": "read",
+      "description": "r",
+      "parameters": {
+       "type": "object"
+      }
+     }
+    ],
+    "tool_choice": "auto",
+    "reasoning": {
+     "effort": "high",
+     "summary": "auto"
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": [
+       {
+        "text": "hi",
+        "type": "text"
+       },
+       {
+        "image_url": {
+         "url": "data:x"
+        },
+        "type": "image_url"
+       }
+      ],
+      "role": "user"
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "read"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "ok",
+      "name": "read",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "m",
+    "reasoning": {
+     "effort": "high",
+     "summary": "auto"
+    },
+    "reasoning_effort": "high",
+    "stream": true,
+    "tool_choice": "auto",
+    "tools": [
+     {
+      "function": {
+       "description": "r",
+       "name": "read",
+       "parameters": {
+        "type": "object"
+       }
+      },
+      "type": "function"
+     }
+    ]
+   }
+  },
+  {
+   "name": "content_parts_flatten",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "input_text",
+        "text": "a"
+       },
+       {
+        "type": "output_text",
+        "text": "b"
+       },
+       {
+        "type": "text",
+        "text": "c"
+       },
+       {
+        "type": "input_image",
+        "image_url": "https://img",
+        "detail": "high"
+       },
+       {
+        "type": "input_file",
+        "file_data": "d"
+       },
+       {
+        "type": "input_file",
+        "file_url": "e"
+       },
+       {
+        "type": "input_file",
+        "file_id": "ignored"
+       },
+       {
+        "type": "future_part",
+        "text": "g"
+       }
+      ]
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": [
+       {
+        "text": "abcdeg",
+        "type": "text"
+       },
+       {
+        "image_url": {
+         "url": "https://img"
+        },
+        "type": "image_url"
+       }
+      ],
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "message_roles",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "role": "developer",
+      "content": "dev"
+     },
+     {
+      "role": "system",
+      "content": "sys"
+     },
+     {
+      "role": "assistant",
+      "content": "answer"
+     },
+     {
+      "role": "function",
+      "content": "legacy"
+     },
+     {
+      "role": "future_role",
+      "content": "other"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "dev",
+      "role": "system"
+     },
+     {
+      "content": "sys",
+      "role": "system"
+     },
+     {
+      "content": "answer",
+      "role": "assistant"
+     },
+     {
+      "content": "legacy",
+      "role": "user"
+     },
+     {
+      "content": "other",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "easy_and_typed_messages",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "role": "user",
+      "content": "easy"
+     },
+     {
+      "type": "message",
+      "role": "assistant",
+      "content": "typed"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "easy",
+      "role": "user"
+     },
+     {
+      "content": "typed",
+      "role": "assistant"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "function_calls_variants",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "type": "function_call",
+      "call_id": "c1",
+      "name": "alpha",
+      "arguments": "{}"
+     },
+     {
+      "type": "function_call",
+      "name": "beta",
+      "arguments": {
+       "not": "a string"
+      }
+     },
+     {
+      "type": "function_call"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "alpha"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "",
+         "name": "beta"
+        },
+        "id": "call_in_1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "",
+         "name": "tool"
+        },
+        "id": "call_in_2",
+        "type": "function"
+       }
+      ]
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "function_call_nonstring_call_id_falls_back_to_id",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "type": "function_call",
+      "call_id": 7,
+      "id": "id_7",
+      "name": "read",
+      "arguments": "{}"
+     },
+     {
+      "type": "function_call",
+      "call_id": null,
+      "id": "id_8",
+      "name": "write",
+      "arguments": "{}"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "read"
+        },
+        "id": "id_7",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "write"
+        },
+        "id": "id_8",
+        "type": "function"
+       }
+      ]
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "function_call_output_variants",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "type": "function_call",
+      "call_id": "c1",
+      "name": "read",
+      "arguments": "{}"
+     },
+     {
+      "type": "function_call_output",
+      "call_id": "c1",
+      "output": [
+       {
+        "type": "input_text",
+        "text": "ok"
+       },
+       {
+        "type": "input_file",
+        "file_data": "fd"
+       },
+       {
+        "type": "input_image",
+        "image_url": "ignored"
+       }
+      ]
+     },
+     {
+      "type": "function_call_output",
+      "output": "loose"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "read"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "okfd",
+      "name": "read",
+      "role": "tool",
+      "tool_call_id": "c1"
+     },
+     {
+      "content": "loose",
+      "role": "tool",
+      "tool_call_id": "call_in_2"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "reasoning_reference_unknown_items",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "type": "reasoning",
+      "summary": []
+     },
+     {
+      "type": "item_reference",
+      "id": "item_1"
+     },
+     {
+      "type": "computer_call",
+      "content": "clicked"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "clicked",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "null_input_items_are_skipped",
+   "request": {
+    "model": "m",
+    "input": [
+     null,
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     null
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "tools_flat_fields_win",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "tools": [
+     {
+      "type": "function",
+      "name": "flat"
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "nested",
+       "description": "N",
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       },
+       "strict": true
+      }
+     },
+     {
+      "type": "function",
+      "name": "both",
+      "function": {
+       "name": "nested_name",
+       "description": "N"
+      },
+      "description": "B",
+      "parameters": {
+       "type": "number"
+      },
+      "strict": true
+     },
+     {
+      "type": "function",
+      "name": "emptydesc",
+      "description": "",
+      "parameters": null
+     },
+     {
+      "type": "web_search"
+     },
+     {
+      "type": "function"
+     },
+     {
+      "type": "function",
+      "name": "top",
+      "description": "T",
+      "parameters": null
+     },
+     null
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false,
+    "tools": [
+     {
+      "function": {
+       "description": "flat",
+       "name": "flat",
+       "parameters": {
+        "properties": {},
+        "type": "object"
+       }
+      },
+      "type": "function"
+     },
+     {
+      "function": {
+       "description": "nested",
+       "name": "nested",
+       "parameters": {
+        "properties": {},
+        "type": "object"
+       }
+      },
+      "type": "function"
+     },
+     {
+      "function": {
+       "description": "B",
+       "name": "both",
+       "parameters": {
+        "type": "number"
+       },
+       "strict": true
+      },
+      "type": "function"
+     },
+     {
+      "function": {
+       "description": "emptydesc",
+       "name": "emptydesc",
+       "parameters": {
+        "properties": {},
+        "type": "object"
+       }
+      },
+      "type": "function"
+     },
+     {
+      "type": "web_search"
+     },
+     {
+      "function": {
+       "description": "T",
+       "name": "top",
+       "parameters": {
+        "properties": {},
+        "type": "object"
+       }
+      },
+      "type": "function"
+     }
+    ]
+   }
+  },
+  {
+   "name": "tools_passthrough_shapes",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "tools": {
+     "type": "web_search"
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false,
+    "tools": {
+     "type": "web_search"
+    }
+   }
+  },
+  {
+   "name": "tool_choice_allowed_tools",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "tool_choice": {
+     "type": "allowed_tools",
+     "allowed_tools": [
+      {
+       "type": "function",
+       "name": "f"
+      }
+     ],
+     "mode": "auto"
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false,
+    "tool_choice": {
+     "allowed_tools": [
+      {
+       "name": "f",
+       "type": "function"
+      }
+     ],
+     "type": "allowed_tools"
+    }
+   }
+  },
+  {
+   "name": "tool_choice_object_function",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "tool_choice": {
+     "type": "function",
+     "name": "f"
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false,
+    "tool_choice": {
+     "function": {
+      "name": "f"
+     },
+     "type": "function"
+    }
+   }
+  },
+  {
+   "name": "reasoning_object_always_summary",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "reasoning": {
+     "effort": "high"
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "reasoning": {
+     "effort": "high",
+     "summary": ""
+    },
+    "reasoning_effort": "high",
+    "stream": false
+   }
+  },
+  {
+   "name": "reasoning_string",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "reasoning": "low"
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "reasoning": {
+     "effort": "low"
+    },
+    "reasoning_effort": "low",
+    "stream": false
+   }
+  },
+  {
+   "name": "reasoning_wrong_type_dropped",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "reasoning": {
+     "effort": "high",
+     "summary": 3
+    }
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "instructions_array_form",
+   "request": {
+    "model": "m",
+    "instructions": [
+     {
+      "type": "input_text",
+      "text": "A"
+     },
+     {
+      "type": "input_file",
+      "file_data": "B"
+     },
+     {
+      "type": "input_image",
+      "image_url": "data:x"
+     }
+    ],
+    "input": "hi"
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "AB",
+      "role": "system"
+     },
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "instructions_object_form",
+   "request": {
+    "model": "m",
+    "instructions": {
+     "content": [
+      {
+       "type": "input_text",
+       "text": "C"
+      }
+     ]
+    },
+    "input": "hi"
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "C",
+      "role": "system"
+     },
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "text_format_and_user_are_envelope_only",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "text": {
+     "format": {
+      "type": "json_schema"
+     }
+    },
+    "truncation": "auto",
+    "user": "u",
+    "max_output_tokens": 0
+   },
+   "chat": {
+    "max_completion_tokens": 0,
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  },
+  {
+   "name": "model_forwarded_raw",
+   "request": {
+    "model": " m ",
+    "input": "hi"
+   },
+   "chat": {
+    "messages": [
+     {
+      "content": "hi",
+      "role": "user"
+     }
+    ],
+    "model": " m ",
+    "stream": false
+   }
+  },
+  {
+   "name": "role_tool_item_uses_pending_call",
+   "request": {
+    "model": "m",
+    "input": [
+     {
+      "type": "function_call",
+      "call_id": "c1",
+      "name": "read",
+      "arguments": "{}"
+     },
+     {
+      "role": "tool",
+      "content": "result"
+     }
+    ]
+   },
+   "chat": {
+    "messages": [
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{}",
+         "name": "read"
+        },
+        "id": "c1",
+        "type": "function"
+       }
+      ]
+     },
+     {
+      "content": "result",
+      "role": "tool",
+      "tool_call_id": "c1"
+     }
+    ],
+    "model": "m",
+    "stream": false
+   }
+  }
+ ],
+ "responses": [
+  {
+   "name": "chat_text_with_usage_details",
+   "request": {
+    "model": "gpt-4o-mini",
+    "input": "hi",
+    "instructions": "You are terse.",
+    "max_output_tokens": 64,
+    "temperature": 0.2,
+    "metadata": {
+     "trace": "t"
+    },
+    "tools": [
+     {
+      "type": "function",
+      "name": "f"
+     }
+    ],
+    "tool_choice": "auto",
+    "reasoning": {
+     "effort": "high"
+    },
+    "stream": false
+   },
+   "chat": {
+    "id": "chatcmpl-1",
+    "created": 1700000000,
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "hi"
+      },
+      "finish_reason": "stop"
+     }
+    ],
+    "usage": {
+     "prompt_tokens": 10,
+     "completion_tokens": 3,
+     "total_tokens": 13,
+     "prompt_tokens_details": {
+      "cached_tokens": 4
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 7
+     }
+    }
+   },
+   "response": {
+    "created_at": 1700000000,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": "You are terse.",
+    "max_output_tokens": 64,
+    "metadata": {
+     "trace": "t"
+    },
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "hi",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": "high",
+     "summary": null
+    },
+    "status": "completed",
+    "store": true,
+    "temperature": 0.2,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [
+     {
+      "name": "f",
+      "type": "function"
+     }
+    ],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": {
+     "input_tokens": 10,
+     "input_tokens_details": {
+      "cached_tokens": 4
+     },
+     "output_tokens": 3,
+     "output_tokens_details": {
+      "reasoning_tokens": 7
+     },
+     "total_tokens": 13
+    },
+    "user": null
+   },
+   "usage": {
+    "cache_read": 4,
+    "completion_tokens": 3,
+    "prompt_tokens": 10,
+    "reasoning": 7,
+    "total_tokens": 13
+   }
+  },
+  {
+   "name": "chat_tool_calls",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "chatcmpl-2",
+    "created": 1700000001,
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "ok",
+       "tool_calls": [
+        {
+         "id": "call_a",
+         "type": "function",
+         "function": {
+          "name": "a",
+          "arguments": "{\"x\":1}"
+         }
+        },
+        {
+         "id": "",
+         "type": "function",
+         "function": {
+          "name": "b",
+          "arguments": ""
+         }
+        }
+       ]
+      },
+      "finish_reason": "tool_calls"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1700000001,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "arguments": "{\"x\":1}",
+      "call_id": "call_a",
+      "id": "call_a",
+      "name": "a",
+      "status": "completed",
+      "type": "function_call"
+     },
+     {
+      "arguments": "",
+      "call_id": "<id>",
+      "id": "<id>",
+      "name": "b",
+      "status": "completed",
+      "type": "function_call"
+     },
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "ok",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "completed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "length_is_incomplete",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "x",
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "half"
+      },
+      "finish_reason": "length"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": {
+     "reason": "max_output_tokens"
+    },
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "half",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "incomplete",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "content_filter_is_incomplete",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "x",
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "part"
+      },
+      "finish_reason": "content_filter"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": {
+     "reason": "content_filter"
+    },
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "part",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "incomplete",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "finish_error_is_failed",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "x",
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": ""
+      },
+      "finish_reason": "error"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": {
+     "code": "server_error",
+     "message": "upstream error"
+    },
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "failed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "error_body_is_failed_with_usage",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "chatcmpl-x",
+    "error": {
+     "code": "upstream_error",
+     "type": "server_error",
+     "message": "boom"
+    },
+    "usage": {
+     "prompt_tokens": 4,
+     "completion_tokens": 1,
+     "total_tokens": 5
+    }
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": {
+     "code": "upstream_error",
+     "message": "boom"
+    },
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "failed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": {
+     "input_tokens": 4,
+     "input_tokens_details": {
+      "cached_tokens": 0
+     },
+     "output_tokens": 1,
+     "output_tokens_details": {
+      "reasoning_tokens": 0
+     },
+     "total_tokens": 5
+    },
+    "user": null
+   },
+   "usage": {
+    "completion_tokens": 1,
+    "prompt_tokens": 4,
+    "total_tokens": 5
+   }
+  },
+  {
+   "name": "resp_id_preserved",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "resp_abc",
+    "created": 5,
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "hi"
+      },
+      "finish_reason": "stop"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 5,
+    "error": null,
+    "id": "resp_abc",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "hi",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "completed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "envelope_echo_shapes",
+   "request": {
+    "model": "m",
+    "input": "hi",
+    "instructions": [
+     {
+      "type": "input_text",
+      "text": "A"
+     },
+     {
+      "type": "input_file",
+      "file_data": "B"
+     }
+    ],
+    "reasoning": {
+     "summary": "auto"
+    },
+    "tools": [
+     {
+      "type": "web_search"
+     }
+    ],
+    "tool_choice": {
+     "type": "allowed_tools",
+     "allowed_tools": [
+      {
+       "type": "function",
+       "name": "f"
+      }
+     ]
+    },
+    "top_p": 0.3,
+    "parallel_tool_calls": false,
+    "store": false,
+    "previous_response_id": "resp_prev",
+    "metadata": {
+     "probe": "echo"
+    },
+    "max_output_tokens": 10
+   },
+   "chat": {
+    "id": "chatcmpl-e",
+    "created": 1700000002,
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "hi"
+      },
+      "finish_reason": "stop"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1700000002,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": "AB",
+    "max_output_tokens": 10,
+    "metadata": {
+     "probe": "echo"
+    },
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "hi",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": false,
+    "previous_response_id": "resp_prev",
+    "reasoning": {
+     "effort": null,
+     "summary": "auto"
+    },
+    "status": "completed",
+    "store": false,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": {
+     "allowed_tools": [
+      {
+       "name": "f",
+       "type": "function"
+      }
+     ],
+     "type": "allowed_tools"
+    },
+    "tools": [
+     {
+      "type": "web_search"
+     }
+    ],
+    "top_p": 0.3,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "failed_response_uses_chat_model",
+   "request": {
+    "model": "req-model",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "chatcmpl-f",
+    "created": 1700000003,
+    "model": "chat-model",
+    "error": {
+     "code": "up",
+     "message": "boom"
+    }
+   },
+   "response": {
+    "created_at": 1700000003,
+    "error": {
+     "code": "up",
+     "message": "boom"
+    },
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "chat-model",
+    "object": "response",
+    "output": [],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "failed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "success_response_uses_chat_model",
+   "request": {
+    "model": "req-model",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "chatcmpl-s",
+    "created": 1700000004,
+    "model": "chat-model",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "ok"
+      },
+      "finish_reason": "stop"
+     }
+    ]
+   },
+   "response": {
+    "created_at": 1700000004,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "chat-model",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "ok",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "completed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "error_body_empty_object",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "x",
+    "error": {}
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": {
+     "code": "server_error",
+     "message": "upstream error"
+    },
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "failed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": null,
+    "user": null
+   },
+   "usage": {}
+  },
+  {
+   "name": "usage_flat_details_order",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "chat": {
+    "id": "x",
+    "model": "m",
+    "choices": [
+     {
+      "message": {
+       "role": "assistant",
+       "content": "hi"
+      },
+      "finish_reason": "stop"
+     }
+    ],
+    "usage": {
+     "prompt_tokens": 3,
+     "completion_tokens": 2,
+     "total_tokens": 0,
+     "cache_read": 7,
+     "reasoning_tokens": 5,
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     },
+     "cache_read_input_tokens": 9
+    }
+   },
+   "response": {
+    "created_at": 1797062547,
+    "error": null,
+    "id": "<id>",
+    "incomplete_details": null,
+    "instructions": null,
+    "max_output_tokens": null,
+    "metadata": {},
+    "model": "m",
+    "object": "response",
+    "output": [
+     {
+      "content": [
+       {
+        "annotations": [],
+        "text": "hi",
+        "type": "output_text"
+       }
+      ],
+      "id": "<id>",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+     }
+    ],
+    "parallel_tool_calls": true,
+    "previous_response_id": null,
+    "reasoning": {
+     "effort": null,
+     "summary": null
+    },
+    "status": "completed",
+    "store": true,
+    "temperature": 1,
+    "text": {
+     "format": {
+      "type": "text"
+     }
+    },
+    "tool_choice": "auto",
+    "tools": [],
+    "top_p": 1,
+    "truncation": "disabled",
+    "usage": {
+     "input_tokens": 3,
+     "input_tokens_details": {
+      "cached_tokens": 9
+     },
+     "output_tokens": 2,
+     "output_tokens_details": {
+      "reasoning_tokens": 5
+     },
+     "total_tokens": 0
+    },
+    "user": null
+   },
+   "usage": {
+    "cache_read": 9,
+    "completion_tokens": 2,
+    "prompt_tokens": 3,
+    "reasoning": 5
+   }
+  }
+ ],
+ "streams": [
+  {
+   "name": "chat_sse_text_with_usage",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "Hi there",
+   "go_done_text": "Hi there",
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "Hi there",
+       "type": "output_text"
+      }
+     ],
+     "id": "<id>",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "go_usage": {
+    "completion_tokens": 2,
+    "prompt_tokens": 5,
+    "reasoning": 1,
+    "total_tokens": 7
+   },
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_empty_completion",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": "",
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "",
+       "type": "output_text"
+      }
+     ],
+     "id": "<id>",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "go_usage": {},
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_tool_call",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.function_call_arguments.delta",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "arguments": "{}",
+     "call_id": "c1",
+     "id": "c1",
+     "name": "get_time",
+     "status": "completed",
+     "type": "function_call"
+    }
+   ],
+   "go_usage": {},
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_split_tool_arguments",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.delta",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "arguments": "{\"a\":1}",
+     "call_id": "c1",
+     "id": "c1",
+     "name": "read",
+     "status": "completed",
+     "type": "function_call"
+    }
+   ],
+   "go_usage": {},
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_arguments_before_name",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"get_time\",\"arguments\":\"1}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.delta",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "arguments": "{\"a\":1}",
+     "call_id": "c9",
+     "id": "c9",
+     "name": "get_time",
+     "status": "completed",
+     "type": "function_call"
+    }
+   ],
+   "go_usage": {},
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_id_only_then_arguments",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c10\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":2}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.function_call_arguments.delta",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "arguments": "{\"x\":2}",
+     "call_id": "c10",
+     "id": "c10",
+     "name": "tool",
+     "status": "completed",
+     "type": "function_call"
+    }
+   ],
+   "go_usage": {},
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_error_chunk",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"error\":{\"message\":\"boom\",\"type\":\"server_error\",\"code\":\"server_error\"}}\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.failed"
+   ],
+   "go_delta_text": "partial",
+   "go_done_text": "partial",
+   "go_final_status": "failed",
+   "go_final_output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "partial",
+       "type": "output_text"
+      }
+     ],
+     "id": "<id>",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "go_usage": {},
+   "divergence": "Go emits no error event and keeps scanning after an error chunk; rr-responses emits error + response.failed (OpenAI spec) and terminates.",
+   "go_event_order_matches": true
+  },
+  {
+   "name": "chat_sse_undeclared_call_dropped",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"add_numbers\",\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.completed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "completed",
+   "go_final_output": [],
+   "go_usage": {},
+   "allowed": [
+    "get_time"
+   ],
+   "go_event_order_matches": true
+  },
+  {
+   "name": "json_error_with_usage",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "{\"id\": \"x\", \"error\": {\"code\": \"upstream_error\", \"type\": \"server_error\", \"message\": \"boom\"}, \"usage\": {\"prompt_tokens\": 4, \"completion_tokens\": 1, \"total_tokens\": 5}}",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.failed"
+   ],
+   "go_delta_text": "",
+   "go_done_text": null,
+   "go_final_status": "failed",
+   "go_final_output": null,
+   "go_usage": {
+    "completion_tokens": 1,
+    "prompt_tokens": 4,
+    "total_tokens": 5
+   },
+   "go_event_order_matches": false,
+   "divergence": "Go emits the empty-message done sequence and an empty message output item for an error-only JSON body; rr-responses emits error + response.failed with no fabricated output. Usage must still match."
+  },
+  {
+   "name": "json_completion_despite_stream",
+   "request": {
+    "model": "m",
+    "input": "hi"
+   },
+   "sse": "{\"id\": \"chatcmpl-1\", \"created\": 1700000000, \"model\": \"m\", \"choices\": [{\"message\": {\"role\": \"assistant\", \"content\": \"hello\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 3, \"total_tokens\": 13, \"completion_tokens_details\": {\"reasoning_tokens\": 7}}}",
+   "go_events": [
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "go_delta_text": "hello",
+   "go_done_text": "hello",
+   "go_final_status": "completed",
+   "go_final_output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "hello",
+       "type": "output_text"
+      }
+     ],
+     "id": "<id>",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "go_usage": {
+    "completion_tokens": 3,
+    "prompt_tokens": 10,
+    "reasoning": 7,
+    "total_tokens": 13
+   },
+   "go_event_order_matches": true,
+   "divergence": "Go and rr-responses agree on the synthesized event names; rr-responses additionally emits function_call_arguments.delta/done for tool calls."
+  }
+ ]
+}

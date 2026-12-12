@@ -467,6 +467,14 @@ impl WarpLane {
         }
     }
 
+    /// Replace the endpoint preference for the next rotate. The current
+    /// tunnel is untouched until `rotate`; the scanner cache can therefore be
+    /// reloaded before every redraw/retunnel (Go `poolEndpoints(scn.List())`).
+    pub fn set_endpoint_candidates(&mut self, primary: Option<String>, fallbacks: Vec<String>) {
+        self.cfg.endpoint = primary;
+        self.cfg.endpoints = fallbacks;
+    }
+
     /// Replace the account used for the next start/rotate. The current lane is
     /// untouched until `rotate`/`stop`.
     pub fn set_account_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {

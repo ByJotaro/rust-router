@@ -1,9 +1,24 @@
 name: ci
+
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
 jobs:
   check:
+    name: check (${{ matrix.os }})
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -11,28 +26,93 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux GUI build dependencies
+        with:
+          cache-on-failure: true
+
+      - name: Install Linux build and headless dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libx11-xcb-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libgl1-mesa-dev libegl1-mesa-dev xvfb
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+            build-essential pkg-config perl cmake \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libglu1-mesa-dev \
+            libfontconfig1-dev libfreetype6-dev \
+            xvfb
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Test (Linux, headless display)
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --workspace -- --test-threads=1
+
       - name: Test (Windows)
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: cargo test --workspace -- --test-threads=1
+
+      - name: Release build
+        run: cargo build --workspace --release
+
       - name: Panel headless smoke (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo run -p panel -- --headless --mock
+        run: xvfb-run -a cargo run -p panel -- --headless --mock --frames 3
+
       - name: Panel headless smoke (Windows)
         if: runner.os == 'Windows'
-        run: cargo run -p panel -- --headless --mock
-      - run: cargo build --workspace --release
+        run: cargo run -p panel -- --headless --mock --frames 3
+
+  linux-smoke:
+    name: linux stack smoke
+    needs: check
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install Linux build and headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libglu1-mesa-dev \
+            libfontconfig1-dev libfreetype6-dev \
+            xvfb
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Start stack and verify pool, gateway, UI, panel
+        env:
+          RR_CI_LOGDIR: ${{ github.workspace }}/.run/ci-smoke
+        run: xvfb-run -a bash scripts/ci-smoke.sh target/debug
+
+      - name: Upload smoke logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-smoke-logs
+          path: .run/ci-smoke
+          if-no-files-found: ignore

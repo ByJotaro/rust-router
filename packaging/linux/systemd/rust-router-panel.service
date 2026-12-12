@@ -1,0 +1,17 @@
+[Unit]
+Description=rust-router native panel (egui, no WebView)
+Documentation=file:@DOCDIR@/README.md
+After=graphical-session.target rust-router-arouter.service
+PartOf=graphical-session.target
+# The panel talks to the UI API on :9002 and the pool API on :8787.
+Wants=rust-router-arouter.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/rust-router/router.env
+ExecStart=@BINDIR@/rust-router-panel
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

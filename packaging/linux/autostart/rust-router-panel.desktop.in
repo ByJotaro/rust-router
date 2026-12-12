@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rust Router
+Comment=Start the rust-router panel at login
+Exec=@BINDIR@/rust-router-panel
+Icon=network-workgroup
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3

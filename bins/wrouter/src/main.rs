@@ -7,6 +7,7 @@
 
 mod accounts;
 mod config;
+mod control_store;
 mod scanner;
 mod warp_driver;
 
@@ -148,6 +149,20 @@ async fn main() -> ExitCode {
             "wrouter: create data root {}: {err}",
             cli.data_root.display()
         );
+        return ExitCode::from(2);
+    }
+    // Durable control state: import the Go-shaped JSON mirrors on first run,
+    // then recreate them from SQLite when they are missing before the driver,
+    // account registry and pool manager read them.
+    let persistence = match control_store::WrouterPersistence::open(&cli.data_root) {
+        Ok(persistence) => persistence,
+        Err(err) => {
+            eprintln!("wrouter: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = persistence.restore_files() {
+        eprintln!("wrouter: {err}");
         return ExitCode::from(2);
     }
 
@@ -384,25 +399,39 @@ async fn main() -> ExitCode {
 
     let accounts_dir = resolve_accounts_dir(&file_config, &cli.data_root, config_dir.as_deref());
     let control = Arc::new(Control::new());
-    let registry = Arc::new(WarpAccountRegistry::new_runtime(
-        accounts_dir.clone(),
-        cli.data_root.join("identity"),
-        cli.data_root.join("state.json"),
-        &file_config.accounts.rotate_mode,
-        file_config.accounts.rotate_interval_s as i64,
-        control.clone(),
+    let registry = Arc::new(control_store::StoreAccountRegistry::new(
+        Arc::new(WarpAccountRegistry::new_runtime(
+            accounts_dir.clone(),
+            cli.data_root.join("identity"),
+            cli.data_root.join("state.json"),
+            &file_config.accounts.rotate_mode,
+            file_config.accounts.rotate_interval_s as i64,
+            control.clone(),
+        )),
+        persistence.store(),
     ));
     let account_registry: Arc<dyn AccountRegistry> = registry.clone();
     let probe = Arc::new(WarpEndpointProbe::new(accounts_dir)).as_fn();
-    let scanner: Arc<dyn ServerScanner> = Arc::new(EndpointScanner::new(
-        cli.data_root.join("endpoints.json"),
-        cli.data_root.join("selected_endpoint"),
-        file_config.pool.endpoints.clone(),
-        file_config.server.scan_max_rtt_ms,
-        probe,
+    let scanner: Arc<dyn ServerScanner> = Arc::new(control_store::StoreEndpointScanner::new(
+        Arc::new(EndpointScanner::new(
+            cli.data_root.join("endpoints.json"),
+            cli.data_root.join("selected_endpoint"),
+            file_config.pool.endpoints.clone(),
+            file_config.server.scan_max_rtt_ms,
+            probe,
+        )),
+        persistence.store(),
     ));
     let manager =
         PoolManager::with_state_path(options, driver, Some(cli.data_root.join("state.json")));
+    // The pool manager owns `state.json` (Go shape). Mirror its operator
+    // settings into SQLite; `restore_files` already recovered a write that
+    // landed after the last mirror tick.
+    let pool_mirror = control_store::PoolStateMirror::start(
+        persistence.store(),
+        cli.data_root.join("state.json"),
+        Duration::from_millis(500),
+    );
     // Go `startRotate`/`SwapIP`: an automatic account swap must also
     // re-establish the serving data plane, otherwise lanes keep the previous
     // identity. Mirrors `swap_ip_common`: a disabled pool is "nothing to
@@ -536,6 +565,9 @@ async fn main() -> ExitCode {
     {
         eprintln!("wrouter: serve: {err}");
         return ExitCode::from(1);
+    }
+    if let Err(err) = pool_mirror.sync_now() {
+        tracing::warn!(error = %err, "final pool state mirror");
     }
     ExitCode::SUCCESS
 }

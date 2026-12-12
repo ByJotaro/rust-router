@@ -200,6 +200,20 @@ mod imp {
             SHOW.swap(false, Ordering::SeqCst)
         }
 
+        /// Post the same shell callback Windows sends on a tray left click.
+        /// Used by `panel --tray-selftest` to prove the click mapping without
+        /// a person clicking the icon.
+        pub fn simulate_left_click(&self) {
+            unsafe {
+                let _ = PostMessageW(
+                    self.hwnd,
+                    CALLBACK,
+                    TRAY_ID as WPARAM,
+                    WM_LBUTTONUP as LPARAM,
+                );
+            }
+        }
+
         pub fn take_test(&self) -> bool {
             TEST.swap(false, Ordering::SeqCst)
         }
@@ -247,6 +261,32 @@ mod imp {
 }
 
 pub use imp::Tray;
+
+/// Add the icon, post the Windows left-click callback, and verify the panel
+/// wake flag. This proves the Open mapping; the three menu labels are unit
+/// tested separately, and Quit is the same `QUIT` flag the menu sets.
+#[cfg(windows)]
+pub fn selftest() -> Result<(), String> {
+    let tray = imp::Tray::start().ok_or_else(|| {
+        "tray unavailable: Shell_NotifyIconW failed or the message window was not created"
+            .to_owned()
+    })?;
+    tray.simulate_left_click();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if tray.take_show() {
+            drop(tray);
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("tray left click did not raise the show flag within 2 s".to_owned())
+}
+
+#[cfg(not(windows))]
+pub fn selftest() -> Result<(), String> {
+    Err("tray is Windows-only in this build".to_owned())
+}
 
 #[cfg(test)]
 mod tests {

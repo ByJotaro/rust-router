@@ -485,6 +485,10 @@ pub struct PanelApp {
     palette: Palette,
     error: Option<String>,
     status: Option<StatusMsg>,
+    /// Last completed UI action, kept so a headless acceptance run can report
+    /// the backend answer next to the screen it came from.
+    last_result: Option<(String, ActionResult)>,
+    completed_actions: u64,
     last_refresh: Instant,
     auto_refresh: bool,
     logs: LogsState,
@@ -606,6 +610,8 @@ impl PanelApp {
             palette: PALETTE,
             error: None,
             status: None,
+            last_result: None,
+            completed_actions: 0,
             last_refresh: Instant::now(),
             auto_refresh: false,
             logs: LogsState::new(),
@@ -760,6 +766,24 @@ impl PanelApp {
         self.screen = screen;
     }
 
+    /// Open the provider detail screen; used by the headless screenshot/evidence
+    /// tour and by callers that deep-link from a provider name.
+    pub fn open_provider(&mut self, name: impl Into<String>) {
+        self.selected_provider = Some(name.into());
+        self.screen = Screen::ProviderDetail;
+    }
+
+    /// Show one journal branch (daemon/request/egress) for an evidence pass.
+    pub fn show_logs_branch(&mut self, branch: crate::journal::LogsBranch) {
+        self.screen = Screen::Logs;
+        self.journal.branch = branch;
+    }
+
+    /// Select the 90- or 365-day usage window before rendering the tab.
+    pub fn select_usage_days(&mut self, days: u32) {
+        self.usage.select_days(days);
+    }
+
     pub fn mode(&self) -> ApiMode {
         match &self.backend {
             Backend::Local(api) => api.mode(),
@@ -808,15 +832,43 @@ impl PanelApp {
         self.pool.error.as_deref()
     }
 
-    /// Drain background pool messages without drawing a frame. Used by the
-    /// headless CLI so its printed connection state reflects a completed
-    /// refresh, and by callers that own their own repaint loop.
+    /// Drain background pool, snapshot/action tasks, SSE events and remote
+    /// messages without drawing a frame. Used by the headless CLI and the
+    /// acceptance pass so printed state reflects completed work.
     pub fn poll_background(&mut self) {
         self.poll_pool();
+        self.poll_tasks();
+        self.poll_events();
+        self.drain_remote();
     }
 
     pub fn last_error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// True while a snapshot or action task owns the panel's single busy slot.
+    pub fn action_in_flight(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    /// Last completed action: the wire action name and the typed result.
+    pub fn last_result(&self) -> Option<(&str, &ActionResult)> {
+        self.last_result
+            .as_ref()
+            .map(|(name, result)| (name.as_str(), result))
+    }
+
+    /// Monotonic count of completed UI actions; a caller can wait for it to
+    /// advance instead of matching action names.
+    pub fn completed_actions(&self) -> u64 {
+        self.completed_actions
+    }
+
+    /// One-line status of the last action, as rendered in the top bar.
+    pub fn last_status(&self) -> Option<(&str, bool)> {
+        self.status
+            .as_ref()
+            .map(|status| (status.text.as_str(), status.ok))
     }
 
     pub fn snapshot_age(&self) -> Option<Duration> {
@@ -1036,6 +1088,14 @@ impl PanelApp {
     }
 
     fn poll_remote(&mut self, ctx: &egui::Context) {
+        let had_messages = self.drain_remote();
+        if had_messages {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Drain queued `LiveMsg` frames; returns true when anything arrived.
+    fn drain_remote(&mut self) -> bool {
         let mut pending = Vec::new();
         if let Backend::Remote(session) = &self.backend {
             while let Some(message) = session.try_recv() {
@@ -1043,7 +1103,7 @@ impl PanelApp {
             }
         }
         if pending.is_empty() {
-            return;
+            return false;
         }
         for message in pending {
             match message {
@@ -1095,7 +1155,7 @@ impl PanelApp {
                 }
             }
         }
-        ctx.request_repaint();
+        true
     }
 
     fn poll_pool(&mut self) {
@@ -1222,6 +1282,8 @@ impl PanelApp {
     /// status, secret, typed `data`, and screen-specific state transitions.
     fn finish_action(&mut self, action: &UiAction, result: ActionResult) {
         self.status = Some(self.action_status(action.name(), &result));
+        self.last_result = Some((action.name().to_owned(), result.clone()));
+        self.completed_actions = self.completed_actions.saturating_add(1);
         self.capture_secret(&result);
         if result.ok {
             self.capture_action_data(action, &result);
@@ -1278,6 +1340,9 @@ impl PanelApp {
             match action {
                 UiAction::SaveConfig { .. } => {
                     self.config.save_failed(result.message.clone());
+                }
+                UiAction::ConfigGet => {
+                    self.config.error = Some(result.message.clone());
                 }
                 UiAction::QueryRequests { .. } => {
                     self.journal.loading = false;
@@ -1348,6 +1413,17 @@ impl PanelApp {
                 });
             }
             UiAction::QueryEgress { .. } => self.journal.apply_egress(data),
+            UiAction::ConfigGet => {
+                if let Some(yaml) = data.get("config").and_then(|value| value.as_str()) {
+                    self.config.text = yaml.to_owned();
+                    self.config.synced = true;
+                    self.config.dirty = false;
+                    self.config.error = None;
+                    self.config.notice = Some("config loaded from daemon".to_owned());
+                } else {
+                    self.config.error = Some("config_get returned no config".to_owned());
+                }
+            }
             UiAction::UsageAnalytics { .. } => {
                 self.usage.loading = false;
                 if let Err(err) = self.usage.apply_analytics(data) {
@@ -2727,7 +2803,11 @@ impl PanelApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut edit.models)
                                     .desired_width(260.0)
-                                    .hint_text("empty = all, comma separated"),
+                                    .hint_text(tr(
+                                        lang,
+                                        "пусто = все, через запятую",
+                                        "empty = all, comma separated",
+                                    )),
                             );
                             ui.end_row();
                             ui.label(tr(lang, "Токены/день", "Tokens/day"));
@@ -4240,6 +4320,29 @@ impl PanelApp {
                     }
                     if ui.button(tr(lang, "Отключить", "Disconnect")).clicked() {
                         pending = Some(PoolAction::Disconnect);
+                    }
+                    // Same data plane, but through arouter's admin bridge; this
+                    // is the only path when the panel has no direct wrouter
+                    // token. Server is optional: empty lets wrouter pick.
+                    let gateway_server = pool.connect_server.clone();
+                    if ui
+                        .button(tr(lang, "Через шлюз", "Via gateway"))
+                        .on_hover_text(tr(
+                            lang,
+                            "proxy_connect через arouter /admin/proxy/connect",
+                            "proxy_connect through arouter /admin/proxy/connect",
+                        ))
+                        .clicked()
+                    {
+                        ui_actions.push(UiAction::ProxyConnect {
+                            server: gateway_server,
+                        });
+                    }
+                    if ui
+                        .button(tr(lang, "Стоп (шлюз)", "Stop (gateway)"))
+                        .clicked()
+                    {
+                        ui_actions.push(UiAction::ProxyDisconnect);
                     }
                 });
                 ui.add_space(6.0);
@@ -6119,6 +6222,14 @@ impl PanelApp {
         });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tr(lang, "Загрузить с демона", "Load from daemon"))
+                .on_hover_text("config_get: redacted YAML, unsaved edits are discarded")
+                .clicked()
+            {
+                self.config.saving = false;
+                pending = Some(UiAction::ConfigGet);
+            }
             if ui
                 .button(tr(lang, "Проверить", "Validate"))
                 .on_hover_text(tr(
@@ -8071,7 +8182,177 @@ impl eframe::App for PanelApp {
     }
 }
 
+/// How the native panel creates its graphics context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererChoice {
+    /// Glow on the hardware driver, unless this is a remote desktop session.
+    #[default]
+    Auto,
+    /// Always request a hardware OpenGL context.
+    Glow,
+    /// Force Mesa llvmpipe / software OpenGL (RDP, VM, broken GPU driver).
+    Software,
+}
+
+impl RendererChoice {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "glow" | "gl" | "hardware" => Some(Self::Glow),
+            "software" | "soft" | "mesa" | "llvmpipe" => Some(Self::Software),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Glow => "glow",
+            Self::Software => "software",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RendererPlan {
+    pub requested: RendererChoice,
+    /// `hardware` or `software`.
+    pub effective: &'static str,
+    pub remote_session: bool,
+    /// Mesa `opengl32.dll` directory used on Windows; `None` when not needed
+    /// or when the operator has to install Mesa.
+    pub software_dll_dir: Option<std::path::PathBuf>,
+    pub note: String,
+}
+
+fn remote_session() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetSystemMetrics has no pointers and always succeeds.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows_sys::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION,
+            ) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // X11 over SSH is not a reliable signal; a remote X server still has
+        // a real GLX stack unless the operator forces software.
+        std::env::var_os("SSH_CONNECTION").is_some()
+            && std::env::var_os("RR_PANEL_REMOTE_X11").is_none()
+    }
+}
+
+fn find_software_gl() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Some(dir) = std::env::var_os("RR_MESA_DIR") {
+            candidates.push(std::path::PathBuf::from(dir));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("mesa"));
+                candidates.push(parent.to_path_buf());
+            }
+        }
+        candidates
+            .into_iter()
+            .find(|dir| dir.join("opengl32.dll").is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Resolve the requested renderer without opening a window. `--renderer-check`
+/// prints this plan so an RDP/VM setup can be diagnosed before a driver error.
+pub fn plan_renderer(requested: RendererChoice) -> RendererPlan {
+    let remote = remote_session();
+    let software = match requested {
+        RendererChoice::Glow => false,
+        RendererChoice::Software => true,
+        RendererChoice::Auto => remote,
+    };
+    let software_dll_dir = if software { find_software_gl() } else { None };
+    let note = if software {
+        #[cfg(windows)]
+        {
+            match &software_dll_dir {
+                Some(dir) => format!(
+                    "software OpenGL: Mesa opengl32.dll from {} (RDP/VM path)",
+                    dir.display()
+                ),
+                None => "software OpenGL requested, but no Mesa opengl32.dll was found; \
+                         install mesa-dist-win and set RR_MESA_DIR (or place it in ./mesa next to panel.exe)"
+                    .to_owned(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            "software OpenGL via Mesa llvmpipe (LIBGL_ALWAYS_SOFTWARE=1)".to_owned()
+        }
+    } else {
+        "hardware OpenGL through the display driver".to_owned()
+    };
+    RendererPlan {
+        requested,
+        effective: if software { "software" } else { "hardware" },
+        remote_session: remote,
+        software_dll_dir,
+        note,
+    }
+}
+
+/// Prepare the process for a software GL context. On Windows this puts the
+/// Mesa directory ahead of System32 in the DLL search order; the system
+/// opengl32.dll is GDI Generic 1.1 and cannot host egui.
+pub fn prepare_renderer(plan: &RendererPlan) {
+    if plan.effective != "software" {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if let Some(dir) = &plan.software_dll_dir {
+            let mut wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: the buffer is NUL-terminated and lives for the call.
+            unsafe {
+                windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(wide.as_mut_ptr());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+    }
+}
+
+pub fn print_renderer_plan(plan: &RendererPlan) {
+    println!(
+        "renderer: requested={} effective={} remote_session={} mesa={}",
+        plan.requested.label(),
+        plan.effective,
+        plan.remote_session,
+        plan.software_dll_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "none".to_owned())
+    );
+    println!("  {}", plan.note);
+}
+
 pub fn run_native(app: PanelApp) -> eframe::Result<()> {
+    run_native_with(app, RendererChoice::Auto)
+}
+
+pub fn run_native_with(app: PanelApp, requested: RendererChoice) -> eframe::Result<()> {
+    let plan = plan_renderer(requested);
+    print_renderer_plan(&plan);
+    prepare_renderer(&plan);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -8083,11 +8364,35 @@ pub fn run_native(app: PanelApp) -> eframe::Result<()> {
     eframe::run_native(
         "rust-router panel",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             let mut app = app;
+            if let Some(gl) = &cc.gl {
+                // The driver strings are the only honest proof that an RDP
+                // session ended up on Mesa/llvmpipe instead of GDI Generic.
+                use eframe::glow::HasContext;
+                // SAFETY: the GL context is current on this thread during
+                // CreationContext; these queries take no pointers.
+                let (vendor, renderer, version) = unsafe {
+                    (
+                        gl.get_parameter_string(eframe::glow::VENDOR),
+                        gl.get_parameter_string(eframe::glow::RENDERER),
+                        gl.get_parameter_string(eframe::glow::VERSION),
+                    )
+                };
+                println!("panel: GL vendor={vendor} renderer={renderer} version={version}");
+            }
+            if let Ok(value) = std::env::var("RR_PANEL_EXIT_AFTER_MS") {
+                if let Ok(ms) = value.parse::<u64>() {
+                    let ctx = cc.egui_ctx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    });
+                }
+            }
             // The style is applied on the first update; nothing here needs a
             // WebView or a backend binding.
-            app.configure(&_cc.egui_ctx);
+            app.configure(&cc.egui_ctx);
             app.attach_tray(crate::tray::Tray::start());
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -8109,21 +8414,58 @@ pub struct HeadlessReport {
     pub logs: usize,
     /// Serialized snapshot size. This is a state estimate, not process memory.
     pub state_estimate_bytes: usize,
+    /// Text drawn in the final frame (buttons, labels, table cells). The
+    /// evidence tour uses this to prove what each screen actually rendered
+    /// without opening a window or taking a screenshot.
+    pub texts: Vec<String>,
+}
+
+const TEXT_EVIDENCE_LIMIT: usize = 400;
+const TEXT_EVIDENCE_CHARS: usize = 200;
+
+fn collect_labels(shape: &egui::Shape, out: &mut Vec<String>) {
+    if out.len() >= TEXT_EVIDENCE_LIMIT {
+        return;
+    }
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_labels(shape, out);
+            }
+        }
+        egui::Shape::Text(text) => {
+            let value = text.galley.text().trim();
+            if !value.is_empty() {
+                out.push(truncate_text(value, TEXT_EVIDENCE_CHARS));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Render the full shell into a raw egui context without creating a window.
 /// Used by `panel --headless` and tests; no GPU and no focus stealing.
 pub fn render_headless(app: &mut PanelApp, frames: usize) -> HeadlessReport {
+    render_headless_sized(app, frames, egui::vec2(1280.0, 800.0))
+}
+
+/// Same render at an arbitrary viewport. The evidence tour uses a tall
+/// viewport so sections below the normal fold (network logs/activity/
+/// connections, provider model editor) are painted and can be audited as
+/// text; the 60 fps gate stays at the real 1280x800 window.
+pub fn render_headless_sized(
+    app: &mut PanelApp,
+    frames: usize,
+    size: egui::Vec2,
+) -> HeadlessReport {
     let ctx = egui::Context::default();
     let mut raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 800.0),
-        )),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         ..Default::default()
     };
     let frames = frames.max(1);
     let mut shapes = 0;
+    let mut texts = Vec::new();
     let mut first_frame_ms = 0.0;
     let mut steady_total = Duration::ZERO;
     let mut steady_frames = 0_u64;
@@ -8139,6 +8481,10 @@ pub fn render_headless(app: &mut PanelApp, frames: usize) -> HeadlessReport {
             steady_frames += 1;
         }
         shapes = output.shapes.len();
+        texts.clear();
+        for clipped in &output.shapes {
+            collect_labels(&clipped.shape, &mut texts);
+        }
         output.drop_without_applying_deltas();
     }
     let (providers, lanes, keys, logs) = app
@@ -8163,7 +8509,7 @@ pub fn render_headless(app: &mut PanelApp, frames: usize) -> HeadlessReport {
         shapes_last: shapes,
         first_frame_ms,
         frame_avg_ms: steady_avg,
-        screen: (1280.0, 800.0),
+        screen: (size.x, size.y),
         providers,
         lanes,
         keys,
@@ -8173,6 +8519,7 @@ pub fn render_headless(app: &mut PanelApp, frames: usize) -> HeadlessReport {
             .as_ref()
             .map(PanelSnapshot::state_estimate_bytes)
             .unwrap_or(0),
+        texts,
     }
 }
 
@@ -8367,7 +8714,9 @@ mod tests {
             "the configured endpoint stays visible"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The suite runs many tests in parallel; a refused connect can take
+        // several seconds of retry backoff under that load.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while app.pool_snapshot().is_none() && Instant::now() < deadline {
             app.poll_background();
             std::thread::sleep(Duration::from_millis(10));
@@ -8460,5 +8809,125 @@ mod tests {
         logs.query = "gate".into();
         logs.refill(&entries);
         assert_eq!(logs.filtered, vec![0]);
+    }
+
+    #[test]
+    fn every_screen_renders_text_in_both_languages() {
+        let mut app = PanelApp::demo();
+        for (lang, home, bypass, combos, usage) in [
+            (
+                Lang::Ru,
+                "Главная",
+                "Bypass (proxy pool)",
+                "Комбо",
+                "Аналитика",
+            ),
+            (Lang::En, "Home", "Bypass (proxy pool)", "Combos", "Usage"),
+        ] {
+            app.prefs.lang = lang;
+            for screen in [
+                Screen::Home,
+                Screen::Keys,
+                Screen::Pool,
+                Screen::Settings,
+                Screen::Network,
+                Screen::Usage,
+                Screen::Combos,
+                Screen::Config,
+            ] {
+                app.set_screen(screen);
+                let report = render_headless(&mut app, 2);
+                assert!(
+                    report.shapes_last > 0 && !report.texts.is_empty(),
+                    "{:?} in {:?} must paint labels",
+                    screen,
+                    lang
+                );
+                let joined = report.texts.join("\n");
+                let expected = match screen {
+                    Screen::Home => home,
+                    Screen::Network => bypass,
+                    Screen::Combos => combos,
+                    Screen::Usage => usage,
+                    _ => continue,
+                };
+                if screen != Screen::Usage || lang == Lang::Ru {
+                    assert!(
+                        joined.contains(expected),
+                        "{:?}/{:?} texts missing {expected:?}: {joined:.300}",
+                        screen,
+                        lang
+                    );
+                }
+            }
+            // Provider detail carries the live editor fields.
+            app.open_provider("opencode");
+            let report = render_headless(&mut app, 2);
+            let joined = report.texts.join("\n");
+            assert!(
+                joined.contains("https://opencode.ai"),
+                "provider detail must render the base URL"
+            );
+            assert!(
+                joined.contains(if lang == Lang::Ru {
+                    "Ключи провайдера"
+                } else {
+                    "Provider keys"
+                }),
+                "provider detail must render its keys section"
+            );
+        }
+
+        // Each journal branch paints its own table/headline.
+        for branch in [
+            crate::journal::LogsBranch::Daemon,
+            crate::journal::LogsBranch::Request,
+            crate::journal::LogsBranch::Egress,
+        ] {
+            app.show_logs_branch(branch);
+            let report = render_headless(&mut app, 2);
+            assert!(!report.texts.is_empty(), "{branch:?} must paint text");
+        }
+
+        // Both usage windows stay renderable; 365 may honestly say it waits
+        // for analytics instead of reusing the 90-day snapshot.
+        app.set_screen(Screen::Usage);
+        app.select_usage_days(90);
+        assert!(!render_headless(&mut app, 2).texts.is_empty());
+        app.select_usage_days(365);
+        let wide = render_headless(&mut app, 2).texts.join("\n");
+        assert!(wide.contains("365"), "365-day selection is visible");
+    }
+
+    #[test]
+    fn renderer_choice_and_software_plan_are_honest() {
+        assert_eq!(RendererChoice::parse("auto"), Some(RendererChoice::Auto));
+        assert_eq!(RendererChoice::parse("GL"), Some(RendererChoice::Glow));
+        assert_eq!(
+            RendererChoice::parse("llvmpipe"),
+            Some(RendererChoice::Software)
+        );
+        assert_eq!(RendererChoice::parse("vulkan"), None);
+
+        let hardware = plan_renderer(RendererChoice::Glow);
+        assert_eq!(hardware.effective, "hardware");
+        assert!(!hardware.note.is_empty());
+
+        let software = plan_renderer(RendererChoice::Software);
+        assert_eq!(software.effective, "software");
+        #[cfg(windows)]
+        if let Some(dir) = &software.software_dll_dir {
+            assert!(dir.join("opengl32.dll").is_file(), "{}", dir.display());
+        }
+        #[cfg(not(windows))]
+        assert!(software.software_dll_dir.is_none());
+        #[cfg(windows)]
+        assert!(
+            software.note.contains("Mesa") || software.note.contains("mesa"),
+            "software note must name the Mesa fallback: {}",
+            software.note
+        );
+        #[cfg(not(windows))]
+        assert!(software.note.contains("llvmpipe"));
     }
 }

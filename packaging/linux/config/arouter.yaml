@@ -1,0 +1,19 @@
+# arouter production template. Installed as ~/.config/rust-router/arouter.yaml
+# only when no such file exists. Tokens come from router.env
+# (AROUTER_ADMIN_TOKEN / AROUTER_UI_TOKEN); provider keys are operator data.
+listen: 127.0.0.1:9001
+ui_listen: 127.0.0.1:9002
+mock: false
+
+# Add provider entries here (same schema as the Go config), for example:
+# providers:
+# - name: openai
+#   base_url: https://api.openai.com/v1
+#   api_keys: [sk-...]
+#   models: [gpt-4o-mini]
+providers: []
+
+control:
+  idempotency_ttl_seconds: 60
+
+prices: {}

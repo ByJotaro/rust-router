@@ -958,6 +958,9 @@ pub enum UiAction {
         #[serde(default)]
         config: String,
     },
+    /// Read the redacted YAML from the daemon (does not touch unsaved edits
+    /// until the operator explicitly loads it).
+    ConfigGet,
     ReloadConfig,
     QueryRequests {
         #[serde(default)]
@@ -1045,6 +1048,12 @@ pub enum UiAction {
         id: String,
     },
     BypassReset,
+    /// Bring the WARP data plane up through the gateway's wrouter bridge.
+    ProxyConnect {
+        #[serde(default)]
+        server: String,
+    },
+    ProxyDisconnect,
     /// One bounded chat completion through the live router (Go `API.Test`).
     ModelTest {
         #[serde(default)]
@@ -1085,6 +1094,7 @@ impl UiAction {
             Self::TestKey { .. } => "test_key",
             Self::SetKeyEnabled { .. } => "set_key_enabled",
             Self::SaveConfig { .. } => "save_config",
+            Self::ConfigGet => "config_get",
             Self::ReloadConfig => "reload_config",
             Self::QueryRequests { .. } => "query_requests",
             Self::RequestDetail { .. } => "request_detail",
@@ -1103,6 +1113,8 @@ impl UiAction {
             Self::BypassRun { .. } => "bypass_run",
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
+            Self::ProxyConnect { .. } => "proxy_connect",
+            Self::ProxyDisconnect => "proxy_disconnect",
             Self::ModelTest { .. } => "model_test",
             Self::DeepAILogin { .. } => "deepai_login",
         }
@@ -1124,6 +1136,7 @@ impl UiAction {
                 | Self::BypassCatalog
                 | Self::BypassState
                 | Self::SyncProviderModels { .. }
+                | Self::ConfigGet
         )
     }
 }

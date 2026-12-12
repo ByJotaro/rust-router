@@ -33,6 +33,9 @@ const POOL_UP: usize = 1;
 #[derive(Default)]
 struct FakePool {
     rotates: AtomicUsize,
+    connects: AtomicUsize,
+    disconnects: AtomicUsize,
+    connect_server: std::sync::Mutex<String>,
 }
 
 async fn pool_status() -> Response {
@@ -83,6 +86,30 @@ async fn pool_rotate(State(pool): State<Arc<FakePool>>) -> Response {
     axum::Json(json!({"rotated": true})).into_response()
 }
 
+async fn pool_connect(State(pool): State<Arc<FakePool>>, body: Bytes) -> Response {
+    let server = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    *pool.connect_server.lock().unwrap() = server;
+    pool.connects.fetch_add(1, Ordering::SeqCst);
+    axum::Json(json!({"status": "connected"})).into_response()
+}
+
+async fn pool_disconnect(State(pool): State<Arc<FakePool>>) -> Response {
+    pool.disconnects.fetch_add(1, Ordering::SeqCst);
+    axum::Json(json!({"status": "disconnected"})).into_response()
+}
+
+async fn deepai_exchange() -> Response {
+    axum::Json(json!({"api_key": "sk-deepai-loopback", "username": "tester"})).into_response()
+}
+
 async fn spawn(app: AxumRouter) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -98,6 +125,8 @@ async fn spawn_pool(pool: Arc<FakePool>) -> SocketAddr {
             .route("/api/v1/pool", get(pool_status))
             .route("/api/v1/pool/stats", get(pool_stats))
             .route("/api/v1/pool/rotate", post(pool_rotate))
+            .route("/api/v1/connect", post(pool_connect))
+            .route("/api/v1/disconnect", post(pool_disconnect))
             .route("/api/v2/pool/snapshot", get(pool_snapshot))
             .with_state(pool),
     )
@@ -110,6 +139,16 @@ async fn call(
     path: &str,
     token: Option<&str>,
 ) -> (StatusCode, Bytes) {
+    call_json(addr, method, path, token, None).await
+}
+
+async fn call_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    payload: Option<Value>,
+) -> (StatusCode, Bytes) {
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let mut builder = Request::builder()
         .method(method)
@@ -117,9 +156,16 @@ async fn call(
     if let Some(token) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
     }
+    let body = match payload {
+        Some(payload) => {
+            builder = builder.header("content-type", "application/json");
+            Bytes::from(payload.to_string())
+        }
+        None => Bytes::new(),
+    };
     let resp = tokio::time::timeout(
         Duration::from_secs(20),
-        client.request(builder.body(Full::new(Bytes::new())).unwrap()),
+        client.request(builder.body(Full::new(body)).unwrap()),
     )
     .await
     .expect("request timed out")
@@ -612,27 +658,9 @@ async fn removed_admin_subsystems_are_structured_501s() {
         ),
         (
             "POST",
-            "/admin/deepai/login",
-            "deepai_login_unavailable",
-            "browser",
-        ),
-        (
-            "POST",
             "/admin/opencode/config-merge",
             "opencode_config_merge_unavailable",
             "external agent",
-        ),
-        (
-            "POST",
-            "/admin/proxy/connect",
-            "proxy_control_external",
-            "wrouter",
-        ),
-        (
-            "POST",
-            "/admin/proxy/disconnect",
-            "proxy_control_external",
-            "wrouter",
         ),
     ];
     for (method, path, code, needle) in cases {
@@ -647,12 +675,145 @@ async fn removed_admin_subsystems_are_structured_501s() {
             "{path}: {message}"
         );
     }
+}
 
-    let (_, body) = call(addr, "POST", "/admin/proxy/connect", None).await;
-    assert_eq!(
-        value(&body)["error"]["replacement"],
-        "wrouter POST /api/v1/connect or /api/v1/disconnect"
+fn scratch_root(label: &str) -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = format!(
+        "D:/OMP_TMP/rr-gatewayfull/{label}-{}-{stamp}",
+        std::process::id()
     );
+    std::fs::create_dir_all(&path).expect("scratch root");
+    path
+}
+
+#[tokio::test]
+async fn admin_proxy_control_forwards_to_wrouter_and_the_ui_action_shares_it() {
+    let pool = Arc::new(FakePool::default());
+    let pool_addr = spawn_pool(pool.clone()).await;
+    let gw = Arc::new(Gateway::new(
+        Config {
+            pool_url: Some(format!("http://{pool_addr}")),
+            ..Default::default()
+        },
+        Arc::new(NoopLedger),
+    ));
+    let addr = spawn(gw.app()).await;
+
+    let (status, body) = call_json(
+        addr,
+        "POST",
+        "/admin/proxy/connect",
+        None,
+        Some(json!({"server": "node-7"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc = value(&body);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["status"], "connected");
+    assert_eq!(pool.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(*pool.connect_server.lock().unwrap(), "node-7");
+
+    // The panel uses the same handler through the UI action table.
+    let result = gw
+        .run_action(UiAction::ProxyConnect {
+            server: "node-8".into(),
+        })
+        .await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.data["status"], "connected");
+    assert_eq!(pool.connects.load(Ordering::SeqCst), 2);
+    assert_eq!(*pool.connect_server.lock().unwrap(), "node-8");
+
+    let (status, body) = call(addr, "POST", "/admin/proxy/disconnect", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(value(&body)["data"]["status"], "disconnected");
+    assert_eq!(pool.disconnects.load(Ordering::SeqCst), 1);
+    let result = gw.run_action(UiAction::ProxyDisconnect).await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(pool.disconnects.load(Ordering::SeqCst), 2);
+
+    // No pool is a stated refusal, not a 501 subsystem stub.
+    let bare = Gateway::new(Config::default(), Arc::new(NoopLedger));
+    let result = bare
+        .run_action(UiAction::ProxyConnect {
+            server: String::new(),
+        })
+        .await;
+    assert!(!result.ok);
+    assert!(result.message.contains("configured pool API"));
+}
+
+#[tokio::test]
+async fn admin_deepai_login_mints_through_a_loopback_exchange() {
+    let exchange_addr = spawn(AxumRouter::new().route("/exchange", post(deepai_exchange))).await;
+    let data_root = scratch_root("admin-deepai");
+    let gw = Arc::new(Gateway::new(
+        Config {
+            data_root: data_root.clone(),
+            ..Default::default()
+        },
+        Arc::new(NoopLedger),
+    ));
+    let exchange_url = format!("http://{exchange_addr}/exchange");
+    gw.set_deepai_mint(move || {
+        let exchange = exchange_url.clone();
+        let open = move |auth_url: &str| -> Result<(), String> {
+            let state = auth_url
+                .split("state=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .ok_or_else(|| "auth url has no state".to_string())?
+                .to_string();
+            let port: u16 = auth_url
+                .split("port=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .ok_or_else(|| "auth url has no port".to_string())?
+                .parse()
+                .map_err(|err| format!("auth port: {err}"))?;
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                if let Ok(mut socket) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    let request = format!(
+                        "GET /auth-callback?code=loopback-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(request.as_bytes());
+                    let mut sink = [0u8; 256];
+                    let _ = socket.read(&mut sink);
+                }
+            });
+            Ok(())
+        };
+        rr_gateway::deepai::login_with_exchange(&open, &exchange)
+    });
+    let addr = spawn(gw.app()).await;
+    let (status, body) = call_json(
+        addr,
+        "POST",
+        "/admin/deepai/login",
+        None,
+        Some(json!({"provider": "deepai-code"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let doc = value(&body);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["provider"], "deepai-code");
+    let provider = gw.router.provider("deepai-code").expect("provider minted");
+    assert!(
+        provider
+            .api_keys
+            .iter()
+            .any(|key| key == "sk-deepai-loopback"),
+        "minted key must be appended: {:?}",
+        provider.api_keys
+    );
+    let _ = std::fs::remove_dir_all(data_root);
 }
 
 #[tokio::test]

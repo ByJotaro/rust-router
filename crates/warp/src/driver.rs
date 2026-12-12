@@ -12,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::account::list_accounts;
 use crate::lane::{EgressInfo, LaneConfig, WarpLane};
@@ -103,6 +103,23 @@ pub struct WarpDriver {
     /// spreads over the configured SS/SOCKS5 paths instead of each lane
     /// picking the same first path.
     path_selector: Option<Arc<PathSelector>>,
+    /// `endpoints.json` written by the scanner. Reloaded before every
+    /// start/rotate, like Go `poolEndpoints(s.scn.List(), size)`.
+    endpoints_cache: PathBuf,
+    /// Live addresses from the last cache read, in pool-spread order.
+    endpoints: Mutex<Vec<String>>,
+    endpoints_mtime: Mutex<Option<SystemTime>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct CacheEndpoint {
+    addr: String,
+    #[serde(default)]
+    rtt_ms: i64,
+    #[serde(default)]
+    dead: bool,
+    #[serde(default)]
+    colo: Option<String>,
 }
 
 impl WarpDriver {
@@ -125,6 +142,11 @@ impl WarpDriver {
                 cfg.path_policy.clone(),
             ))
         });
+        let endpoints_cache = cfg
+            .accounts_dir
+            .parent()
+            .map(|dir| dir.join("endpoints.json"))
+            .unwrap_or_else(|| cfg.accounts_dir.join("endpoints.json"));
         Ok(Self {
             cfg,
             rt,
@@ -132,11 +154,72 @@ impl WarpDriver {
             binding: Mutex::new(HashSet::new()),
             starts: Mutex::new(HashMap::new()),
             path_selector,
+            endpoints_cache,
+            endpoints: Mutex::new(Vec::new()),
+            endpoints_mtime: Mutex::new(None),
         })
     }
 
     pub fn config(&self) -> &WarpDriverConfig {
         &self.cfg
+    }
+
+    /// Addresses currently used for new handshakes (cache order).
+    pub fn current_endpoints(&self) -> Vec<String> {
+        self.endpoints
+            .lock()
+            .map(|eps| eps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reload the scanner cache when its mtime changed. Returns the live
+    /// endpoint list: dead rows are dropped and the survivors are spread
+    /// across serving colos (Go `poolEndpoints` round-robins colo queues),
+    /// so a redraw does not hammer one anycast cluster. An unreadable or
+    /// empty cache leaves the previous list (or the configured endpoints)
+    /// intact instead of silently removing all candidates.
+    pub fn refresh_endpoints(&self) -> Vec<String> {
+        let mtime = std::fs::metadata(&self.endpoints_cache)
+            .and_then(|meta| meta.modified())
+            .ok();
+        {
+            let last = self
+                .endpoints_mtime
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if mtime.is_some() && *last == mtime {
+                return self.current_endpoints();
+            }
+        }
+        let rows = std::fs::read(&self.endpoints_cache)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<CacheEndpoint>>(&raw).ok());
+        if let Some(rows) = rows {
+            let mut alive: Vec<CacheEndpoint> = rows
+                .into_iter()
+                .filter(|row| !row.dead && !row.addr.trim().is_empty())
+                .collect();
+            if !alive.is_empty() {
+                let spread = spread_endpoints(&mut alive);
+                let mut current = self
+                    .endpoints
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                *current = spread.clone();
+                let mut last = self
+                    .endpoints_mtime
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                *last = mtime;
+                return spread;
+            }
+        }
+        let current = self.current_endpoints();
+        if current.is_empty() {
+            self.cfg.endpoints.clone()
+        } else {
+            current
+        }
     }
 
     /// Start a lane on the given slot and bind its SOCKS5/HTTP listeners to
@@ -212,6 +295,10 @@ impl WarpDriver {
                 self.rt.block_on(lane.stop());
             }
         }
+        // Pick up endpoints measured by a scan since the last start. Redraw
+        // and retunnel both funnel through here, so the fresh cache is used
+        // by recovery without a daemon restart.
+        let candidates = self.refresh_endpoints();
         // Reserve an identity atomically against live lanes AND other
         // starts in flight. A pinned account that lost the race (a legacy
         // duplicate binding, or two lanes asked for the same identity) is
@@ -230,16 +317,13 @@ impl WarpDriver {
             let lane = self.rt.block_on(async {
                 let mut cfg = LaneConfig::new(&account_dir, socks, http);
                 cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
-                    if self.cfg.endpoints.is_empty() {
+                    if candidates.is_empty() {
                         None
                     } else {
-                        Some(
-                            self.cfg.endpoints[(slot + start_seq) % self.cfg.endpoints.len()]
-                                .clone(),
-                        )
+                        Some(candidates[(slot + start_seq) % candidates.len()].clone())
                     }
                 });
-                cfg.endpoints = self.cfg.endpoints.clone();
+                cfg.endpoints = candidates.clone();
                 cfg.mtu = self.cfg.mtu;
                 cfg.tcp_buffer = self.cfg.tcp_buffer;
                 cfg.max_connections = self.cfg.max_connections;
@@ -316,6 +400,7 @@ impl WarpDriver {
         // identity: reserve it so a parallel start cannot bind the same
         // account while the handshake is rebuilt.
         let old_reservation = self.reserve_account(Some(&entry.account), None).ok();
+        let candidates = self.refresh_endpoints();
         let lane_arc = entry.lane.clone();
         let mut lane = match lane_arc.lock() {
             Ok(lane) => lane,
@@ -354,6 +439,20 @@ impl WarpDriver {
                     }
                 }
             }
+        }
+        if !candidates.is_empty() {
+            let seq = {
+                let mut starts = match self.starts.lock() {
+                    Ok(starts) => starts,
+                    Err(poison) => poison.into_inner(),
+                };
+                let counter = starts.entry(slot).or_insert(0);
+                let seq = *counter;
+                *counter = counter.saturating_add(1);
+                seq
+            };
+            let primary = candidates[(slot + seq) % candidates.len()].clone();
+            lane.set_endpoint_candidates(Some(primary), candidates.clone());
         }
         let result = self.rt.block_on(lane.rotate());
         let account = lane.account_dir().to_path_buf();
@@ -570,6 +669,48 @@ pub fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)
 }
 
+/// Spread live cache rows across colos (Go `poolEndpoints` round-robins the
+/// per-colo queues) and sort each queue by RTT.
+fn spread_endpoints(rows: &mut [CacheEndpoint]) -> Vec<String> {
+    rows.sort_by(|a, b| {
+        a.colo
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.colo.as_deref().unwrap_or(""))
+            .then(a.rtt_ms.cmp(&b.rtt_ms))
+            .then(a.addr.cmp(&b.addr))
+    });
+    let mut colo_order: Vec<String> = Vec::new();
+    let mut queues: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows.iter() {
+        let key = row.colo.clone().unwrap_or_default();
+        if !queues.contains_key(&key) {
+            colo_order.push(key.clone());
+        }
+        queues
+            .entry(key)
+            .or_default()
+            .push(row.addr.trim().to_string());
+    }
+    let total = rows.len();
+    let mut out = Vec::with_capacity(total);
+    loop {
+        let mut pushed = false;
+        for key in &colo_order {
+            if let Some(queue) = queues.get_mut(key) {
+                if !queue.is_empty() {
+                    out.push(queue.remove(0));
+                    pushed = true;
+                }
+            }
+        }
+        if !pushed || out.len() >= total {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +718,57 @@ mod tests {
     #[test]
     fn missing_accounts_dir_is_rejected() {
         assert!(WarpDriver::new(WarpDriverConfig::default()).is_err());
+    }
+
+    #[test]
+    fn scanner_cache_reload_spreads_live_colos_and_skips_dead_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "rr-warp-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let accounts = root.join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let cache = root.join("endpoints.json");
+        std::fs::write(
+            &cache,
+            r#"[
+              {"addr":"198.51.100.9:2408","rtt_ms":90,"dead":true,"colo":"AAA"},
+              {"addr":"198.51.100.2:908","rtt_ms":30,"colo":"BBB"},
+              {"addr":"198.51.100.3:2408","rtt_ms":100,"colo":"AAA"},
+              {"addr":"198.51.100.1:443","rtt_ms":10,"colo":"AAA"}
+            ]"#,
+        )
+        .unwrap();
+        let driver = WarpDriver::new(WarpDriverConfig {
+            accounts_dir: accounts,
+            endpoints: vec!["203.0.113.1:2408".into()],
+            ..WarpDriverConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            driver.refresh_endpoints(),
+            vec![
+                "198.51.100.1:443".to_string(),
+                "198.51.100.2:908".to_string(),
+                "198.51.100.3:2408".to_string()
+            ]
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            &cache,
+            r#"[{"addr":"198.51.100.7:2408","rtt_ms":5,"colo":"CCC"}]"#,
+        )
+        .unwrap();
+        assert_eq!(driver.refresh_endpoints(), vec!["198.51.100.7:2408"]);
+        // An empty/unreadable cache must not wipe the last good list.
+        std::fs::write(&cache, "[]").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(driver.refresh_endpoints(), vec!["198.51.100.7:2408"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -845,6 +845,14 @@ pub enum UiAction {
         #[serde(default)]
         provider: String,
     },
+    /// Bring the WARP data plane up through wrouter. `server` is the optional
+    /// wrouter server id; an empty value lets the daemon pick.
+    ProxyConnect {
+        #[serde(default)]
+        server: String,
+    },
+    /// Tear the WARP data plane down (Go GUI `ProxyDisconnect`).
+    ProxyDisconnect,
     /// Append API keys to a provider pool. `keys` accepts the panel's raw
     /// text too: entries may hold newlines or commas and are split, trimmed
     /// and deduplicated before they reach the config.
@@ -975,6 +983,8 @@ impl UiAction {
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
             Self::DeepAILogin { .. } => "deepai_login",
+            Self::ProxyConnect { .. } => "proxy_connect",
+            Self::ProxyDisconnect => "proxy_disconnect",
             Self::AddProviderKeys { .. } => "add_provider_keys",
             Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
             Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
@@ -2067,14 +2077,20 @@ impl Gateway {
     /// Go `DeepAILogin`: browser sign-in, loopback code capture, exchange and
     /// key append. The loopback listener and exchange are blocking, so they
     /// run on a blocking worker; the action worker stays free for other calls.
-    async fn deepai_login_action(&self, provider: &str) -> ActionResult {
+    pub(crate) async fn deepai_login_action(&self, provider: &str) -> ActionResult {
         let name = if provider.trim().is_empty() {
             crate::deepai::PROVIDER.to_string()
         } else {
             provider.trim().to_string()
         };
-        let minted = match tokio::task::spawn_blocking(move || {
-            crate::deepai::login(&crate::deepai::open_browser)
+        let mint = self
+            .deepai_mint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let minted = match tokio::task::spawn_blocking(move || match mint {
+            Some(mint) => mint(),
+            None => crate::deepai::login(&crate::deepai::open_browser),
         })
         .await
         {
@@ -2133,6 +2149,38 @@ impl Gateway {
             "username": minted.username,
             "key": masked,
         }))
+    }
+
+    /// Connect the WARP data plane through the configured wrouter API. The Go
+    /// GUI exposes `ProxyConnect`/`ProxyDisconnect` (`internal/gui/proxy.go:
+    /// 204-224`); the panel action and the admin route share this body.
+    pub(crate) async fn proxy_connect_action(&self, server: &str) -> ActionResult {
+        let Some(pool) = self.pool.clone() else {
+            return ActionResult::err(
+                "proxy control requires a configured pool API: set pool.url to the wrouter daemon",
+            );
+        };
+        match pool.connect_proxy(server.trim()).await {
+            Ok(status) => {
+                let body = json!({"status": status, "server": server.trim()});
+                ActionResult::ok(format!("proxy connect: {status}")).with_data(body)
+            }
+            Err(err) => ActionResult::err(format!("proxy connect: {err}")),
+        }
+    }
+
+    /// Disconnect the WARP data plane through the configured wrouter API.
+    pub(crate) async fn proxy_disconnect_action(&self) -> ActionResult {
+        let Some(pool) = self.pool.clone() else {
+            return ActionResult::err(
+                "proxy control requires a configured pool API: set pool.url to the wrouter daemon",
+            );
+        };
+        match pool.disconnect_proxy().await {
+            Ok(status) => ActionResult::ok(format!("proxy disconnect: {status}"))
+                .with_data(json!({"status": status})),
+            Err(err) => ActionResult::err(format!("proxy disconnect: {err}")),
+        }
     }
 
     /// Append keys to one provider pool through the normal provider overlay
@@ -3491,6 +3539,8 @@ impl Gateway {
             UiAction::BypassApply { id } => self.bypass_apply_action(&id),
             UiAction::BypassReset => self.bypass_reset_action(),
             UiAction::DeepAILogin { provider } => self.deepai_login_action(&provider).await,
+            UiAction::ProxyConnect { server } => self.proxy_connect_action(&server).await,
+            UiAction::ProxyDisconnect => self.proxy_disconnect_action().await,
             UiAction::AddProviderKeys { provider, keys } => self.add_provider_keys(&provider, keys),
             UiAction::TestKey {
                 provider,

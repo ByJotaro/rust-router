@@ -4,6 +4,7 @@
 //! explicit lane list needed by the first milestone. Unknown Go keys are
 //! ignored, so an existing config can be pointed at while we port fields.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -195,6 +196,31 @@ pub struct PoolConfig {
     pub lanes: Vec<LaneConfig>,
     pub health_interval_ms: u64,
     pub rotate_stagger_ms: u64,
+    /// Optional provider process this daemon owns (mihomo static fleet,
+    /// endpoint provider). Single-instance, stderr-logged, restart-backoff,
+    /// killed with the daemon. Empty means an externally managed fleet.
+    pub child: Option<ChildCfg>,
+    /// Maximum simultaneously draining replacement lanes.
+    pub replacement_slots: usize,
+    /// Drain window before a replaced lane is retired.
+    pub replacement_drain_s: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ChildCfg {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Log file; relative paths resolve under the pool data root.
+    pub log: String,
+    pub restart_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    /// 0 = unlimited.
+    pub max_restarts: u32,
+    pub stable_after_ms: u64,
+    pub stop_timeout_ms: u64,
 }
 
 impl Default for PoolConfig {
@@ -223,6 +249,9 @@ impl Default for PoolConfig {
             lanes: Vec::new(),
             health_interval_ms: 5000,
             rotate_stagger_ms: 0,
+            child: None,
+            replacement_slots: 8,
+            replacement_drain_s: 120,
         }
     }
 }
@@ -669,6 +698,9 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
                 "lanes",
                 "health_interval_ms",
                 "rotate_stagger_ms",
+                "child",
+                "replacement_slots",
+                "replacement_drain_s",
                 "countries",
                 "socks5_proxy",
                 "socks5_proxies",
@@ -837,7 +869,62 @@ pub fn build_pool_options(
         // WARP identities are account directories owned by the WARP driver;
         // the manager must not invent `acct-NN` placeholders for them.
         accounts_managed_by_driver: driver == DriverKind::Warp,
+        child: build_child_spec(pool, config_dir)?,
+        replacement_slots: pool.replacement_slots.clamp(1, 64),
+        replacement_drain_s: pool.replacement_drain_s.max(1),
     })
+}
+
+fn build_child_spec(
+    pool: &PoolConfig,
+    config_dir: Option<&Path>,
+) -> Result<Option<rr_pool::child::ChildSpec>, String> {
+    let Some(child) = &pool.child else {
+        return Ok(None);
+    };
+    if child.command.trim().is_empty() {
+        return Ok(None);
+    }
+    let command = child.command.trim();
+    // A bare command name is looked up through PATH (mihomo, cmd, sh); a
+    // path-like value resolves against the config directory so a copied
+    // config tree stays portable.
+    let command = if command.contains('/') || command.contains('\\') || command.starts_with('.') {
+        let resolved = resolve_path(command, config_dir);
+        // Drop `.` components so the child status/log shows one stable path.
+        resolved
+            .components()
+            .collect::<PathBuf>()
+            .display()
+            .to_string()
+    } else {
+        command.to_string()
+    };
+    let mut spec = rr_pool::child::ChildSpec::named(
+        if child.name.trim().is_empty() {
+            "mihomo"
+        } else {
+            child.name.trim()
+        },
+        command,
+    );
+    spec.args = child.args.clone();
+    spec.env = child.env.clone();
+    spec.log = child.log.clone();
+    if child.restart_backoff_ms > 0 {
+        spec.restart_backoff_ms = child.restart_backoff_ms;
+    }
+    if child.max_backoff_ms > 0 {
+        spec.max_backoff_ms = child.max_backoff_ms;
+    }
+    spec.max_restarts = child.max_restarts;
+    if child.stable_after_ms > 0 {
+        spec.stable_after_ms = child.stable_after_ms;
+    }
+    if child.stop_timeout_ms > 0 {
+        spec.stop_timeout_ms = child.stop_timeout_ms;
+    }
+    Ok(Some(spec))
 }
 
 /// Transport paths from `pool.paths_file`, `pool.paths` and the Go
@@ -1437,6 +1524,72 @@ pool:
         assert_eq!(options.size, 1);
         assert_eq!(options.seeds.len(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_supervision_and_replacement_defaults_are_mapped() {
+        let dir = scratch("child");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: static
+pool:
+  size: 1
+  replacement_slots: 3
+  replacement_drain_s: 45
+  static:
+    - "m1|127.0.0.1:28100|127.0.0.1:28101|"
+  child:
+    name: fleet
+    command: ./mock-child.exe
+    args: ["--port", "21100"]
+    env:
+      FLEET_MODE: static
+    log: fleet-child.log
+    restart_backoff_ms: 25
+    max_backoff_ms: 75
+    max_restarts: 4
+    stable_after_ms: 250
+    stop_timeout_ms: 500
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("pool.child")),
+            "{warnings:?}"
+        );
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        assert_eq!(options.replacement_slots, 3);
+        assert_eq!(options.replacement_drain_s, 45);
+        let child = options.child.expect("child spec");
+        assert_eq!(child.name, "fleet");
+        assert_eq!(
+            child.command,
+            dir.join("mock-child.exe").display().to_string()
+        );
+        assert_eq!(child.args, vec!["--port".to_string(), "21100".to_string()]);
+        assert_eq!(
+            child.env.get("FLEET_MODE").map(String::as_str),
+            Some("static")
+        );
+        assert_eq!(child.log, "fleet-child.log");
+        assert_eq!(child.restart_backoff_ms, 25);
+        assert_eq!(child.max_backoff_ms, 75);
+        assert_eq!(child.max_restarts, 4);
+        assert_eq!(child.stable_after_ms, 250);
+        assert_eq!(child.stop_timeout_ms, 500);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_defaults_are_off_and_replacement_bounds_match_manager_defaults() {
+        let cfg = FileConfig::default();
+        let options = build_pool_options(&cfg, None).unwrap();
+        assert!(options.child.is_none());
+        assert_eq!(options.replacement_slots, 8);
+        assert_eq!(options.replacement_drain_s, 120);
     }
 
     #[test]

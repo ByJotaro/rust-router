@@ -67,6 +67,12 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
         Value::Array(items) => {
             let mut state = InputState::default();
             for (index, item) in items.iter().enumerate() {
+                // Go decodes into `[]map[string]any`: a JSON `null` element
+                // becomes a nil map (empty item → skipped), while any other
+                // non-object makes the whole array decode fail.
+                if item.is_null() {
+                    continue;
+                }
                 push_input_item(&mut messages, &mut state, item, index)?;
             }
         }
@@ -83,11 +89,12 @@ pub fn to_chat(req: &ResponsesRequest, opts: &ChatRequestOptions) -> Result<Valu
         ));
     }
 
+    // Go validates the trimmed model but forwards the raw string verbatim
+    // (`responsesInToChat`), so `" m "` reaches the provider unchanged.
     let model = req
         .model
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| AdapterError::invalid("field 'model' is required"))?;
 
     let mut body = Map::new();
@@ -141,10 +148,12 @@ fn push_input_item(
 ) -> Result<(), AdapterError> {
     let obj = match item {
         Value::Object(obj) => obj,
+        // Go's `json.Unmarshal` into `[]map[string]any` rejects the whole
+        // array with this exact message; the index is not reported.
         _ => {
-            return Err(AdapterError::invalid(format!(
-                "input[{index}] must be an object"
-            )))
+            return Err(AdapterError::invalid(
+                "field 'input' must be a string or an array of input items",
+            ))
         }
     };
     let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
@@ -219,14 +228,23 @@ fn push_function_call_item(
         Some(name) if !name.is_empty() => name,
         _ => "tool",
     };
+    // Go reads `call_id` as a string first and only then falls back to `id`;
+    // a non-string `call_id` (number/null) is treated as absent, not as a
+    // reason to skip the `id` fallback.
     let call_id = match obj
         .get("call_id")
-        .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
         Some(id) => id.to_string(),
-        None => format!("call_in_{index}"),
+        None => match obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => format!("call_in_{index}"),
+        },
     };
     let arguments = arguments_text(obj.get("arguments"));
 
@@ -323,34 +341,31 @@ fn tools_to_chat(raw: Option<&Value>) -> Result<Option<Value>, AdapterError> {
             continue;
         }
         let function = obj.get("function").and_then(Value::as_object);
-        // Go's `responseToolFields`: a nested chat function is consulted
-        // first, then the flat responses shape, then the defaults.
-        let name = function
-            .and_then(|f| f.get("name"))
+        // Go's `responsesToolsToChat` reads the flat fields first and only
+        // falls back to the nested `function.name` when the flat name is
+        // missing: description/parameters/strict are flat-only.
+        let name = obj
+            .get("name")
             .and_then(Value::as_str)
-            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .or_else(|| function.and_then(|f| f.get("name")).and_then(Value::as_str))
             .unwrap_or("");
         if name.is_empty() {
             // Unnamed tools can never validate upstream; drop instead of
             // turning the whole turn into a 400.
             continue;
         }
-        let description = function
-            .and_then(|f| f.get("description"))
+        let description = obj
+            .get("description")
             .and_then(Value::as_str)
-            .or_else(|| obj.get("description").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .unwrap_or(name);
-        let parameters = function
-            .and_then(|f| f.get("parameters"))
+        let parameters = obj
+            .get("parameters")
             .filter(|value| !value.is_null())
-            .or_else(|| obj.get("parameters").filter(|value| !value.is_null()))
             .cloned()
             .unwrap_or_else(empty_parameters);
-        let strict = function
-            .and_then(|f| f.get("strict"))
-            .filter(|value| !value.is_null())
-            .or_else(|| obj.get("strict").filter(|value| !value.is_null()));
+        let strict = obj.get("strict").filter(|value| !value.is_null());
         let mut function_obj = Map::new();
         function_obj.insert("name".into(), Value::String(name.to_string()));
         function_obj.insert("description".into(), Value::String(description.to_string()));

@@ -141,13 +141,17 @@ keeps existing keys; `models: []` means wildcard; `disabled_models: []` clears;
 {"action":"bypass_catalog"}
 // data: {catalog:[{id,axis,value,label,schema,reverse}], active, template, default_model,
 //        feature_enabled, recipe:"base -> variant -> base"}
-{"action":"bypass_state"} // unsupported in this build (truthful error)
+{"action":"bypass_state"} // data: live sweep store {running,phase,started_at,finished_at,fresh,lanes,rows,active,error}
 {"action":"bypass_run","fresh":8,"model":"deepseek-v4.1-flash-free","all_params":false}
-// validates/clamps the form (fresh 1..5, default 3); execution requires RR_BYPASS_RUN=1
-// AND a router provider/egress-forcing hook, so this build returns an explicit unsupported
-// error with data.plan and data.missing_hook instead of faking a sweep.
-{"action":"bypass_apply","id":""} // unsupported in this build
-{"action":"bypass_reset"} // unsupported in this build
+// validates/clamps the form; starts the sweep against the current pool (disabled only by
+// RR_BYPASS_DISABLE or legacy RR_BYPASS_RUN=0); data: the live state. Poll bypass_state
+// until phase=done, then apply the winning row.
+{"action":"bypass_apply","id":""} // adopts the winning row: persists bypass_override.json and the
+// active identity (tool_kit/ua/session/model); data: the live state incl. active
+{"action":"bypass_reset"} // clears the active identity and removes bypass_override.json; data: the live state
+{"action":"proxy_connect","server":""} // wrouter POST /api/v1/connect; empty server lets wrouter pick;
+// data: {status,message}; without a configured pool it is a stated ok:false refusal, not a 501
+{"action":"proxy_disconnect"} // wrouter POST /api/v1/disconnect; data: {status,message}
 {"action":"rotate_pool","n":5}
 {"action":"redraw_lane","proxy":""} // data: {proxy}; real pool /api/v1/pool/redraw result
 {"action":"test_key","provider":"p","key_id":"<hash>","model":null}

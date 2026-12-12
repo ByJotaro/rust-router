@@ -7,6 +7,7 @@
 //! stand, [`driver::StaticDriver`] serves externally managed fronts.
 
 pub mod api;
+pub mod child;
 pub mod control;
 pub mod driver;
 pub mod error;

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Panel launcher for the Linux desktop entry and the panel systemd unit.
+# Reads tokens from router.env; never embeds a token in a .desktop file.
+set -euo pipefail
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+env_file=$config_home/rust-router/router.env
+if [ -f "$env_file" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$env_file"
+  set +a
+fi
+
+ui_token=${RR_UI_TOKEN:-${AROUTER_UI_TOKEN:-}}
+pool_token=${RR_POOL_TOKEN:-${WROUTER_TOKEN:-}}
+if [ -z "$ui_token" ]; then
+  echo "rust-router-panel: no UI token; put AROUTER_UI_TOKEN=... in $env_file" >&2
+  exit 2
+fi
+if [ -z "$pool_token" ]; then
+  echo "rust-router-panel: no pool token; put WROUTER_TOKEN=... in $env_file" >&2
+  exit 2
+fi
+
+bindir=${RR_BINDIR:-$HOME/.local/bin}
+exec "$bindir/panel" \
+  --api "${RR_UI_URL:-http://127.0.0.1:9002}" \
+  --token "$ui_token" \
+  --pool-api "${RR_POOL_URL:-http://127.0.0.1:8787}" \
+  --pool-token "$pool_token" \
+  --lang "${RR_LANG:-ru}"

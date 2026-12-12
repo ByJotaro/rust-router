@@ -493,10 +493,10 @@ struct StatusBody {
     rotate_interval_s: u64,
     mode: String,
     tun_up: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    // Go Status has no omitempty on these two: the panel reads an empty
+    // string, not a missing key, while TUN is down.
     tun_adapter: String,
     connecting: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
     connect_step: String,
     helper_ram_mb: u64,
     helper_heap_mb: u64,
@@ -611,7 +611,7 @@ fn status_snapshot(state: &AppState) -> StatusBody {
         last_error: String::new(),
         version: env!("CARGO_PKG_VERSION"),
         pool_enabled: status.enabled,
-        pool_active: stats.up,
+        pool_active: stats.serving,
         pool_backends: status.backends,
         pool_size: status.size,
         pool_unique: stats.unique_egresses,
@@ -629,6 +629,10 @@ fn status_snapshot(state: &AppState) -> StatusBody {
 struct AccountsBody {
     accounts: Vec<AccountView>,
     active: String,
+    /// Go panel `AccountLimit`: the hard cap for registration.
+    limit: usize,
+    /// Free registration slots (`limit - accounts.len()`).
+    slots: usize,
 }
 
 fn server_error(message: impl Into<String>) -> Response {
@@ -719,7 +723,18 @@ async fn v1_mode_set(State(state): State<AppState>, body: Bytes) -> Response {
 
 async fn v1_accounts(State(state): State<AppState>) -> Response {
     match accounts_snapshot(&state) {
-        Ok((accounts, active)) => json_response(StatusCode::OK, &AccountsBody { accounts, active }),
+        Ok((accounts, active)) => {
+            let slots = ACCOUNT_LIMIT.saturating_sub(accounts.len());
+            json_response(
+                StatusCode::OK,
+                &AccountsBody {
+                    accounts,
+                    active,
+                    limit: ACCOUNT_LIMIT,
+                    slots,
+                },
+            )
+        }
         Err(response) => response,
     }
 }
@@ -1423,9 +1438,23 @@ async fn v1_redraw(State(state): State<AppState>, body: Bytes) -> Response {
             if !res.public_ip.is_empty() {
                 body["public_ip"] = json!(res.public_ip);
             }
+            if res.replacement {
+                body["replacement"] = json!(true);
+                body["replaced_id"] = json!(res.replaced_id);
+            }
             state.control.record_activity(
                 "pool.redraw",
-                format!("slot={} id={} state={}", res.slot, res.id, res.state),
+                format!(
+                    "slot={} id={} state={}{}",
+                    res.slot,
+                    res.id,
+                    res.state,
+                    if res.replacement {
+                        format!(" replacement_of={}", res.replaced_id)
+                    } else {
+                        String::new()
+                    }
+                ),
                 true,
                 "",
             );
@@ -2925,6 +2954,138 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn v1_accounts_reports_the_go_account_limit() {
+        let app = test_app_with_services(
+            Arc::new(FakeRegistry::with_ids(&["acct-a", "acct-b"])),
+            Arc::new(FakeScanner::new()),
+        );
+        let (status, body) = call(&app, "GET", "/api/v1/accounts", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(body["limit"], 1000);
+        assert_eq!(body["slots"], 998);
+    }
+
+    #[tokio::test]
+    async fn mode_get_round_trips_the_armed_mode() {
+        let (app, _) = test_app();
+        let (status, body) = call(&app, "GET", "/api/v1/mode", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"proxy\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        let (status, body) = call(&app, "GET", "/api/v1/mode", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        // TUN is not implemented; the route still reports honestly instead of
+        // pretending the VPN came up (docs/DROPPED evidence).
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"vpn\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "NOT_IMPLEMENTED");
+    }
+
+    #[tokio::test]
+    async fn pool_stats_status_and_servers_expose_the_go_fields() {
+        let app =
+            test_app_with_services(Arc::new(FakeRegistry::new()), Arc::new(FakeScanner::new()));
+        let (status, stats) =
+            call(&app, "GET", "/api/v1/pool/stats", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "enabled",
+            "state",
+            "size",
+            "total",
+            "serving",
+            "up",
+            "starting",
+            "down",
+            "unique_egresses",
+            "anycast_egresses",
+            "acquire_total",
+            "acquire_ok",
+            "acquire_fail",
+            "release_total",
+            "rotate_total",
+            "restarts",
+            "backends",
+            "lanes",
+        ] {
+            assert!(
+                stats.get(key).is_some(),
+                "pool/stats missing {key}: {stats}"
+            );
+        }
+        assert!(stats["unique_egresses"].is_u64());
+        assert!(stats["anycast_egresses"].is_u64());
+        let backend = &stats["backends"][0];
+        assert!(backend["managed"].is_boolean() || backend["managed"].is_null());
+
+        let (status, body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "connected",
+            "active_account_id",
+            "public_ip",
+            "warp_on",
+            "latency_ms",
+            "socks_addr",
+            "http_addr",
+            "server",
+            "rotate_mode",
+            "rotate_interval_s",
+            "mode",
+            "tun_up",
+            "tun_adapter",
+            "connecting",
+            "connect_step",
+            "helper_ram_mb",
+            "helper_heap_mb",
+            "main_ram_mb",
+            "admin",
+            "version",
+            "pool_enabled",
+            "pool_active",
+            "pool_backends",
+            "pool_size",
+            "pool_unique",
+            "pool_anycast",
+            "pool_rotation",
+            "proxy_auth_mode",
+            "proxy_requests",
+            "proxy_failures",
+            "proxy_rejected",
+            "egress_semantics",
+        ] {
+            assert!(body.get(key).is_some(), "status missing {key}: {body}");
+        }
+        assert_eq!(body["pool_active"], stats["serving"]);
+
+        let (status, body) = call(&app, "GET", "/api/v1/servers", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let servers = body["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        for key in ["addr", "rtt_ms", "scanned_at"] {
+            assert!(servers[0].get(key).is_some(), "server missing {key}");
+        }
     }
 
     #[tokio::test]

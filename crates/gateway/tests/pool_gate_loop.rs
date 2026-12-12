@@ -451,8 +451,22 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
     );
 
     let bodies = upstream_state.bodies.lock().unwrap().clone();
-    assert!(bodies.len() >= 2, "one refused attempt and one accepted");
-    assert_eq!(bodies[0], bodies[1], "the retry must carry the same body");
+    // A recovery probe (gate probe body) also reaches the upstream; it is not
+    // the client retry. Compare only the two bodies that carry the client
+    // prompt "hi".
+    let attempts: Vec<_> = bodies
+        .iter()
+        .filter(|body| String::from_utf8_lossy(body).contains("\"hi\""))
+        .collect();
+    assert!(
+        attempts.len() >= 2,
+        "one refused attempt and one accepted: {} bodies",
+        bodies.len()
+    );
+    assert_eq!(
+        attempts[0], attempts[1],
+        "the retry must carry the same body"
+    );
 
     let auth = upstream_state.auth.lock().unwrap().clone();
     // The free gate authenticates the public client, not the configured

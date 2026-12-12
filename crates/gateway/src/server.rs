@@ -127,6 +127,11 @@ struct ControlRequest {
     grant: Option<QuotaGrant>,
 }
 
+/// Test seam for the DeepAI desktop sign-in: production leaves this empty and
+/// `deepai_login_action` runs the real loopback listener plus exchange.
+pub type DeepaiMint =
+    Arc<dyn Fn() -> Result<crate::deepai::MintedKey, String> + Send + Sync + 'static>;
+
 pub struct Gateway {
     pub router: Arc<Router>,
     pub ledger: Arc<dyn Ledger>,
@@ -157,6 +162,8 @@ pub struct Gateway {
     pub started: Instant,
     pub(crate) revoked_keys: Mutex<HashSet<String>>,
     pub(crate) client: HyperClient<HttpConnector, Full<Bytes>>,
+    /// Overrides the real DeepAI mint in tests; `None` in production.
+    pub(crate) deepai_mint: Mutex<Option<DeepaiMint>>,
     counter: AtomicU64,
 }
 
@@ -354,6 +361,7 @@ impl Gateway {
             started,
             revoked_keys: Mutex::new(HashSet::new()),
             client: ui_api::new_http_client(),
+            deepai_mint: Mutex::new(None),
             counter: AtomicU64::new(1),
         })
     }
@@ -366,6 +374,18 @@ impl Gateway {
             .config_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.into());
+    }
+
+    /// Replace the DeepAI mint with a test double. Production never calls it,
+    /// so the real loopback sign-in remains the only live path.
+    pub fn set_deepai_mint<F>(&self, mint: F)
+    where
+        F: Fn() -> Result<crate::deepai::MintedKey, String> + Send + Sync + 'static,
+    {
+        *self
+            .deepai_mint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(mint));
     }
 
     /// Config file backing this gateway, when it was started from one.
@@ -416,19 +436,13 @@ impl Gateway {
                 "/admin/actions/{action}",
                 post(admin_module_action_unavailable),
             )
-            .route("/admin/deepai/login", post(admin_deepai_unavailable))
+            .route("/admin/deepai/login", post(admin_deepai_login))
             .route(
                 "/admin/opencode/config-merge",
                 post(admin_opencode_merge_unavailable),
             )
-            .route(
-                "/admin/proxy/connect",
-                post(admin_proxy_control_unavailable),
-            )
-            .route(
-                "/admin/proxy/disconnect",
-                post(admin_proxy_control_unavailable),
-            )
+            .route("/admin/proxy/connect", post(admin_proxy_connect))
+            .route("/admin/proxy/disconnect", post(admin_proxy_disconnect))
             .route("/admin/bypass", get(admin_bypass_state))
             .route("/admin/bypass/run", post(admin_bypass_run))
             .route("/admin/bypass/apply", post(admin_bypass_apply))
@@ -2578,17 +2592,31 @@ async fn admin_module_action_unavailable(State(gw): State<Arc<Gateway>>, req: Re
     )
 }
 
-/// Go GUI `DeepAILogin` mints a provider key through a browser/social login.
-/// No browser session or credential store exists here, so nothing is minted.
-async fn admin_deepai_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+/// Go GUI `DeepAILogin`: browser sign-in, loopback code capture, exchange and
+/// provider-key append. The route delegates to the same action the panel uses,
+/// so both surfaces mint through one implementation.
+async fn admin_deepai_login(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
-    admin_unavailable(
-        "deepai_login_unavailable",
-        "DeepAI social login is not ported: the Go GUI opened a browser session and minted provider keys; the Rust gateway has no browser/credential path and will not fake one. Configure the provider key through the panel/action surface",
-        Some("POST /api/v1/ui/actions (upsert_provider / add_provider_keys)"),
-    )
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Body {
+        provider: String,
+    }
+    let body = match to_bytes(req.into_body(), 1 << 20).await {
+        Ok(body) => body,
+        Err(_) => return admin_bad_request("deepai login body is too large"),
+    };
+    let body: Body = if body.is_empty() {
+        Body::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(err) => return admin_bad_request(&format!("invalid deepai login body: {err}")),
+        }
+    };
+    admin_action_response(gw.deepai_login_action(&body.provider).await)
 }
 
 /// Go GUI `OpenCodeConfigMerge` rewrites an external agent's config file.
@@ -2607,18 +2635,38 @@ async fn admin_opencode_merge_unavailable(
     )
 }
 
-/// Go GUI `ProxyConnect`/`ProxyDisconnect` control the embedded WARP engine.
-/// In the Rust stack the wrouter daemon owns that control plane, so the
-/// gateway points at the live replacement instead of pretending to connect.
-async fn admin_proxy_control_unavailable(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+/// Go GUI `ProxyConnect`: the wrouter daemon owns the WARP engine, so the
+/// gateway forwards the operator's request to its control plane.
+async fn admin_proxy_connect(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if let Err(response) = admin_guard(&gw, req.headers()) {
         return response;
     }
-    admin_unavailable(
-        "proxy_control_external",
-        "the gateway does not own the WARP engine: proxy connect/disconnect is a wrouter control-plane action, not a gateway action",
-        Some("wrouter POST /api/v1/connect or /api/v1/disconnect"),
-    )
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Body {
+        server: String,
+    }
+    let body = match to_bytes(req.into_body(), 1 << 20).await {
+        Ok(body) => body,
+        Err(_) => return admin_bad_request("proxy connect body is too large"),
+    };
+    let body: Body = if body.is_empty() {
+        Body::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(err) => return admin_bad_request(&format!("invalid proxy connect body: {err}")),
+        }
+    };
+    admin_action_response(gw.proxy_connect_action(&body.server).await)
+}
+
+/// Go GUI `ProxyDisconnect`, forwarded to wrouter's data-plane teardown.
+async fn admin_proxy_disconnect(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    if let Err(response) = admin_guard(&gw, req.headers()) {
+        return response;
+    }
+    admin_action_response(gw.proxy_disconnect_action().await)
 }
 
 /// Manual emergency bypass: read the current sweep state (catalog, active
