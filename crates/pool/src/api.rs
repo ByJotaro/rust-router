@@ -1304,14 +1304,23 @@ async fn v1_pool_set(State(state): State<AppState>, body: Bytes) -> Response {
             "country pools are not supported by this build",
         ));
     }
-    if let Err(err) = state.pool.set_enabled(req.enabled) {
-        state.control.record_activity(
-            "pool.set",
-            format!("enabled={} size={}", req.enabled, req.size),
-            false,
-            &err.message,
-        );
-        return v1_error(err);
+    // The Go wire shape sends `{enabled:true,size:N}` for a resize, and the
+    // Go PoolSet treats enabling an already-enabled pool as a conflict. That
+    // made `set_size` unusable on a live pool (the arouter's recovery spare
+    // got 409 "pool already enabled"), so growth is now an explicit resize:
+    // when the pool is already enabled and a positive size is requested,
+    // skip the toggle and resize in place.
+    let already_enabled = state.pool.status().enabled;
+    if !(already_enabled && req.enabled && req.size > 0) {
+        if let Err(err) = state.pool.set_enabled(req.enabled) {
+            state.control.record_activity(
+                "pool.set",
+                format!("enabled={} size={}", req.enabled, req.size),
+                false,
+                &err.message,
+            );
+            return v1_error(err);
+        }
     }
     if req.size > 0 {
         if let Err(err) = state.pool.set_size(req.size) {
@@ -2164,18 +2173,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_enabling_an_enabled_pool_is_conflict() {
+    async fn v1_enabling_an_enabled_pool_without_size_is_conflict() {
         let (app, _) = test_app();
         let (status, body) = call(
             &app,
             "POST",
             "/api/v1/pool",
             Some("test-token"),
-            Some("{\"enabled\":true,\"size\":4}"),
+            Some("{\"enabled\":true}"),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["message"], "pool already enabled");
+    }
+
+    #[tokio::test]
+    async fn v1_resize_while_enabled_succeeds() {
+        let (app, manager) = test_app();
+        let before = manager.status().size;
+        let target = before + 2;
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool",
+            Some("test-token"),
+            Some(&format!("{{\"enabled\":true,\"size\":{target}}}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["size"].as_u64().unwrap() as usize, target);
+        assert_eq!(manager.status().size, target);
     }
 
     #[tokio::test]

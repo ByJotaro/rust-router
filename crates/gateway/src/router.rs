@@ -54,6 +54,11 @@ const GATE_ATTEMPTS_DEFAULT: u32 = 4096;
 /// budget only inside 50 s of the turn start.
 const GATE_SWEEP_BUDGET: Duration = Duration::from_secs(20);
 const GATE_SWEEP_BUDGET_BIG: Duration = Duration::from_secs(30);
+/// Leases one gate attempt may discard as recovering/refused before it
+/// reports "no usable egress" instead of sending a client body into a
+/// probe-only lane. The pool is re-queried for every skip, so a healthy lane
+/// anywhere in the set is still reachable.
+const GATE_ACQUIRE_SKIP_LIMIT: usize = 128;
 const GATE_BIG_BODY: usize = 256 * 1024;
 const GATE_SESSION_SWAP_BOUND: Duration = Duration::from_secs(50);
 const GATE_ATTEMPT_MIN: Duration = Duration::from_secs(3);
@@ -1411,6 +1416,53 @@ impl Router {
         ok > 0 && unix_ms().saturating_sub(ok) < 90_000
     }
 
+    /// A lane in the recovery pool (or already refused in this sweep) must
+    /// never receive a client turn: recovery jobs own it exclusively for
+    /// redraw + gate probes. Go `pick` consults both the refused set and
+    /// `enterRecovery`; the Rust gate loop leases from the pool directly, so
+    /// the filter has to sit on the lease path.
+    fn gate_lane_excluded(&self, lane_id: &str, refused: &HashSet<String>) -> bool {
+        if refused.contains(lane_id) {
+            return true;
+        }
+        self.gate_recovering
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(lane_id)
+    }
+
+    /// Lease a lane that may serve a client turn. A recovering or
+    /// already-refused lease is released and the next one is taken, so a 429
+    /// never redirects the same request back into the lane it just burned.
+    /// A bounded scan avoids an infinite lease/release loop; when every lane
+    /// is recovering the turn fails with a 503, never a client body in a
+    /// probe-only lane.
+    async fn acquire_serving_lane(
+        &self,
+        pool: &PoolClient,
+        refused: &HashSet<String>,
+        deadline: Option<Instant>,
+    ) -> Result<PoolLane, String> {
+        for _ in 0..GATE_ACQUIRE_SKIP_LIMIT {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err("sweep budget spent before a serving lane".into());
+            }
+            let lane = pool.acquire().await?;
+            if self.gate_lane_excluded(&lane.id, refused) {
+                if let Err(e) = pool.release(&lane.lease_id).await {
+                    tracing::warn!(
+                        lane = %lane.id,
+                        error = %e,
+                        "gate acquire: releasing a recovering/refused lane failed"
+                    );
+                }
+                continue;
+            }
+            return Ok(lane);
+        }
+        Err("every acquired lane is in recovery or refused".into())
+    }
+
     /// Put one refused lane into the recovery pool: redraw, then probe the
     /// gate until it answers 200. The lane is parked out of the pick set with
     /// no timer; only the probe returns it. This is the Go `enterRecovery` /
@@ -2362,7 +2414,12 @@ impl Router {
                         };
                         if proxy.is_none() {
                             proxy = if let Some(pool) = &self.pool {
-                                match pool.acquire().await {
+                                let refused = gate_state
+                                    .as_ref()
+                                    .map(|state| state.refused_lanes.clone())
+                                    .unwrap_or_default();
+                                let deadline = gate_state.as_ref().map(|state| state.deadline);
+                                match self.acquire_serving_lane(pool, &refused, deadline).await {
                                     Ok(lane) => {
                                         public_ip = lane.public_ip.clone();
                                         let proxy = lane.proxy_url.clone();
@@ -2470,7 +2527,14 @@ impl Router {
                         )> = None;
                         if should_hedge {
                             if let Some(pool) = &self.pool {
-                                if let Ok(lane2) = pool.acquire().await {
+                                let refused = gate_state
+                                    .as_ref()
+                                    .map(|state| state.refused_lanes.clone())
+                                    .unwrap_or_default();
+                                let deadline = gate_state.as_ref().map(|state| state.deadline);
+                                if let Ok(lane2) =
+                                    self.acquire_serving_lane(pool, &refused, deadline).await
+                                {
                                     let distinct = lease
                                         .as_ref()
                                         .map(|lane| lane.id != lane2.id)
@@ -4432,6 +4496,7 @@ impl GateRecoveryJob {
     async fn run(self) {
         let mut pause = 3u64;
         let mut fail_rot = 0u32;
+        let mut dup_redraws = 0u32;
         let mut spare: Option<RecoverySpare> = None;
         loop {
             // A lane with a live stream cannot be redrawn without cutting the
@@ -4464,6 +4529,46 @@ impl GateRecoveryJob {
                         public_ip = %public_ip,
                         "gate recovery: lane redrawn"
                     );
+                    // A redraw can land on a /64 another serving lane already
+                    // holds (measured 2026-12-12: lane-1 and lane-2 both
+                    // 2a09:bac1:47a0:170 after a redraw, unique_groups 7/8).
+                    // The gate's budget is per /64, so that lane is not a
+                    // fresh window: redraw again instead of probing a shared
+                    // group. Bounded so a single-account pool still proceeds.
+                    if outcome.state.eq_ignore_ascii_case("up") && dup_redraws < 4 {
+                        if let Ok(snap) = self.pool.snapshot().await {
+                            let own_group = snap
+                                .view
+                                .lanes
+                                .iter()
+                                .find(|lane| lane.id == self.lane_id)
+                                .map(|lane| lane.group64.clone())
+                                .filter(|group| !group.is_empty())
+                                .or_else(|| ipv6_group64(&public_ip));
+                            if let Some(group) = own_group {
+                                let shared = snap.view.lanes.iter().any(|lane| {
+                                    lane.id != self.lane_id
+                                        && lane.state == rr_common::LaneState::Up
+                                        && (lane.group64 == group
+                                            || (lane.group64.is_empty()
+                                                && ipv6_group64(&lane.public_ip).as_deref()
+                                                    == Some(group.as_str())))
+                                });
+                                if shared {
+                                    dup_redraws += 1;
+                                    tracing::warn!(
+                                        lane = %self.lane_id,
+                                        group = %group,
+                                        attempt = dup_redraws,
+                                        "gate recovery: redraw landed on a /64 already served; redrawing"
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    dup_redraws = 0;
                 }
                 Err(e) => {
                     fail_rot = fail_rot.saturating_add(1);
@@ -5841,7 +5946,26 @@ mod tests {
         drop(busy);
 
         while Instant::now() < deadline
-            && !fake.events.lock().unwrap().iter().any(|e| e == "size:2")
+            && !fake
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "size:2")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The spare is returned before the redraw probe completes. Wait for
+        // the verdict instead of racing it: `size:2` alone does not prove the
+        // probe already ran, and asserting `redraw < mark` on a partial
+        // sequence made this test flaky.
+        while Instant::now() < deadline
+            && !fake
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "mark")
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5862,5 +5986,328 @@ mod tests {
             position("size:3") < position("size:2"),
             "the spare must be returned: {events:?}"
         );
+    }
+
+    /// A 429 lane is probe-only until its own recovery returns 200. While it
+    /// is recovering, a client turn leases the next serving lane; after the
+    /// probe 200 it may be leased again. This is the Go pick/recovery split:
+    /// before the lease filter the client body went to the lane that was
+    /// already being redrawn by the recovery job.
+    #[tokio::test]
+    async fn gate_skips_recovering_lane_then_reuses_it_after_probe_200() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone)]
+        struct FakePool {
+            acquires: Arc<AtomicUsize>,
+            lanes: Arc<StdMutex<Vec<(String, String, String)>>>,
+            released: Arc<StdMutex<Vec<String>>>,
+            marked: Arc<StdMutex<Vec<String>>>,
+        }
+        async fn acquire(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+        ) -> axum::Json<serde_json::Value> {
+            let n = pool.acquires.fetch_add(1, Ordering::SeqCst);
+            let lane = {
+                let lanes = pool.lanes.lock().unwrap();
+                lanes[n % lanes.len()].clone()
+            };
+            axum::Json(serde_json::json!({
+                "id": lane.0,
+                "lease_id": lane.1,
+                "proxy_url": lane.2,
+                "public_ip": "10.0.0.10",
+                "country": "test",
+                "anycast": "false",
+            }))
+        }
+        async fn release(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+            body: Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(lease) = doc.get("lease_id").and_then(|v| v.as_str()) {
+                pool.released.lock().unwrap().push(lease.to_string());
+            }
+            axum::Json(serde_json::json!({"released": true}))
+        }
+        async fn redraw(
+            axum::extract::State(_pool): axum::extract::State<FakePool>,
+        ) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "id": "lane-1",
+                "state": "up",
+                "public_ip": "10.0.0.9",
+            }))
+        }
+        async fn mark(
+            axum::extract::State(pool): axum::extract::State<FakePool>,
+            body: Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(lane) = doc.get("lane_id").and_then(|v| v.as_str()) {
+                pool.marked.lock().unwrap().push(lane.to_string());
+            }
+            axum::Json(serde_json::json!({"marked": true}))
+        }
+
+        // Mock gate: lane-1 refuses its first request (the first recovery
+        // probe), then answers 200. lane-2 always serves.
+        let seen = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let lane1_hits = Arc::new(AtomicUsize::new(0));
+        let seen_upstream = seen.clone();
+        let lane1_counter = lane1_hits.clone();
+        let upstream = axum::Router::new().route(
+            GATE_CHAT_PATH,
+            axum::routing::post(move |req: axum::extract::Request| {
+                let seen = seen_upstream.clone();
+                let lane1_hits = lane1_counter.clone();
+                async move {
+                    let lane = req
+                        .headers()
+                        .get("x-test-lane")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let text = String::from_utf8_lossy(&body).to_string();
+                    seen.lock().unwrap().push((lane.clone(), text));
+                    if lane == "lane-1" && lane1_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return axum::response::Response::builder()
+                            .status(429)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "FreeUsageLimitError",
+                                        "message": "Free usage limit reached",
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse))
+                        .unwrap()
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream).await.unwrap();
+        });
+
+        async fn lane_proxy(
+            listener: tokio::net::TcpListener,
+            label: &'static str,
+            upstream: std::net::SocketAddr,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = client.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let (head, extra) = if buf.starts_with(b"CONNECT") {
+                        client
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await
+                            .ok();
+                        let mut inner = Vec::new();
+                        loop {
+                            let n = client.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            inner.extend_from_slice(&tmp[..n]);
+                            if inner.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let split = inner.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                        (inner[..split + 4].to_vec(), inner[split + 4..].to_vec())
+                    } else {
+                        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                        (buf[..split + 4].to_vec(), buf[split + 4..].to_vec())
+                    };
+                    let mut injected = Vec::with_capacity(head.len() + 32);
+                    injected.extend_from_slice(&head[..head.len() - 2]);
+                    injected.extend_from_slice(format!("x-test-lane: {label}\r\n\r\n").as_bytes());
+                    let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    server.write_all(&injected).await.ok();
+                    server.write_all(&extra).await.ok();
+                    let (mut cr, mut cw) = client.split();
+                    let (mut sr, mut sw) = server.split();
+                    let _ = tokio::join!(
+                        tokio::io::copy(&mut cr, &mut sw),
+                        tokio::io::copy(&mut sr, &mut cw)
+                    );
+                });
+            }
+        }
+
+        let proxy1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy1_addr = proxy1_listener.local_addr().unwrap();
+        let proxy2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy2_addr = proxy2_listener.local_addr().unwrap();
+        tokio::spawn(lane_proxy(proxy1_listener, "lane-1", upstream_addr));
+        tokio::spawn(lane_proxy(proxy2_listener, "lane-2", upstream_addr));
+
+        let fake = FakePool {
+            acquires: Arc::new(AtomicUsize::new(0)),
+            lanes: Arc::new(StdMutex::new(vec![
+                (
+                    "lane-1".into(),
+                    "lease-1".into(),
+                    format!("http://{proxy1_addr}"),
+                ),
+                (
+                    "lane-2".into(),
+                    "lease-2".into(),
+                    format!("http://{proxy2_addr}"),
+                ),
+            ])),
+            released: Arc::new(StdMutex::new(Vec::new())),
+            marked: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let pool_app = axum::Router::new()
+            .route("/api/v1/pool/acquire", axum::routing::post(acquire))
+            .route("/api/v1/pool/release", axum::routing::post(release))
+            .route("/api/v1/pool/redraw", axum::routing::post(redraw))
+            .route("/api/v2/pool/mark", axum::routing::post(mark))
+            .with_state(fake.clone());
+        let pool_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_addr = pool_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(pool_listener, pool_app).await.unwrap();
+        });
+
+        let mut provider = prov("gate", &["m"]);
+        provider.base_url = format!("http://{upstream_addr}/inference/v1");
+        provider.transport = "gate".into();
+        let pool = PoolClient::new(format!("http://{pool_addr}"), None);
+        let router = Router::new(
+            Config {
+                providers: vec![provider.clone()],
+                data_root: String::new(),
+                ..Config::default()
+            },
+            Arc::new(crate::ledger::NoopLedger),
+        )
+        .with_pool(pool)
+        .with_gate_client(
+            "gate",
+            Arc::new(rr_gate::GateClient::new(Arc::new(
+                rr_gate::transport::PlainTcp,
+            ))),
+        );
+
+        let lane1 = PoolLane {
+            id: "lane-1".into(),
+            lease_id: "lease-1".into(),
+            proxy_url: format!("http://{proxy1_addr}"),
+            public_ip: "10.0.0.1".into(),
+            group64: None,
+            country: "test".into(),
+            anycast: false,
+            account: None,
+        };
+        router.enter_gate_recovery(&provider, &lane1, "m");
+
+        let client_body = |marker: &str| {
+            Bytes::from(format!(
+                "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"{marker}\"}}],\"stream\":true}}"
+            ))
+        };
+        let client_hits = |hits: &[(String, String)], marker: &str| {
+            hits.iter()
+                .filter(|(_, body)| body.contains(marker))
+                .map(|(lane, _)| lane.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = router
+            .call("rid-one", "m", client_body("CLIENT_LANE_ONE"), true)
+            .await
+            .unwrap();
+        assert_eq!(first.status, 200);
+        let raw = first.body.collect().await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("ok"));
+
+        // The client never touched lane-1 while its recovery knew only 429.
+        let hits = seen.lock().unwrap().clone();
+        assert_eq!(
+            client_hits(&hits, "CLIENT_LANE_ONE"),
+            vec!["lane-2".to_string()],
+            "client turn must skip the recovering lane: {hits:?}"
+        );
+        assert!(
+            fake.released
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|leased| leased == "lease-1"),
+            "the recovering lease must be released, not used"
+        );
+
+        // The first recovery probe answered 429 and the second answered 200;
+        // only then does lane-1 leave the recovery pool and become leasable.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            let marked = fake
+                .marked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|lane| lane == "lane-1");
+            let recovering = router.gate_recovering.lock().unwrap().contains("lane-1");
+            if marked && !recovering {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !router.gate_recovering.lock().unwrap().contains("lane-1"),
+            "recovery must clear on the 200 probe: {:?}",
+            fake.marked.lock().unwrap()
+        );
+
+        let second = router
+            .call("rid-two", "m", client_body("CLIENT_LANE_TWO"), true)
+            .await
+            .unwrap();
+        assert_eq!(second.status, 200);
+        let raw = second.body.collect().await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("ok"));
+        let hits = seen.lock().unwrap().clone();
+        assert_eq!(
+            client_hits(&hits, "CLIENT_LANE_TWO"),
+            vec!["lane-1".to_string()],
+            "the recovered lane must serve again: {hits:?}"
+        );
+        assert_eq!(fake.acquires.load(Ordering::SeqCst), 3);
     }
 }
