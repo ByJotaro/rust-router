@@ -1,0 +1,32 @@
+id = "GW-CHAT-RELAY"
+
+# Baseline: the full differential gateway judge (Go oracle binary vs arouter)
+# against local mock upstreams on reserved judge ports.
+[build]
+argv = ["{cargo}", "build", "-q", "-p", "arouter", "-p", "mockup"]
+
+[check]
+argv = [
+  "{python}", "{repo}/scripts/port-judge.py",
+  "--arouter", "{debug}/arouter.exe",
+  "--mockup", "{debug}/mockup.exe",
+]
+
+# Mutation: stop joining split tool-name frames. The mock emits `read` then
+# `_file`; the judge's split-tool case must notice that the relayed stream no
+# longer carries `read_file` with complete arguments.
+[[mutations]]
+name = "drop-tool-name-suffix"
+build = { argv = ["{cargo}", "build", "-q", "-p", "arouter"] }
+check = { argv = [
+  "{python}", "{repo}/scripts/port-judge.py",
+  "--arouter", "{debug}/arouter.exe",
+  "--mockup", "{debug}/mockup.exe",
+] }
+
+[[mutations.patch]]
+path = "crates/gateway/src/stream.rs"
+old = '''    format!("{current}{incoming}")
+}'''
+new = '''    current.to_string()
+}'''

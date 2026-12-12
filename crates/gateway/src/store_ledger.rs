@@ -5,12 +5,22 @@
 //! usage); the adapter accumulates them and writes once the turn is complete.
 //! Error turns complete at the response level, successful turns at usage.
 //!
+//! Writes never run on a request thread: completed turns and event rows go
+//! through a bounded channel to one writer thread, which drains the queue in
+//! batches. The queue blocks only when it is full (16 384 operations), which
+//! applies backpressure instead of dropping records; if the writer is gone,
+//! the caller falls back to a direct write so nothing is silently lost.
+//! [`StoreLedger::flush`] drains the queue, and `Drop` drains and joins the
+//! writer, which is the graceful-shutdown path.
+//!
 //! Credentials never reach the store: the router redacts upstream records,
 //! and the adapter redacts again before retaining anything.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{sync_channel, Receiver, SendError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -29,6 +39,26 @@ use crate::stream::Usage;
 const PENDING_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING: usize = 4096;
 const ERROR_BODY_LIMIT: usize = 4096;
+/// Bounded ledger queue. When full, [`StoreLedger::enqueue`] blocks instead of
+/// dropping: accounting loss is not an acceptable overload response, and the
+/// queue only fills if SQLite cannot keep up for thousands of turns.
+const QUEUE_CAP: usize = 16_384;
+/// Operations drained per writer wake-up. SQLite commits stay per operation
+/// (WAL/NORMAL), but the thread amortises channel and batching overhead.
+const WRITER_BATCH: usize = 256;
+
+/// One unit of durable work for the writer thread.
+enum LedgerOp {
+    Event(Box<NewEvent>),
+    Record(Box<NewRequest>),
+    /// Acknowledge after every earlier queued operation was applied.
+    Flush(SyncSender<()>),
+}
+
+struct Writer {
+    tx: SyncSender<LedgerOp>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
 
 struct Pending {
     request: RequestRecord,
@@ -56,24 +86,39 @@ struct Pending {
     usage: Option<Usage>,
 }
 
-/// SQLite ledger adapter. Cheap synchronous writes; `Connection` is wrapped
-/// in a mutex because SQLite is single-writer.
+/// SQLite ledger adapter. Reads use the connection in `store`; writes go to
+/// the dedicated writer thread. `Connection` is wrapped in a mutex because
+/// SQLite is single-writer per connection.
 pub struct StoreLedger {
     store: Mutex<Store>,
     pending: Mutex<HashMap<String, Pending>>,
     prices: Mutex<HashMap<String, Price>>,
     path: PathBuf,
+    writer: Option<Writer>,
 }
 
 impl StoreLedger {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
         let store = Store::open(&path)?;
+        // The writer owns its own connection: a long journal commit never
+        // holds the mutex that panel reads use. In-memory ledgers keep the
+        // synchronous path because a second `:memory:` connection would be a
+        // different database.
+        let writer_store = Store::open(&path)?;
+        let (tx, rx) = sync_channel(QUEUE_CAP);
+        let join = std::thread::Builder::new()
+            .name("arouter-ledger".into())
+            .spawn(move || run_writer(writer_store, rx))?;
         Ok(Self {
             store: Mutex::new(store),
             pending: Mutex::new(HashMap::new()),
             prices: Mutex::new(HashMap::new()),
             path,
+            writer: Some(Writer {
+                tx,
+                join: Mutex::new(Some(join)),
+            }),
         })
     }
 
@@ -83,7 +128,23 @@ impl StoreLedger {
             pending: Mutex::new(HashMap::new()),
             prices: Mutex::new(HashMap::new()),
             path: PathBuf::new(),
+            writer: None,
         })
+    }
+
+    /// Block until every operation queued so far has been applied. Used by
+    /// graceful shutdown and by read-after-write tests; request threads do
+    /// not call it.
+    pub fn flush(&self) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        // A rendezvous ack is sent after the writer processed all earlier
+        // operations; it cannot overtake them.
+        let (ack_tx, ack_rx) = sync_channel(0);
+        if writer.tx.send(LedgerOp::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -102,10 +163,46 @@ impl StoreLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Persist a log/event row. Best effort: a ledger failure must never take
-    /// the response path down.
+    /// Persist a log/event row through the writer. Best effort: a ledger
+    /// failure must never take the response path down.
     pub fn event(&self, event: NewEvent) {
-        let _ = self.store().insert_event(&event);
+        self.enqueue(LedgerOp::Event(Box::new(event)));
+    }
+
+    /// Hand one operation to the writer. The bounded send blocks only when
+    /// the queue is full (explicit backpressure, never a silent drop); if the
+    /// writer thread is gone the operation is applied on this thread instead
+    /// so a process with a dead writer still records its turns.
+    fn enqueue(&self, op: LedgerOp) {
+        if let Some(writer) = &self.writer {
+            match writer.tx.send(op) {
+                Ok(()) => return,
+                Err(SendError(op)) => {
+                    tracing::warn!("ledger writer stopped; applying the operation inline");
+                    self.apply(op);
+                    return;
+                }
+            }
+        }
+        self.apply(op);
+    }
+
+    fn apply(&self, op: LedgerOp) {
+        match op {
+            LedgerOp::Event(event) => {
+                if let Err(e) = self.store().insert_event(&event) {
+                    tracing::warn!(error = %e, "ledger event write failed");
+                }
+            }
+            LedgerOp::Record(record) => {
+                if let Err(e) = self.store().record_request(&record) {
+                    tracing::warn!(error = %e, "ledger request write failed");
+                }
+            }
+            LedgerOp::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
     }
 
     pub fn replace_lanes(&self, lanes: &[Lane], epoch: u64) {
@@ -180,7 +277,7 @@ impl StoreLedger {
         self.store().clear_egress_events()
     }
 
-    fn flush(&self, id: &str) -> Option<NewRequest> {
+    fn take_record(&self, id: &str) -> Option<NewRequest> {
         let pending = {
             let mut map = self.pending();
             map.remove(id)
@@ -278,10 +375,61 @@ impl StoreLedger {
     }
 
     fn write(&self, id: &str) {
-        let Some(record) = self.flush(id) else {
+        let Some(record) = self.take_record(id) else {
             return;
         };
-        let _ = self.store().record_request(&record);
+        self.enqueue(LedgerOp::Record(Box::new(record)));
+    }
+}
+
+impl Drop for StoreLedger {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        // Closing the channel lets the writer drain every buffered operation
+        // and then exit; joining proves the flush completed.
+        drop(writer.tx);
+        if let Ok(Some(join)) = writer.join.into_inner() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Drain the queue in batches and apply each operation on the writer thread.
+fn run_writer(store: Store, rx: Receiver<LedgerOp>) {
+    loop {
+        let first = match rx.recv() {
+            Ok(op) => op,
+            // Every sender is gone and the queue is empty.
+            Err(_) => return,
+        };
+        let mut batch = Vec::with_capacity(WRITER_BATCH);
+        batch.push(first);
+        while batch.len() < WRITER_BATCH {
+            match rx.try_recv() {
+                Ok(op) => batch.push(op),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        for op in batch {
+            match op {
+                LedgerOp::Event(event) => {
+                    if let Err(e) = store.insert_event(&event) {
+                        tracing::warn!(error = %e, "ledger event write failed");
+                    }
+                }
+                LedgerOp::Record(record) => {
+                    if let Err(e) = store.record_request(&record) {
+                        tracing::warn!(error = %e, "ledger request write failed");
+                    }
+                }
+                LedgerOp::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+            }
+        }
     }
 }
 
@@ -522,6 +670,7 @@ mod tests {
         let dir = temp_dir("store-ledger-error");
         let ledger = StoreLedger::open(dir.join("arouter.db")).unwrap();
         record(&ledger, "r2", 503);
+        ledger.flush();
         let totals = ledger.usage_totals(90).unwrap();
         assert_eq!(totals.requests, 1);
         assert_eq!(totals.errors, 1);
@@ -541,6 +690,7 @@ mod tests {
             },
         )]));
         record(&ledger, "r3", 200);
+        ledger.flush();
         let totals = ledger.usage_totals(90).unwrap();
         // (7 + 3) tokens at $1 per token = $10 = 1000 cents.
         assert_eq!(totals.cost_cents, 1000);
@@ -598,6 +748,7 @@ mod tests {
                 ..Usage::default()
             },
         );
+        ledger.flush();
         let rows = ledger.request_logs(10).unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
@@ -626,6 +777,7 @@ mod tests {
         let dir = temp_dir("store-ledger-telemetry-empty");
         let ledger = StoreLedger::open(dir.join("arouter.db")).unwrap();
         record(&ledger, "r-plain", 200);
+        ledger.flush();
         let row = ledger.request_logs(10).unwrap().remove(0);
         assert_eq!(row.attempts, 1, "the first (and only) try");
         assert_eq!(row.waited_ms, 0);
@@ -635,6 +787,82 @@ mod tests {
         assert!(row.group64.is_empty());
         assert!(row.account.is_empty());
         assert!(row.combo_path.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_turns_do_not_wait_for_the_sqlite_writer() {
+        let dir = temp_dir("store-ledger-async");
+        let path = dir.join("arouter.db");
+        let ledger = StoreLedger::open(&path).unwrap();
+        // Hold the database write lock so the writer cannot apply anything
+        // while the turns are submitted.
+        let blocker = rr_store::Store::open(&path).unwrap();
+        blocker
+            .conn()
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("take the writer lock");
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for n in 0..100 {
+                let ledger = &ledger;
+                scope.spawn(move || record(ledger, &format!("async-{n}"), 200));
+            }
+        });
+        let enqueue = started.elapsed();
+        assert!(
+            enqueue < Duration::from_secs(2),
+            "100 turns must not wait for SQLite; took {enqueue:?}"
+        );
+        blocker.conn().execute_batch("ROLLBACK").expect("release");
+        ledger.flush();
+        assert_eq!(ledger.request_logs(500).unwrap().len(), 100);
+        let totals = ledger.usage_totals(90).unwrap();
+        assert_eq!(totals.requests, 100);
+        assert_eq!(totals.prompt_tokens, 700);
+        assert_eq!(totals.completion_tokens, 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_persists_every_turn_and_event_in_order() {
+        let dir = temp_dir("store-ledger-flush");
+        let ledger = StoreLedger::open(dir.join("arouter.db")).unwrap();
+        for n in 0..25 {
+            ledger.event(rr_store::NewEvent {
+                source: "gateway".into(),
+                kind: "info".into(),
+                data: serde_json::json!({"n": n}),
+                ..Default::default()
+            });
+            record(&ledger, &format!("flush-{n}"), 200);
+        }
+        ledger.flush();
+        let rows = ledger.request_logs(50).unwrap();
+        assert_eq!(rows.len(), 25);
+        // Newest first: each turn was queued after its event, so ids order
+        // the completed records deterministically.
+        assert_eq!(rows[0].rid, "flush-24");
+        assert_eq!(rows[24].rid, "flush-0");
+        assert_eq!(ledger.recent_events(50).len(), 25);
+        assert_eq!(ledger.usage_totals(90).unwrap().requests, 25);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_drains_the_queue_on_shutdown() {
+        let dir = temp_dir("store-ledger-drop");
+        let path = dir.join("arouter.db");
+        {
+            let ledger = StoreLedger::open(&path).unwrap();
+            for n in 0..40 {
+                record(&ledger, &format!("drop-{n}"), 200);
+            }
+            // No explicit flush: Drop is the graceful-shutdown path.
+        }
+        let reopened = StoreLedger::open(&path).unwrap();
+        assert_eq!(reopened.request_logs(100).unwrap().len(), 40);
+        assert_eq!(reopened.usage_totals(90).unwrap().requests, 40);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

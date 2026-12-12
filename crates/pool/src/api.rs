@@ -1624,7 +1624,7 @@ async fn v2_rotate(State(state): State<AppState>, body: Bytes) -> Response {
         Ok(n) => json_response(
             StatusCode::OK,
             &json!({
-                "rotated": n,
+                "rotated": true,
                 "respawned": n,
                 "epoch": state.pool.epoch(),
                 "keep_leases": req.keep_leases,
@@ -2074,7 +2074,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(rotated["rotated"], 4);
+        assert_eq!(rotated["rotated"], true);
+        assert!(rotated["rotated"].is_boolean());
+        assert!(rotated["respawned"].as_u64().unwrap() >= 1);
         assert!(rotated["epoch"].as_u64().unwrap() > epoch);
 
         let body = format!("{{\"lease_ids\":[\"{}\"]}}", ids[0]);
@@ -2088,6 +2090,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(released["released"].as_array().unwrap().len(), 1);
+    }
+
+    /// Go wire shape: `rotated` is boolean true, `respawned` is the count.
+    /// A numeric `rotated` makes a Go client's boolean check see a non-bool.
+    #[tokio::test]
+    async fn v2_rotate_reports_the_go_boolean_shape() {
+        let (app, manager) = test_app();
+        let epoch = manager.epoch();
+        let (status, rotated) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/rotate",
+            Some("test-token"),
+            Some("{\"keep_leases\":true}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["rotated"], true);
+        assert!(rotated["rotated"].is_boolean());
+        assert!(rotated["respawned"].as_u64().unwrap() >= 1);
+        assert!(rotated["epoch"].as_u64().unwrap() > epoch);
+        assert_eq!(rotated["keep_leases"], true);
     }
 
     #[tokio::test]

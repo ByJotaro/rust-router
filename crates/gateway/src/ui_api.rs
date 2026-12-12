@@ -4601,6 +4601,26 @@ mod tests {
         assert_eq!(series[0].tokens, 47);
     }
 
+    #[tokio::test]
+    async fn flushed_totals_feed_gateway_stats_and_snapshot() {
+        let (gw, store, dir) = operator_gateway("ui-totals");
+        seed_turn(&store, "t1", "m1", 200, "lane-a", 0);
+        seed_turn(&store, "t2", "m1", 500, "lane-b", 0);
+
+        let stats = gw.gateway_stats();
+        assert_eq!(stats.requests_total, 2);
+        assert_eq!(stats.errors_5m, 0, "5m errors are in-process");
+        assert_eq!(stats.tokens_in, 10, "successful turn only");
+        assert_eq!(stats.tokens_out, 5);
+
+        let snap = gw.snapshot();
+        assert_eq!(snap.gateway.requests_total, 2);
+        assert_eq!(snap.gateway.tokens_in, 10);
+        assert_eq!(snap.gateway.tokens_out, 5);
+        assert_eq!(snap.requests.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unknown_action_reports_the_supported_set() {
         let err = serde_json::from_str::<UiAction>(r#"{"action":"nope"}"#)
@@ -4924,6 +4944,9 @@ mod tests {
                 },
             );
         }
+        // The ledger writes through its async queue; tests need a read-after-
+        // write barrier before they assert on totals or rows.
+        store.flush();
     }
 
     fn operator_gateway(label: &str) -> (Arc<Gateway>, Arc<StoreLedger>, std::path::PathBuf) {
@@ -5108,6 +5131,7 @@ mod tests {
             }),
             ..Default::default()
         });
+        store.flush();
 
         let analytics = gw.run_action(UiAction::UsageAnalytics { days: 90 }).await;
         assert!(analytics.ok, "{analytics:?}");

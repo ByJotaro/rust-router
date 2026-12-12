@@ -1,0 +1,250 @@
+{
+  "judge": "POOL-V2",
+  "wrouter": "D:\\OMP_TMP\\rr-target-main\\debug\\wrouter.exe",
+  "wrouter_md5": "cdefeb8a3b9b47434792e321f6c42bdc",
+  "ports": {
+    "rust_wrouter": 19021,
+    "go_wrouter_reserved": 19022,
+    "mock_upstream": 19023
+  },
+  "scratch": "D:\\OMP_TMP\\pool-v2-judge-2t6q43ps",
+  "logs": [
+    "D:\\OMP_TMP\\pool-v2-judge-2t6q43ps\\logs\\mockup.log",
+    "D:\\OMP_TMP\\pool-v2-judge-2t6q43ps\\logs\\wrouter.log",
+    "D:\\OMP_TMP\\pool-v2-judge-2t6q43ps\\logs\\unit-pool-v2.log",
+    "D:\\OMP_TMP\\pool-v2-judge-2t6q43ps\\logs\\go-v2-tests.log"
+  ],
+  "results": [
+    {
+      "name": "snapshot: v1 status 200",
+      "ok": true,
+      "detail": "{'enabled': True, 'state': 'ready', 'size': 4, 'backends': [{'id': 'lane-0', 'socks_addr': '127.0.0.1:29100', 'http_addr': '127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:0', 'rotations': 0}, {'id': 'lane-1', 'socks_addr': '127.0.0"
+    },
+    {
+      "name": "snapshot: pool enabled and size 4",
+      "ok": true,
+      "detail": "{'enabled': True, 'state': 'ready', 'size': 4, 'backends': [{'id': 'lane-0', 'socks_addr': '127.0.0.1:29100', 'http_addr': '127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:0', 'rotations': 0}, {'id': 'lane-1', 'socks_addr': '127.0.0"
+    },
+    {
+      "name": "snapshot: 4 lane rows with state",
+      "ok": true,
+      "detail": "[{'id': 'lane-0', 'socks_addr': '127.0.0.1:29100', 'http_addr': '127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:0', 'rotations': 0}, {'id': 'lane-1', 'socks_addr': '127.0.0.1:29101', 'http_addr': '127.0.0.1:29151', 'public_ip': '2a09:bac:0:1::2', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:1', 'rotations': 0"
+    },
+    {
+      "name": "snapshot: v2 alias 200",
+      "ok": true,
+      "detail": "{'epoch': 1, 'enabled': True, 'state': 'ready', 'size': 4, 'up': 4, 'unique_groups': 4, 'lanes': [{'id': 'lane-0', 'proxy': 'http://127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'group64': '2a09:b"
+    },
+    {
+      "name": "snapshot: v2 alias reports 4 up lanes",
+      "ok": true,
+      "detail": "{'epoch': 1, 'enabled': True, 'state': 'ready', 'size': 4, 'up': 4, 'unique_groups': 4, 'lanes': [{'id': 'lane-0', 'proxy': 'http://127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'group64': '2a09:bac:0:0', 'state': 'up', 'score': 1.0, 'last_ok_ms': 1797051118786, 'last_error': None}, {'id': 'lane-1', 'proxy': 'http://127.0.0.1:29151', 'public_ip': '2a09:bac:0:1::2', 'group64': '2a09:bac:0:1', '"
+    },
+    {
+      "name": "snapshot: epoch is a positive integer",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "name": "auth: acquire without bearer is 401",
+      "ok": true,
+      "detail": "401 {'error': {'code': 'Unauthorized', 'message': 'missing bearer token'}}"
+    },
+    {
+      "name": "decode: unknown v2 field is 400 BAD_REQUEST",
+      "ok": true,
+      "detail": "400 {'error': {'code': 'BAD_REQUEST', 'message': 'unknown field `nonsense`, expected one of `n`, `country`, `affinity`, `ttl_s`, `owner` at line 1 column 19'}}"
+    },
+    {
+      "name": "country: honest 409 COUNTRY_UNSUPPORTED",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'COUNTRY_UNSUPPORTED', 'message': 'per-lease country selection is not supported by this pool build'}}"
+    },
+    {
+      "name": "acquire: 200 with two leases",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'leases': [{'lease_id': 'lz_1', 'backend_id': 'lane-2', 'proxy_url': 'http://127.0.0.1:29152', 'public_ip': '2a09:bac:0:2::3', 'country': 'MD', 'endpoint': 'mock:2', 'anycast': False, 'epoch': 1, 'acquired_at': 1797051119, 'expires_at': 1797051149, 'heartbeats': 0, 'affinity': 'muse-spark', 'owner': 'judge'}, {'lease_id': 'lz_2', 'backend_id': 'lane-3', 'proxy_url': 'http://127.0.0.1:29153', 'public_ip': '2a09:bac:0:3::4', 'country': 'MD', 'endpoint': 'mock:3', 'anycast': False, 'epoch': 1, 'acquired_at': 1797051119, 'expires_at': 1797051149, 'heartbeats': 0, 'affinity': 'muse-spark', 'owner': 'judge'}]}"
+    },
+    {
+      "name": "acquire: distinct backend ids",
+      "ok": true,
+      "detail": "['lane-2', 'lane-3']"
+    },
+    {
+      "name": "acquire: lz_ ids, proxy and public_ip present",
+      "ok": true,
+      "detail": "[{'lease_id': 'lz_1', 'backend_id': 'lane-2', 'proxy_url': 'http://127.0.0.1:29152', 'public_ip': '2a09:bac:0:2::3', 'country': 'MD', 'endpoint': 'mock:2', 'anycast': False, 'epoch': 1, 'acquired_at': 1797051119, 'expires_at': 1797051149, 'heartbeats': 0, 'affinity': 'muse-spark', 'owner': 'judge'}, {'lease_id': 'lz_2', 'backend_id': 'lane-3', 'proxy_url': 'http://127.0.0.1:29153', 'public_ip': '2a09:bac:0:3::4', 'country': 'MD', 'endpoint': 'mock:3', 'anycast': False, 'epoch': 1, 'acquired_at':"
+    },
+    {
+      "name": "acquire: requested ttl 30 is honoured",
+      "ok": true,
+      "detail": "ttl=30"
+    },
+    {
+      "name": "acquire: affinity/owner echoed",
+      "ok": true,
+      "detail": "{'lease_id': 'lz_1', 'backend_id': 'lane-2', 'proxy_url': 'http://127.0.0.1:29152', 'public_ip': '2a09:bac:0:2::3', 'country': 'MD', 'endpoint': 'mock:2', 'anycast': False, 'epoch': 1, 'acquired_at': 1797051119, 'expires_at': 1797051149, 'heartbeats': 0, 'affinity': 'muse-spark', 'owner': 'judge'}"
+    },
+    {
+      "name": "acquire: epoch matches snapshot",
+      "ok": true,
+      "detail": "1 != 1"
+    },
+    {
+      "name": "clamp: negative n => exactly 1 lease",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'leases': [{'lease_id': 'lz_3', 'backend_id': 'lane-0', 'proxy_url': 'http://127.0.0.1:29150', 'public_ip': '2a09:bac:0:0::1', 'country': 'MD', 'endpoint': 'mock:0', 'anycast': False, 'epoch': 1, 'acquired_at': 1797051119, 'expires_at': 1797051419, 'heartbeats': 0}]}"
+    },
+    {
+      "name": "clamp: non-positive ttl => default 300",
+      "ok": true,
+      "detail": "ttl=300"
+    },
+    {
+      "name": "clamp: n above 16 is capped at 16",
+      "ok": true,
+      "detail": "200 count=16"
+    },
+    {
+      "name": "clamp: ttl above 3600 clamps to 3600",
+      "ok": true,
+      "detail": "[3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600, 3600]"
+    },
+    {
+      "name": "heartbeat: known extended, unknown reported",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'extended': ['lz_1'], 'unknown': ['lz_missing']}"
+    },
+    {
+      "name": "heartbeat: non-positive ttl falls back to default",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'extended': ['lz_1'], 'unknown': []}"
+    },
+    {
+      "name": "leases: table contains the live acquired ids",
+      "ok": true,
+      "detail": "200 ids=['lz_1', 'lz_10', 'lz_11', 'lz_12', 'lz_13', 'lz_14', 'lz_15', 'lz_16']"
+    },
+    {
+      "name": "release: known released, unknown reported",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'released': ['lz_1'], 'unknown': ['lz_missing']}"
+    },
+    {
+      "name": "release: idempotent, second release is unknown",
+      "ok": true,
+      "detail": "200 {'epoch': 1, 'released': [], 'unknown': ['lz_1']}"
+    },
+    {
+      "name": "rotate: 200 with respawned/epoch/keep_leases",
+      "ok": true,
+      "detail": "200 {'rotated': True, 'respawned': 4, 'epoch': 2, 'keep_leases': True}"
+    },
+    {
+      "name": "rotate: `rotated` is the Go boolean true",
+      "ok": true,
+      "detail": "got True"
+    },
+    {
+      "name": "rotate: epoch advanced",
+      "ok": true,
+      "detail": "2 <= 1"
+    },
+    {
+      "name": "events: 200 envelope with events/last_seq/epoch",
+      "ok": true,
+      "detail": "200 {'events': [{'seq': 1, 'kind': 'backend.up', 'at': 1797051119, 'epoch': 2, 'data': {'backend': 'lane-0', 'from': 'starting', 'to': 'up', 'ip': '2a09:bac:0:4::1', 'endpoint': 'mock:0'}}, {'seq': 2, 'kind': 'backend.up', 'at': 1797051119, 'epoch': 2, 'data': {'backend': 'lane-1', 'from': 'starting', 'to': 'up', 'ip': '2a09:bac:0:6::2', 'endpoint': 'mock:1'}}, {'seq': 3, 'kind': 'backend.up', 'at': 1"
+    },
+    {
+      "name": "events: sampler produced at least one event",
+      "ok": true,
+      "detail": "last_seq=5"
+    },
+    {
+      "name": "events: every row has seq/kind/at/epoch",
+      "ok": true,
+      "detail": "[{'seq': 1, 'kind': 'backend.up', 'at': 1797051119, 'epoch': 2, 'data': {'backend': 'lane-0', 'from': 'starting', 'to': 'up', 'ip': '2a09:bac:0:4::1', 'endpoint': 'mock:0'}}, {'seq': 2, 'kind': 'backend.up', 'at': 1797051119, 'epoch': 2, 'data': {'backend': 'lane-1', 'from': 'starting', 'to': 'up', 'ip': '2a09:bac:0:6::2', 'endpoint': 'mock:1'}}, {'seq': 3, 'kind': 'backend.up', 'at': 1797051119, 'epoch': 2, 'data': {'backend': 'lane-2', 'from': 'starting', 'to': 'up', 'ip': '2a09:bac:0:5::3', '"
+    },
+    {
+      "name": "events: rotate produced pool.rotated",
+      "ok": true,
+      "detail": "['backend.up', 'backend.up', 'backend.up', 'backend.up', 'pool.rotated']"
+    },
+    {
+      "name": "disabled: v1 pool set turns the pool off",
+      "ok": true,
+      "detail": "200 {'enabled': False, 'state': 'stopping', 'size': 4, 'backends': []}"
+    },
+    {
+      "name": "disabled: acquire 409 POOL_NOT_ENABLED",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'POOL_NOT_ENABLED', 'message': 'pool not enabled'}}"
+    },
+    {
+      "name": "disabled: heartbeat 409 POOL_NOT_ENABLED",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'POOL_NOT_ENABLED', 'message': 'pool not enabled'}}"
+    },
+    {
+      "name": "disabled: lease table 409 POOL_NOT_ENABLED",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'POOL_NOT_ENABLED', 'message': 'pool not enabled'}}"
+    },
+    {
+      "name": "disabled: events 409 POOL_NOT_ENABLED",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'POOL_NOT_ENABLED', 'message': 'pool not enabled'}}"
+    },
+    {
+      "name": "re-enable: pool comes back",
+      "ok": true,
+      "detail": "200 {'enabled': True, 'state': 'ready', 'size': 4, 'backends': [{'id': 'lane-0', 'socks_addr': '127.0.0.1:29100', 'http_addr': '127.0.0.1:29150', 'public_ip': '2a09:bac:0:8::1', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:0', 'rotations': 0}, {'id': 'lane-1', 'socks_addr': '127.0.0.1:29101', 'http_addr': '127.0.0.1:29151', 'public_ip': '2a09:bac:0:9::2', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:1', 'rotations': 0}, {'id': 'lane-2', 'socks_addr': '127.0.0.1:29102', 'http_addr': '127.0.0.1:29152', 'public_ip': '2a09:bac:0:a::3', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:2', 'rotations': 0}, {'id': 'lane-3', 'socks_addr': '127.0.0.1:29103', 'http_addr': '127.0.0.1:29153', 'public_ip': '2a09:bac:0:b::4', 'colo': 'MOCK', 'country': 'MD', 'state': 'up', 'endpoint': 'mock:3', 'rotations': 0}]}"
+    },
+    {
+      "name": "busy: 409 contention maps to POOL_NOT_ENABLED (unit)",
+      "ok": true,
+      "detail": "\nrunning 1 test\ntest api::tests::v2_busy_maps_to_pool_not_enabled ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 80 filtered out; finished in 0.00s\n\n    Finished `test` profile [unoptimized] target(s) in 0.42s\n     Running unittests src\\lib.rs (D:/OMP_TMP/rr-target-main\\debug\\build\\rr-pool/a9bbc719514a9d98\\out\\rr_pool-a9bbc719514a9d98.exe)\n"
+    },
+    {
+      "name": "busy: runtime rotate contention is single-flight",
+      "ok": true,
+      "detail": "covered by the Go TestRotateConcurrentRefusesSecond oracle and the Rust v2_busy_maps_to_pool_not_enabled unit map; the mock rotate completes too fast to force a deterministic HTTP overlap"
+    },
+    {
+      "name": "empty batch: no healthy lane is 409 NO_HEALTHY_BACKEND",
+      "ok": true,
+      "detail": "marks_ok=True 409 {'error': {'code': 'NO_HEALTHY_BACKEND', 'message': 'no healthy pool backend'}}"
+    },
+    {
+      "name": "empty batch: server never fabricates 200 {leases:[]}",
+      "ok": true,
+      "detail": "409 {'error': {'code': 'NO_HEALTHY_BACKEND', 'message': 'no healthy pool backend'}}"
+    },
+    {
+      "name": "empty batch: ai-router client refuses to invent a lane (unit)",
+      "ok": true,
+      "detail": "\nrunning 1 test\ntest empty_v2_batch_is_an_error_not_a_fake_lane ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n\n    Finished `test` profile [unoptimized] target(s) in 0.64s\n     Running tests\\pool_v2.rs (D:/OMP_TMP/rr-target-main\\debug\\build\\rr-gateway/8ff988b1605b7150\\out\\pool_v2-8ff988b1605b7150.exe)\n"
+    },
+    {
+      "name": "oracle: current Go v2 handlers/lease tests pass",
+      "ok": true,
+      "detail": "ok  \tgithub.com/jotaro/warp-router/internal/server\t0.207s\nok  \tgithub.com/jotaro/warp-router/internal/pool\t3.754s\n"
+    },
+    {
+      "name": "live: 9001 owner unchanged (8787 unchanged when present)",
+      "ok": true,
+      "detail": "before={'9001': '30888'} after={'9001': '30888'}"
+    }
+  ],
+  "live_listeners_before": {
+    "9001": "30888"
+  },
+  "live_listeners_after": {
+    "9001": "30888"
+  },
+  "timestamp": "2026-12-12T04:52:07Z",
+  "checks": 44,
+  "passed": 44,
+  "failed": [],
+  "result": "PASS"
+}

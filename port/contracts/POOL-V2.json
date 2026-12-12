@@ -1,0 +1,59 @@
+{
+  "id": "POOL-V2",
+  "kind": "pool",
+  "priority": "P0",
+  "upstream": {
+    "file": "internal/server/v2pool.go",
+    "symbol": "handleV2PoolAcquire / Heartbeat / Release / Leases / Rotate / Events",
+    "lines": "26-196 (lease registry: internal/pool/leases.go:134-310)"
+  },
+  "rust": {
+    "file": "crates/pool/src/api.rs",
+    "symbol": "v2_acquire / v2_heartbeat / v2_release / v2_leases / v2_rotate / v2_events",
+    "lines": "1499-1768 (manager: crates/pool/src/manager.rs:930-1070,1445-1500)"
+  },
+  "contract": "The v2 pool API is an additive TTL-lease layer over the v1 non-exclusive economy. Auth is the v1 bearer; unknown request fields are 400 BAD_REQUEST; every v2 error is the structured envelope {\"error\":{\"code\",\"message\"}}. Acquire: n defaults to 1 and clamps to 1..=16; ttl_s <= 0 means the configured default (300 s) and values >3600 clamp to 3600; a non-empty country is refused with 409 COUNTRY_UNSUPPORTED; a batch picks distinct /64 groups within the call while healthy distinct lanes exist, then falls back to healthy repeats; each lease carries a monotonic lz_* lease_id, the v1 backend_id, proxy_url, public_ip, epoch, acquired_at, expires_at and heartbeats, with country/endpoint/affinity/owner omitted when empty. Heartbeat extends known unexpired leases and reports expired/unknown ids in `unknown` without failing the batch. Release is idempotent per id: known ids are released, missing ids are `unknown`. The lease table lists the unexpired handles; expiry returns the handle to the free set and NEVER kills a worker. Rotate answers 200 {rotated:true, respawned:<int>, epoch:<bumped>, keep_leases:<echo>}; a separate rotate/redraw in flight answers 409 POOL_NOT_ENABLED with the pool-busy message. Events is an 8 s long-poll with a 250 ms slice over a 512-event sampled ring; it returns {events:[{seq,kind,at,epoch,data?}],last_seq,epoch}; kinds are backend.up/down/starting/restarted and pool.rotated. A disabled pool answers 409 POOL_NOT_ENABLED on every v2 route. Snapshot: the Go v2 surface has no snapshot route; its snapshot is GET /api/v1/pool {enabled,state,size,backends} (four keys). The Rust build adds GET /api/v2/pool/snapshot {epoch,enabled,state,size,up,unique_groups,lanes} as an additive alias; it must not invent lanes. EMPTY-BATCH MISMATCH (docs/MAP_WARP.md:326): the current Go v2 handler answers 409 NO_HEALTHY_BACKEND when no lane is healthy, while the ai-router transport (transport_pool.go:4720-4755) knows how to treat a 200 {\"leases\":[]} as 'pool hot, wait'. The server contract is the frozen 409; a 200-empty response must never be turned into a fabricated lane by the client (rr-gateway pool_v2 test).",
+  "inputs": [
+    "Rust wrouter on reserved port 19021 with an isolated mock pool of 4 lanes (driver: mock, proxy disabled)",
+    "bearer-authenticated acquire with n/ttl_s/country/affinity/owner",
+    "heartbeat/release with known and unknown lease ids",
+    "GET leases, GET events?since=<seq>, POST rotate {keep_leases}",
+    "pool disabled via POST /api/v1/pool {enabled:false}, then v2 routes",
+    "all four lanes marked down (v2 mark error) with the pool still enabled"
+  ],
+  "outputs": [
+    "snapshot: v1 status has enabled/state/size/backends and the v2 alias reports the same lanes + epoch",
+    "acquire: 200 {epoch,leases}; lz_ ids, distinct backend ids in one batch while distinct lanes exist",
+    "negative n => 1 lease; non-positive ttl => 300 s; ttl 999999 => <=3600 s; n 99 => <=16 leases",
+    "heartbeat/release: known ids extended/released; unknown ids reported, batch still 200",
+    "rotate: 200 with boolean rotated:true, integer respawned, advanced epoch and keep_leases echo",
+    "events: 200 envelope; sampled rows and pool.rotated after a rotate",
+    "disabled: acquire/heartbeat/leases/events all 409 POOL_NOT_ENABLED",
+    "no healthy lane: acquire 409 NO_HEALTHY_BACKEND, never 200 {leases:[]}"
+  ],
+  "errors": [
+    "missing/invalid bearer => 401 UNAUTHORIZED",
+    "unknown field or malformed JSON => 400 BAD_REQUEST",
+    "country non-empty => 409 COUNTRY_UNSUPPORTED",
+    "pool disabled => 409 POOL_NOT_ENABLED",
+    "rotate/redraw contention => 409 POOL_NOT_ENABLED (pool busy message)",
+    "no healthy lane => 409 NO_HEALTHY_BACKEND; the client must not fake a lane from an empty batch"
+  ],
+  "state": [
+    "epoch: starts at 1, bumps on rotate that respawns and on one-slot redraw",
+    "lease registry: monotonic lz_* ids, expires_at, heartbeats, affinity/owner",
+    "event ring: newest 512 sampled events, monotonic seq",
+    "per-lane state/public_ip/group64 and the busy single-flight flag"
+  ],
+  "probe": "scripts/port-judge-pool-v2.py",
+  "status": "contract",
+  "evidence": [
+    "port/reports/PORT-GATE-20261212-062512-full.log: full port-gate exit 0, POOL-V2 PASS 44/44, mutations caught",
+    "port/reports/POOL-V2.json and port/reports/POOL-V2.md: PASS 44/44 against the Rust wrouter on 127.0.0.1:19021, mock upstream on 19023, isolated config/LOCALAPPDATA; live 9001 owner PID unchanged",
+    "Rust test: crates/pool/src/api.rs::v2_rotate_reports_the_go_boolean_shape (asserts boolean `rotated`, numeric `respawned`, advanced epoch, keep_leases echo); v2_snapshot_leases_and_rotate updated to the same shape",
+    "Go oracle: TestV2AcquireRejectsCountry, TestV2AcquireRejectsUnknownField, TestV2EventsRequiresAuth, TestAcquireLeasesBatchDistinct, TestAcquireLeasesNoHealthy, TestLeaseHeartbeatAndExpire, TestReleaseLeasesIdempotent, TestEpochBumpsOnRotateOnly, TestEventSamplerUpDown, TestRotateConcurrentRefusesSecond, TestRedrawOneRefusesRangeStaticAndBusy",
+    "Mutation: port/judge/cases/pool/pool-v2.toml country-guard-off -> MUT-POOL-V2.json and MUT-POOL-V2-country-guard-off.log, exit 1, source restored and hash-checked",
+    "Latest full-run logs: D:/OMP_TMP/pool-v2-judge-2t6q43ps/logs/{mockup,wrouter,unit-pool-v2,go-v2-tests}.log"
+  ],
+  "divergence": "none on the frozen v2 surface; the Rust build additionally exposes `/api/v2/pool/snapshot` and `POST /api/v2/pool/mark` (additive aliases; the Go v2 route table has neither) and its rotate now returns the Go boolean `rotated:true` with the count in `respawned`."
+}

@@ -91,6 +91,11 @@ pub struct WarpDriver {
     cfg: WarpDriverConfig,
     rt: tokio::runtime::Runtime,
     lanes: Mutex<HashMap<usize, Entry>>,
+    /// Accounts reserved by a start that has not inserted its lane entry
+    /// yet. Without it two parallel starts both pass the "free" check and
+    /// bind the same identity, and every later redraw of one slot fails with
+    /// "already bound to another lane" (measured on the 8-lane stand).
+    binding: Mutex<HashSet<PathBuf>>,
     /// Per-slot start counter. Every respawn advances the endpoint selection
     /// instead of pinning the one that just failed (Go `nextEndpoint`).
     starts: Mutex<HashMap<usize, usize>>,
@@ -124,6 +129,7 @@ impl WarpDriver {
             cfg,
             rt,
             lanes: Mutex::new(HashMap::new()),
+            binding: Mutex::new(HashSet::new()),
             starts: Mutex::new(HashMap::new()),
             path_selector,
         })
@@ -159,16 +165,15 @@ impl WarpDriver {
         http: SocketAddr,
         avoid: Option<&Path>,
     ) -> Result<EgressInfo, String> {
-        let used = self.used_accounts();
-        let avoid = avoid.map(PathBuf::from);
-        let account = self
-            .pick_account(&used, avoid.as_ref())
-            .or_else(|| self.pick_account(&used, None))
-            .ok_or_else(|| "no free WARP account".to_string())?;
-        self.start_with_account(slot, socks, http, account)
+        self.start_inner(slot, socks, http, None, avoid.map(PathBuf::from))
     }
 
     /// Same as [`WarpDriver::start`] with an explicit account directory.
+    /// When that identity is already bound to another live (or starting)
+    /// lane, the start falls back to a free account instead of failing: a
+    /// pinned redraw/restore must never leave the lane down because an old
+    /// duplicate binding exists. The pool publishes the account the driver
+    /// actually bound, so its book stays truthful.
     pub fn start_with_account(
         &self,
         slot: usize,
@@ -176,7 +181,23 @@ impl WarpDriver {
         http: SocketAddr,
         account_dir: impl AsRef<Path>,
     ) -> Result<EgressInfo, String> {
-        let account_dir = account_dir.as_ref().to_path_buf();
+        self.start_inner(
+            slot,
+            socks,
+            http,
+            Some(account_dir.as_ref().to_path_buf()),
+            None,
+        )
+    }
+
+    fn start_inner(
+        &self,
+        slot: usize,
+        socks: SocketAddr,
+        http: SocketAddr,
+        requested: Option<PathBuf>,
+        avoid: Option<PathBuf>,
+    ) -> Result<EgressInfo, String> {
         // Stop-before-start: a healer may call start on a slot whose previous
         // stack is still registered. Releasing it here removes the pool's
         // dependency on a perfectly ordered caller and matches Go respawn
@@ -221,40 +242,20 @@ impl WarpDriver {
                 } else {
                     Some(self.cfg.endpoints[(slot + start_seq) % self.cfg.endpoints.len()].clone())
                 }
-            });
-            cfg.endpoints = self.cfg.endpoints.clone();
-            cfg.mtu = self.cfg.mtu;
-            cfg.tcp_buffer = self.cfg.tcp_buffer;
-            cfg.max_connections = self.cfg.max_connections;
-            cfg.handshake_timeout = self.cfg.handshake_timeout;
-            cfg.dial_timeout = self.cfg.dial_timeout;
-            cfg.probe_timeout = self.cfg.probe_timeout;
-            cfg.require_ipv6 = self.cfg.require_ipv6;
-            cfg.bind_attempts = self.cfg.bind_attempts;
-            cfg.bind_retry_delay = self.cfg.bind_retry_delay;
-            cfg.paths = self.cfg.paths.clone();
-            cfg.path_policy = self.cfg.path_policy.clone();
-            cfg.path_selector = self.path_selector.clone();
-            cfg.path_lane_id = format!("slot-{slot}");
-            WarpLane::start(cfg).await
-        })?;
-        let egress = match self.rt.block_on(lane.probe()) {
-            Ok(egress) => egress,
-            Err(e) => {
-                let mut lane = lane;
-                self.rt.block_on(lane.stop());
-                return Err(format!("lane start probe: {e}"));
-            }
-        };
-        let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-        lanes.insert(
-            slot,
-            Entry {
-                lane: Arc::new(Mutex::new(lane)),
-                account: account_dir,
-            },
-        );
-        Ok(egress)
+            };
+            let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
+            lanes.insert(
+                slot,
+                Entry {
+                    lane: Arc::new(Mutex::new(lane)),
+                    account: account_dir.clone(),
+                },
+            );
+            drop(lanes);
+            Ok(egress)
+        })();
+        self.release_reservation(&account_dir);
+        outcome
     }
 
     /// Re-check an existing lane. Does not change the egress.
@@ -291,11 +292,21 @@ impl WarpDriver {
                 .remove(&slot)
                 .ok_or_else(|| format!("lane slot {slot} is not running"))?
         };
+        // The slot left the live table but its stack still holds the
+        // identity: reserve it so a parallel start cannot bind the same
+        // account while the handshake is rebuilt.
+        let old_reservation = self.reserve_account(Some(&entry.account), None).ok();
         let lane_arc = entry.lane.clone();
         let mut lane = match lane_arc.lock() {
             Ok(lane) => lane,
-            Err(_) => return Err("lane lock poisoned".into()),
+            Err(_) => {
+                if let Some(account) = &old_reservation {
+                    self.release_reservation(account);
+                }
+                return Err("lane lock poisoned".into());
+            }
         };
+        let mut new_reservation: Option<PathBuf> = None;
         if use_spare {
             let used = self.used_accounts();
             if let Some(candidate) = self.pick_account(&used, Some(&entry.account)) {
@@ -316,7 +327,7 @@ impl WarpDriver {
         let result = self.rt.block_on(lane.rotate());
         let account = lane.account_dir().to_path_buf();
         drop(lane);
-        match result {
+        let outcome = match result {
             Ok(egress) => {
                 let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
                 lanes.insert(
@@ -343,7 +354,14 @@ impl WarpDriver {
                 }
                 Err(e.to_string())
             }
+        };
+        if let Some(account) = &new_reservation {
+            self.release_reservation(account);
         }
+        if let Some(account) = &old_reservation {
+            self.release_reservation(account);
+        }
+        outcome
     }
 
     pub fn stop(&self, slot: usize) {
@@ -426,7 +444,7 @@ impl WarpDriver {
     /// Identities still free to bind: registered minus every live slot.
     pub fn spare_accounts(&self) -> usize {
         let total = self.registered_accounts();
-        let used = self.lanes.lock().map(|lanes| lanes.len()).unwrap_or(0);
+        let used = self.used_accounts().len();
         total.saturating_sub(used)
     }
 
@@ -440,7 +458,8 @@ impl WarpDriver {
     }
 
     fn used_accounts(&self) -> HashSet<PathBuf> {
-        self.lanes
+        let mut used: HashSet<PathBuf> = self
+            .lanes
             .lock()
             .map(|lanes| {
                 lanes
@@ -448,7 +467,50 @@ impl WarpDriver {
                     .map(|entry| canonical(&entry.account))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(binding) = self.binding.lock() {
+            used.extend(binding.iter().cloned());
+        }
+        used
+    }
+
+    /// Atomically choose and reserve an identity for a start. The requested
+    /// account wins only while it is free; otherwise a different registered
+    /// identity is reserved so a pinned redraw/restore cannot strand the
+    /// lane on a duplicate binding.
+    fn reserve_account(
+        &self,
+        requested: Option<&Path>,
+        avoid: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let mut binding = self.binding.lock().map_err(|_| "driver lock poisoned")?;
+        let lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
+        let mut used: HashSet<PathBuf> = lanes
+            .values()
+            .map(|entry| canonical(&entry.account))
+            .collect();
+        used.extend(binding.iter().cloned());
+        if let Some(requested) = requested {
+            let requested = canonical(requested);
+            if !used.contains(&requested) {
+                binding.insert(requested.clone());
+                return Ok(requested);
+            }
+        }
+        let avoid = avoid.map(canonical);
+        let chosen = self
+            .pick_account(&used, avoid.as_ref())
+            .or_else(|| self.pick_account(&used, None))
+            .ok_or_else(|| "no free WARP account".to_string())?;
+        let chosen = canonical(&chosen);
+        binding.insert(chosen.clone());
+        Ok(chosen)
+    }
+
+    fn release_reservation(&self, account: &Path) {
+        if let Ok(mut binding) = self.binding.lock() {
+            binding.remove(&canonical(account));
+        }
     }
 
     fn pick_account(&self, used: &HashSet<PathBuf>, avoid: Option<&PathBuf>) -> Option<PathBuf> {
@@ -501,6 +563,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Regression for the 8-lane stand: two parallel starts that pin the
+    /// same identity both passed the "free" check, bound it, and every
+    /// later redraw of one of the slots failed with "account ... is already
+    /// bound to another lane". The reservation makes the second start fall
+    /// back to a free identity instead of double-binding.
     #[test]
     fn empty_accounts_dir_lists_nothing() {
         let dir = std::env::temp_dir().join(format!("rr-warp-empty-{}", std::process::id()));

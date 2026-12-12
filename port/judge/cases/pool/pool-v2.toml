@@ -1,0 +1,35 @@
+id = "POOL-V2"
+
+# Baseline: the real Rust wrouter on reserved port 19021 + the Go v2 handler
+# tests. `--only country` keeps the mutation baseline green even while a
+# separate wire gap (rotate `rotated` shape) is recorded in POOL-V2.json.
+[build]
+argv = ["{cargo}", "build", "-q", "-p", "wrouter", "-p", "mockup"]
+
+[check]
+argv = [
+  "{python}", "{repo}/scripts/port-judge-pool-v2.py",
+  "--wrouter", "{debug}/wrouter.exe",
+  "--mockup", "{debug}/mockup.exe",
+  "--skip-cargo",
+  "--only", "country",
+]
+
+# Mutation: ignore the country field. The Go handler refuses a non-empty
+# country with 409 COUNTRY_UNSUPPORTED only when it is actually checked; the
+# judge must catch the silent 200.
+[[mutations]]
+name = "country-guard-off"
+build = { argv = ["{cargo}", "build", "-q", "-p", "wrouter"] }
+check = { argv = [
+  "{python}", "{repo}/scripts/port-judge-pool-v2.py",
+  "--wrouter", "{debug}/wrouter.exe",
+  "--mockup", "{debug}/mockup.exe",
+  "--skip-cargo",
+  "--only", "country",
+] }
+
+[[mutations.patch]]
+path = "crates/pool/src/api.rs"
+old = '''    if !req.country.is_empty() {'''
+new = '''    if false && !req.country.is_empty() {'''

@@ -1,0 +1,49 @@
+{
+  "case": "gateway/chat-relay",
+  "file": "port/judge/cases/gateway/chat-relay.toml",
+  "result": "PASS",
+  "baseline": {
+    "argv": [
+      "C:\\Users\\jotaro\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "D:\\С_PROJECTS\\rust-router/scripts/port-judge.py",
+      "--arouter",
+      "D:\\OMP_TMP\\rr-target-main\\debug/arouter.exe",
+      "--mockup",
+      "D:\\OMP_TMP\\rr-target-main\\debug/mockup.exe"
+    ],
+    "cwd": "D:\\С_PROJECTS\\rust-router",
+    "exit_code": 0,
+    "duration_s": 5.133,
+    "output": "judge: self-test: mutation detected\njudge: scratch D:\\OMP_TMP\\port-judge-6uaq7sdo\njudge: chat-auth-401: PASS\njudge: chat-nonstream: PASS\njudge: chat-stream: PASS\njudge: chat-429: PASS\njudge: chat-400: PASS\njudge: chat-500: PASS\njudge: chat-403-shape: PASS\njudge: chat-unknown-model: PASS\njudge: chat-tool-split: PASS (better)\njudge: report D:\\С_PROJECTS\\rust-router\\port\\reports\\gateway-chat-20261212-063731.json\njudge: result PASS (9/9 cases)\n",
+    "output_tail": "judge: self-test: mutation detected\njudge: scratch D:\\OMP_TMP\\port-judge-6uaq7sdo\njudge: chat-auth-401: PASS\njudge: chat-nonstream: PASS\njudge: chat-stream: PASS\njudge: chat-429: PASS\njudge: chat-400: PASS\njudge: chat-500: PASS\njudge: chat-403-shape: PASS\njudge: chat-unknown-model: PASS\njudge: chat-tool-split: PASS (better)\njudge: report D:\\С_PROJECTS\\rust-router\\port\\reports\\gateway-chat-20261212-063731.json\njudge: result PASS (9/9 cases)\n",
+    "log": "D:\\С_PROJECTS\\rust-router\\port\\reports\\MUT-CHAT-RELAY-baseline.log"
+  },
+  "mutations": [
+    {
+      "name": "drop-tool-name-suffix",
+      "patches": [
+        "crates/gateway/src/stream.rs"
+      ],
+      "build": {
+        "argv": [
+          "D:/Rust/cargo/bin/cargo.exe",
+          "build",
+          "-q",
+          "-p",
+          "arouter"
+        ],
+        "cwd": "D:\\С_PROJECTS\\rust-router",
+        "exit_code": 0,
+        "duration_s": 18.928,
+        "output": "",
+        "output_tail": ""
+      },
+      "exit_code": 1,
+      "duration_s": 4.423,
+      "output_tail": "judge: self-test: mutation detected\njudge: scratch D:\\OMP_TMP\\port-judge-k0s4t2rc\njudge: chat-auth-401: PASS\njudge: chat-nonstream: PASS\njudge: chat-stream: PASS\njudge: chat-429: PASS\njudge: chat-400: PASS\njudge: chat-500: PASS\njudge: chat-403-shape: PASS\njudge: chat-unknown-model: PASS\njudge: chat-tool-split: DIFF\njudge: report D:\\С_PROJECTS\\rust-router\\port\\reports\\gateway-chat-20261212-063755.json\njudge: result FAIL (8/9 cases)\n",
+      "log": "D:\\С_PROJECTS\\rust-router\\port\\reports\\MUT-CHAT-RELAY-drop-tool-name-suffix.log",
+      "caught": true
+    }
+  ],
+  "timestamp": "2026-12-12T04:38:14Z"
+}

@@ -203,6 +203,7 @@ async fn main() {
                         rr_gate::Refusal::DayScale
                             | rr_gate::Refusal::FreeUsageLimit
                             | rr_gate::Refusal::ShortWindow
+                            | rr_gate::Refusal::Group
                     )
                 });
                 if spent {

@@ -1,0 +1,72 @@
+{
+  "judge": "GW-CHAT-RELAY",
+  "oracle_md5": "88ad883376d8d1aa7ea942879228f20f",
+  "rust_binary": "D:\\OMP_TMP\\port-judge-target\\debug\\arouter.exe",
+  "timestamp": "2026-12-11T23:38:55Z",
+  "cases": [
+    {
+      "name": "chat-nonstream",
+      "kind": "nonstream",
+      "go_status": 200,
+      "rust_status": 200,
+      "errors": [],
+      "go_body": "{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"model\":\"mock-text\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"mock ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}",
+      "rust_body": "{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"model\":\"mock-text\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"mock ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}"
+    },
+    {
+      "name": "chat-stream",
+      "kind": "stream",
+      "go_status": 200,
+      "rust_status": 200,
+      "errors": [],
+      "go_body": "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mock ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":2,\"total_tokens\":2}}\n\ndata: [DONE]\n\n",
+      "rust_body": "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mock ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":2,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
+    },
+    {
+      "name": "chat-429",
+      "kind": "nonstream",
+      "go_status": 429,
+      "rust_status": 429,
+      "errors": [],
+      "go_body": "{\"error\":{\"code\":\"rate_limit\",\"message\":\"provider mock429: Too Many Requests [Free usage limit reached]\",\"type\":\"rate_limit_error\"}}\n",
+      "rust_body": "{\"error\":{\"message\":\"provider mock429: Too Many Requests [Free usage limit reached]\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit\"}}"
+    },
+    {
+      "name": "chat-tool-split",
+      "kind": "divergence",
+      "go_status": 200,
+      "rust_status": 200,
+      "errors": [],
+      "divergence": {
+        "allowed": true,
+        "reason": "Go refuses split tool names (read + _file); Rust reassembles read_file and keeps the arguments. Owner standing requirement: tool calls must not break.",
+        "go_status": 200,
+        "go_stream": {
+          "content": "[router] Tool call refused: _file, read is not declared by this client. Available tools: read_file. Call one of those (or answer in text).",
+          "roles": 1,
+          "finishes": [
+            "stop"
+          ],
+          "tool_calls": [],
+          "done": 1
+        },
+        "rust_stream": {
+          "content": "",
+          "roles": 1,
+          "finishes": [
+            "tool_calls"
+          ],
+          "tool_calls": [
+            {
+              "id": "call_mock",
+              "name": "read_file",
+              "arguments": "{\"path\":\"D:/x\"}"
+            }
+          ],
+          "done": 1
+        }
+      }
+    }
+  ],
+  "result": "PASS"
+}

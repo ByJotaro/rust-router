@@ -10,6 +10,13 @@
 //! transaction. Reservations whose TTL elapsed are released (tokens and
 //! in-flight slots) before a new reservation is checked, exactly like the
 //! in-memory reference implementation.
+//!
+//! Write transactions start `BEGIN IMMEDIATE`. A deferred transaction that
+//! reads first and upgrades to a write fails with `SQLITE_BUSY_SNAPSHOT` as
+//! soon as another connection (the async request-ledger writer) commits; the
+//! busy timeout does not apply to that upgrade. Starting in write mode takes
+//! the lock up front, so contention waits on `busy_timeout` (5 s) instead of
+//! surfacing as a spurious 429.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -22,7 +29,7 @@ use rr_control::key::{KeyHash, KeyId, KeyRecord};
 use rr_control::lockout::LockoutState;
 use rr_control::quota::{QuotaExceeded, QuotaLimit, QuotaScope, QuotaSnapshot};
 use rr_control::store::{ControlStore, QuotaGrant, QuotaReserve, StoredIdempotency};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::schema::CONTROL_SCHEMA;
 
@@ -278,7 +285,9 @@ fn grant_matches(stored: &QuotaGrant, presented: &QuotaGrant) -> bool {
 impl ControlStore for SqliteControlStore {
     fn key_put(&self, record: KeyRecord) -> ControlResult<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let owner: Option<String> = tx
             .query_row(
                 "SELECT id FROM control_keys WHERE key_hash = ?",
@@ -382,7 +391,9 @@ impl ControlStore for SqliteControlStore {
 
     fn quota_reserve(&self, request: &QuotaReserve) -> ControlResult<QuotaGrant> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         release_expired(&tx, request.now_ms)?;
 
         let kc = read_key_counter(&tx, &request.key, &request.day)?;
@@ -511,7 +522,9 @@ impl ControlStore for SqliteControlStore {
 
     fn quota_prune(&self, now_ms: i64) -> ControlResult<usize> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let n = release_expired(&tx, now_ms)?;
         tx.commit().map_err(backend)?;
         Ok(n)
@@ -557,7 +570,9 @@ impl ControlStore for SqliteControlStore {
 
     fn idem_put(&self, record: StoredIdempotency) -> ControlResult<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let existing: Option<(String, i64)> = tx
             .query_row(
                 "SELECT request_hash, expires_ms FROM control_idempotency
@@ -708,7 +723,9 @@ impl SqliteControlStore {
         actual_tokens: Option<u64>,
     ) -> ControlResult<QuotaSnapshot> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
         let stored: Option<(String, String, i64, i64, i64)> = tx
             .query_row(
                 "SELECT key_id, day, requests, tokens_reserved, created_ms

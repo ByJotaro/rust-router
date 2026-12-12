@@ -92,6 +92,7 @@ def run(argv: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict:
 def base_env(cargo: str, target_dir: str) -> dict[str, str]:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = target_dir
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable-x86_64-pc-windows-gnu")
     # The Go oracle tests are deterministic unit tests; keep their caches
     # local to the toolchain, never in a project directory of ours.
     env.setdefault("GOTOOLCHAIN", "local")

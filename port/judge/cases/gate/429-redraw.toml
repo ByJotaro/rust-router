@@ -1,32 +1,46 @@
 id = "GATE-OPENCODE-429-REDRAW"
-title = "Day-scale 429 spends the (session,egress) pair, not the fleet"
+title = "Short windows retry the same lane; day-scale refusals enter recovery without a park"
 
-# The Go oracle is exercised through the exact tests that encode the live
-# transport verdicts (day-scale walk, short-window retry, redraw bookkeeping).
+# Go oracle: the current transport verdicts, straight from the dirty live
+# source (HEAD 20e9055 + the 2026-12-12 rotation work).
+#   TestDayScaleRefusalNeverWalls        no park, recovery pool, probe 200 returns
+#   TestDayRefusalsRotateAccountOnce      four lane refusals -> one group replace
+#   TestAccountWallE2E                    full sweep: 429 relayed, no park, one replace
+#   TestFreshLane429NotParked             body-shaped 429 leaves the book untouched
+#   TestStaleLane429NotParked             refused lane loses a score step, no park
+#   TestShortWindow429ReleasesNotRetires  sub-30-min RA keeps the session id
+#   TestRotateFleetSkippedWhileLanesServe full-fleet rotate only when lanes are silent
+#   TestRotateWaitsForActiveStreams       rotate waits for in-flight streams
+#   TestRotateGateUsesServingShare        serving share arms the fleet rotate
+#   TestRedrawLongParkedSelection         long-park redraw leaves short parks alone
 [[checks]]
 side = "oracle"
 cwd = "D:/src/ai-router"
 argv = [
   "go", "test", "./internal/route",
-  "-run", "TestDayScaleRefusalNeverWalls|TestFreshLane429NotParked|TestStaleLane429NotParked|TestMaybeRedrawLaneClearsParkAfterRedraw|TestMaybeRedrawLaneRejectedKeepsPark",
+  "-run", "TestDayScaleRefusalNeverWalls|TestDayRefusalsRotateAccountOnce|TestAccountWallE2E|TestFreshLane429NotParked|TestStaleLane429NotParked|TestShortWindow429ReleasesNotRetires|TestRotateFleetSkippedWhileLanesServe|TestRotateWaitsForActiveStreams|TestRotateGateUsesServingShare|TestRedrawLongParkedSelection",
   "-count=1",
 ]
 
-# Rust must reproduce the same externally visible outcomes on a plain-TCP
-# stand: refusal -> mark 60 s + retire session + redraw + another lane; 200
-# while a lane still serves; gate 429 when the pool is exhausted; 403/400
-# passed through without burning the lane.
+# Rust behavioral probe (public API, mock pool + two gate upstreams, ephemeral
+# ports). It asserts:
+#   * short RA 1..=10 is retried on the SAME lease, no mark/redraw;
+#   * day-scale RA >=1800 does NOT call mark_429 (no park), serves the turn
+#     from the other lane, and enters recovery (redraw/rotate).
+# This is deliberately separate from crates/gateway/tests: the judge must not
+# inherit a test that still pins the obsolete 60 s cooldown.
 [[checks]]
 side = "rust"
 cwd = "."
 argv = [
-  "{cargo}", "test", "-p", "rr-gateway", "--test", "pool_gate_loop",
+  "{cargo}", "test",
+  "--manifest-path", "port/judge/gate429/Cargo.toml",
+  "--test", "gate429",
   "--", "--nocapture",
 ]
 
-# Mutation sensitivity: the same judge must go red when the acquire-failure
-# branch is patched back to the synthetic 503 (the pre-fix behaviour), proving
-# it asserts the gate's own verdict instead of accepting any non-200.
+# Mutation sensitivity of the independent verdict: the exhausted-lane path
+# must stay a gate 429, never a synthetic 503.
 [[mutations]]
 name = "restore-synthetic-503"
 side = "rust"

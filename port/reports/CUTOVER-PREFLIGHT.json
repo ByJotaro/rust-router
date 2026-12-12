@@ -1,0 +1,229 @@
+{
+  "id": "CUTOVER-PREFLIGHT",
+  "kind": "report",
+  "status": "pass",
+  "captured_at": "2026-12-12T02:35:00Z",
+  "target": "D:/С_PROJECTS/rust-router",
+  "live": {
+    "config": "C:/Users/jotaro/AppData/Local/ai-router/config.yaml",
+    "config_md5": "04343418303139dcdef0fd887bd65c00",
+    "warp_config": "C:/Users/jotaro/AppData/Local/warp-router/config.yaml",
+    "warp_accounts": "C:/Users/jotaro/AppData/Local/warp-router/data/accounts",
+    "warp_active_identities": 549,
+    "warp_archived_identity_files": 27,
+    "storage_encryption_key": {
+      "environment": "User",
+      "name": "STORAGE_ENCRYPTION_KEY",
+      "present": true,
+      "length_chars": 64
+    }
+  },
+  "live_stack": {
+    "ai_router_pid": 30888,
+    "warp_router_processes": 21,
+    "warp_router_main_pid": 4740,
+    "listener_state": "the 127.0.0.1:9001 LISTENING row was observed both present and absent while ai-router.exe PID 30888 kept running (Repin's 65 s sample); netstat -p tcp also omitted it on some samples. Eight post-fix preflight runs saw the real 9001 listener present; a controlled netstat-filter simulation verified the no-listener branch",
+    "process_identity_probe": "portBits labels the port live-process(<daemon>:pid) when no listener row is visible but the installed live binary is running; normal start refuses if any installed live process, guard task, or HKCU Run ai-router entry is active",
+    "guard_armed": true,
+    "guard_armed_detail": "5 enabled scheduled tasks and HKCU Run ai-router present; preflight reports this even if the live process/listener is momentarily absent",
+    "normal_start_refusal_evidence": "normal-refusal2.txt: exit 1, live Go stack process(es) running (ai-router=30888; warp-router=4740; pool workers=20); no scratch daemon was started"
+  },
+  "encryption": {
+    "providers": 79,
+    "providers_with_non_empty_models": 16,
+    "enc_keys": 270,
+    "decryptable": 0,
+    "dropped": 270,
+    "drop_providers": 40,
+    "blocked": [],
+    "dropped_with_non_empty_models": [
+      {
+        "name": "gitlawb",
+        "models": [
+          "mimo-v2.5-pro"
+        ],
+        "enc": 2,
+        "dropped": 2,
+        "keys_after": 1,
+        "transport": "direct",
+        "blocked": false,
+        "note": "one plaintext key remains of three configured keys"
+      }
+    ],
+    "wildcard_providers_zero_keys": 38,
+    "config_warnings": 309,
+    "warning_breakdown": {
+      "api_key_dropped": 270,
+      "keys_file_proxy_column": 37,
+      "hub": 1,
+      "user_prefs": 1
+    },
+    "verdict": "PASS: the current User key decrypts 0 of 270 enc:v1 values; no provider with a non-empty models list depends on an undecryptable key"
+  },
+  "preflight": {
+    "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-stack.ps1 -PreflightOnly",
+    "exit": 0,
+    "output": [
+      "rust-router preflight (read-only)",
+      "preflight[config]: ai-router=C:\\Users\\jotaro\\AppData\\Local\\ai-router\\config.yaml",
+      "preflight[config]: warp-router=C:\\Users\\jotaro\\AppData\\Local\\warp-router\\config.yaml",
+      "preflight[binaries]: arouter=OK wrouter=OK panel=OK  release=D:\\OMP_TMP\\rr-target-main\\release",
+      "preflight[accounts]: 549 active identities at C:\\Users\\jotaro\\AppData\\Local\\warp-router\\data\\accounts",
+      "preflight[live]: ai-router pid=30888; warp-router processes=21 main=4740",
+      "preflight[ports]: 8787=live-process(warp-router:4740) 9001=ai-router(30888) 9002=live-process(ai-router:30888) 1080=live-process(warp-router:4740) 8118=live-process(warp-router:4740)",
+      "preflight[live]: listener flap: no current listener on 8787, 9002, 1080, 8118; live process(es) are still running",
+      "preflight[ports]: live Go stack is running (listener may flap); cutover still needs -StopLegacy -TakeOver",
+      "preflight[ports]: test 19051=free 19052=free",
+      "preflight[guards]: enabled=[ai-router-9001-watchdog(Ready), pool-live-guard(Ready), AiRouterAccountRefresh(Ready), warp-router-e2e(Ready), WarpPoolWatcher(Ready)] run_keys=ai-router:present rust-router-stack:absent",
+      "preflight[encryption]: providers=79 enc_keys=270 decryptable=0 dropped=270 drop_providers=40 key=present",
+      "preflight[encryption]: dropped with models: gitlawb models=[mimo-v2.5-pro] enc=2 dropped=2 keys_after=1 transport=direct auth=default blocked=False",
+      "preflight[encryption]: wildcard providers (models: []) with 0 usable keys after drops: 38",
+      "preflight[encryption]: config warnings=309 (api-key drops=270)",
+      "preflight: PASS (read-only: no process stopped, no listener bound, no guard task changed)"
+    ],
+    "simulated_listener_absence": {
+      "command": "simulate-9001-flap.ps1: a wrapper function filters the 9001 row from netstat output, then calls the real -PreflightOnly",
+      "exit": 0,
+      "result": "9001=live-process(ai-router:30888); listener flap: no current listener on 8787, 9001, 9002, 1080, 8118; live process(es) are still running",
+      "scope": "controlled probe-branch test only; no live process/listener/task was changed"
+    }
+  },
+  "read_only_proof": {
+    "ports_same": true,
+    "ports_same_scope": "two snapshots taken in one quiet window; later 9001/listener gaps were live-side flaps, not probe-induced",
+    "flap_observed_live_side": true,
+    "scheduled_tasks_same": true,
+    "hkcu_run_values_same": true,
+    "preflight_launched_daemons": false,
+    "preflight_bound_listeners": false,
+    "preflight_changed_guard_tasks": false,
+    "dump_config_short_circuit": "bins/arouter/src/main.rs:198-203 returns before data-root creation and listener binding",
+    "launcher_short_circuit": "scripts/start-rust-stack.ps1: the -PreflightOnly block exits before any Start-Process of wrouter/arouter",
+    "observed_children": [
+      "NETSTAT.EXE",
+      "arouter.exe --config <live config> --dump-config",
+      "conhost.exe"
+    ],
+    "observed_arouter_child_alive_after_preflight": false,
+    "daemon_spawned": false,
+    "live_processes_sampled": {
+      "ai_router_pid": 30888,
+      "warp_router_processes": 21,
+      "warp_router_main_pid": 4740
+    },
+    "stable_window_command": "readonly-proof2.ps1, readonly-live.ps1, childproof2.ps1, childproof-final.ps1 and catch-flap-loop.ps1 under D:/OMP_TMP/2026-12-12_cutover-preflight",
+    "note": "The live Go stack is supervised by guard tasks and its 9001 listener flapped while PID 30888 persisted (present and absent across samples). An early preflight run saw 9001 free with no live-process fallback; after the fix the probe labels installed live processes as busy even when the listener row is absent. The preflight path has no Start-Process, Stop-Process or Stop-ScheduledTask calls; its only arouter child is --dump-config, which exits read-only. Two before/after snapshots taken inside one quiet window (netstat listeners, scheduled-task states, HKCU Run values) were identical; later listener gaps matched the live-side 9001 flap, not any preflight action."
+  },
+  "stand": {
+    "config_copy_md5": "04343418303139dcdef0fd887bd65c00",
+    "config_copy_identical_to_live": true,
+    "listen": "127.0.0.1:19051",
+    "ui_listen": "127.0.0.1:19052",
+    "data_root": "D:/OMP_TMP/2026-12-12_cutover-preflight/stand/data",
+    "ledger": "none",
+    "pool_url": "http://127.0.0.1:19059",
+    "pool_url_is_live": false,
+    "requests_sent": "GET /v1/models only",
+    "models_status": 200,
+    "models_bytes": 129737,
+    "models_count": 1337,
+    "startup_drop_warnings": 270,
+    "startup_drop_providers": 40,
+    "startup_warnings_include_gitlawb": true,
+    "startup_config_warnings": 309,
+    "test_ports_released_after_stop": true
+  },
+  "tests": {
+    "rr_store_secret": {
+      "command": "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu CARGO_TARGET_DIR=D:/OMP_TMP/rr-target-main cargo test -p rr-store secret -- --test-threads=1",
+      "passed": 4,
+      "failed": 0
+    },
+    "arouter": {
+      "command": "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu CARGO_TARGET_DIR=D:/OMP_TMP/rr-target-main cargo test -p arouter -- --test-threads=1",
+      "passed": 5,
+      "failed": 0
+    },
+    "dump_config": {
+      "command": "arouter.exe --config <live config> --dump-config (with User STORAGE_ENCRYPTION_KEY)",
+      "exit": 0,
+      "providers": 79,
+      "warnings": 309
+    },
+    "preflight_dependency_fixture": {
+      "command": "preflight-synthetic.ps1 -PreflightOnly on a one-provider config with models: [m1] and an undecryptable enc:v1 key",
+      "exit": 1,
+      "result": "provider solo flagged: models [m1] has no usable key after 1 encrypted key was dropped"
+    },
+    "normal_path_warning": {
+      "command": "RR_HOME=<scratch> scripts/start-rust-stack.ps1 -WhatIf",
+      "exit": 0,
+      "warnings": [
+        "enc:v1 provider keys: 270 total, 0 decryptable, 270 dropped across 40 providers; no provider with non-empty models is left without a key",
+        "provider gitlawb: 2 encrypted key(s) dropped, 1 usable key(s) remain; models: mimo-v2.5-pro",
+        "38 providers with empty models (wildcard '*') lost all encrypted keys and now have no credentials"
+      ]
+    },
+    "normal_path_refusal": {
+      "command": "RR_HOME=D:/OMP_TMP/2026-12-12_cutover-preflight/normal-refusal2 scripts/start-rust-stack.ps1 (no -StopLegacy/-TakeOver)",
+      "exit": 1,
+      "message": "live Go stack process(es) running (ai-router=30888; warp-router=4740; pool workers=20); rerun with -StopLegacy -TakeOver for cutover",
+      "scratch_daemons_started": 0,
+      "test_ports_after": "19051 and 19052 both refused a TCP connect",
+      "live_processes_after": "ai-router PID 30888 still running"
+    },
+    "simulated_9001_listener_absence": {
+      "command": "simulate-9001-flap.ps1 (netstat wrapper hides only the 9001 row)",
+      "exit": 0,
+      "result": "9001=live-process(ai-router:30888), preflight PASS, no live change"
+    }
+  },
+  "upstream_restore_state": {
+    "lock_file": "port/UPSTREAM.lock",
+    "lock_commit": "ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1",
+    "lock_binary_md5": "ab75b80e12ed5fb051f5084633d3906c",
+    "lock_diff_sha256": "dda163e21f3f1e2681df5fa667d41b4b13bfbc0e355de39c15fe8d50fa4e00cd",
+    "historical_lock_file": "port/UPSTREAM.lock.historical-88ad",
+    "historical_lock_binary_md5": "88ad883376d8d1aa7ea942879228f20f",
+    "live_binary_md5": "ab75b80e12ed5fb051f5084633d3906c",
+    "live_binary_path": "C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe",
+    "source_path": "D:/src/ai-router",
+    "source_head_measured": "ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1",
+    "source_head_reported_by_parent": "20e9055",
+    "source_dirty_files": 8,
+    "source_diff": {
+      "insertions": 719,
+      "deletions": 295
+    },
+    "source_dirty_examples": [
+      "internal/route/transport_cli.go",
+      "internal/route/transport_cli_hedge.go",
+      "internal/route/route.go"
+    ],
+    "rotation_tokens_per_day": 5000000000,
+    "rotation_source": "user-confirmed in another session; current live rotation is the oracle",
+    "lock_status": "repinned at 2026-12-12T01:56:33Z to the current live binary ab75..., measured source HEAD ee51a1d and dirty diff sha256 dda...; the previous 88ad lock is preserved as port/UPSTREAM.lock.historical-88ad"
+  },
+  "behaviour_changes": {
+    "launcher": [
+      "-PreflightOnly validates configs, binaries, tokens, WARP accounts, live process identity, live/test ports, guard tasks, HKCU Run and enc:v1 decryption without stopping processes, disabling tasks, binding ports or starting daemons.",
+      "The normal start path refuses while an installed live process, guard task, or HKCU Run ai-router entry is active unless -StopLegacy -TakeOver is explicit; a listener gap alone does not make 9001 safe.",
+      "The normal start path measures decryption with the User key and hard-fails only when a provider with a non-empty models list is left with zero usable keys after drops.",
+      "Dropped keys are reported as warnings with provider, model, dropped and remaining counts; the daemon still drops ciphertext rather than sending it upstream."
+    ],
+    "daemon": "no Rust daemon code changed"
+  },
+  "warnings": [
+    "Early preflight output showed 9001=free while ai-router.exe PID 30888 was alive; that was a probe defect, fixed by process-identity fallback and unfiltered netstat. Do not treat a single free listener row as evidence that the live stack is down.",
+    "The 9001 LISTENING row flapped in Repin's 65 s sample and netstat -p tcp omitted it on some probes; live process identity and guard/autostart state are the cutover gate. Eight post-fix runs saw the real 9001 listener present; a controlled netstat-filter simulation exercised the no-listener branch and returned 9001=live-process(ai-router:30888).",
+    "38 wildcard providers lost all encrypted keys; this is a credential loss warning, not a cutover blocker under the current contract."
+  ],
+  "limitations": [
+    "The Go daemon may have held a different in-process STORAGE_ENCRYPTION_KEY than the current User environment; the User key decrypts 0 of 270 values.",
+    "A single port snapshot is not authoritative for cutover safety: the live 9001 listener flapped while the installed ai-router.exe process persisted. The preflight therefore gates on live process identity plus listener state.",
+    "Get-NetTCPConnection -State Listen can throw an enum-conversion error on this host; the probe uses the unfiltered netstat table and an installed-process fallback.",
+    "38 providers with models: [] lost all encrypted keys and now have no credentials. The Go config did not select them by model name; the Rust converter represents empty models as wildcard '*'. This is reported but is not a cutover blocker by the stated criterion.",
+    "gitlawb retains one plaintext key of three; its usability was not tested because upstream requests were out of scope.",
+    "The preflight does not validate keys_file contents; it uses the runtime key count returned by arouter --dump-config."
+  ]
+}

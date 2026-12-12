@@ -4,48 +4,51 @@
   "priority": "P0",
   "upstream": {
     "file": "internal/route/transport_cli.go",
-    "symbol": "cliSweep.RoundTrip",
-    "lines": "1653-2100"
+    "symbol": "cliSweep.RoundTrip / hedgeRace / enterRecovery / noteDayRefusal",
+    "lines": "2039-2350, 3545, 3755-3799, 4127-4198 (hedge default 4: transport_cli_hedge.go:14-23; short window: 2184-2191)"
   },
   "rust": {
     "file": "crates/gateway/src/router.rs",
-    "symbol": "request_redraw",
-    "lines": "651-700"
+    "symbol": "gate 429 short-window retry / recovery / session retire",
+    "lines": "2400-2600"
   },
-  "contract": "A day-scale 429 from the opencode free tier spends the (session, egress) pair, not the fleet: the refused lane is put on a 60 s cooldown, its conversation session is retired, and a redraw is scheduled after its last in-flight stream ends; requests continue on other live lanes, and no provider-wide wall parks the router until midnight.",
+  "contract": "The opencode free-tier 429 policy is verdict-shaped, not clock-shaped. (1) A SHORT Retry-After of 1..10 s on a FreeUsageLimitError is a rolling window: sleep the named seconds and retry the SAME lane/lease; no mark, no redraw, no lane walk. (2) A DAY-SCALE Retry-After >= 1800 s names a spent (session, egress) pair, not the fleet: retire the conversation id (unpin + forget the egress id cache), immediately take the lane out of the pickable set into the RECOVERY POOL (Until=0: no park timer), and arm a PARALLEL hedge race (default width 4; at least 2 for small bodies, 4 for big) so the sweep keeps racing untried lanes instead of bailing after 8 refusals. The turn is served by any other lane that answers 200. (3) RECOVERY is rotate+probe until 200: redraw the refused line, wait only for the handshake, send one light probe, and return the lane the instant a probe answers 200 - no attempt cap and no cooldown; a failed redraw paces the probe, never parks the lane. (4) ACCOUNT replacement: four lane refusals of one account since its last rotation replace the whole group once (single-flight; opt-in AI_ROUTER_ACCOUNT_ROTATION=1; a 30-minute too-soon guard prevents re-minting into the same spent budget; two failed attempts mark the group futile). (5) Full-fleet rotation is silent-only: rotate when serving lanes are quiet and the serving share is below threshold, wait for in-flight streams, and a long-park redraw selection leaves short parks alone. A provider-wide wall is never armed by this path.",
   "inputs": [
-    "canonical opencode free-tier request (body, session, headers, TLS shape)",
-    "lane set with at least one live lane",
-    "429 FreeUsageLimitError with Retry-After >= 1800s",
-    "429 FreeUsageLimitError with Retry-After < 1800s",
-    "pool with two lanes, then no healthy lane"
+    "canonical opencode free-tier request through the CLI transport (session id, gate shape)",
+    "lane set with at least one live lane and a pool lane with a redraw endpoint",
+    "short 429 FreeUsageLimitError with Retry-After 1-10 s",
+    "day-scale 429 FreeUsageLimitError with Retry-After >= 1800 s",
+    "four day-scale refusals from lanes of one fleet account",
+    "a sweep with in-flight streams and a low serving share"
   ],
   "outputs": [
-    "next request dispatched to a different lane that has not refused",
-    "one redraw for the refused lane after its in-flight streams end",
-    "short cooldown (60 s) instead of a day-scale park",
-    "200 returned whenever any live lane still serves the canonical shape"
+    "short window: the same lane/lease answers the retry after the named sleep; no pool mark and no redraw",
+    "day-scale: no mark_429 park/cooldown on the refused lane; recovery pool, session retired, hedge armed",
+    "day-scale: the turn is served by another lane whenever one answers 200",
+    "recovery: redraw + probe loop returns the lane on the first probe 200, with no timer",
+    "account: four refusals -> exactly one group replacement, evidence cleared after success",
+    "full fleet: rotate only when silent and serving share is low; rotate waits for live streams"
   ],
   "errors": [
-    "429 after every tried lane refused in the same turn",
-    "pool exhaustion after those refusals keeps the upstream 429, not a synthetic 503",
-    "403/400 upstream is passed through unchanged, never converted to 200"
+    "429 after every tried lane refused in the same turn; never a synthetic 503",
+    "403/400 upstream is passed through unchanged, never converted to 200",
+    "a shape-gate 429 is a verdict on the body: no mark, no redraw, no session retire"
   ],
   "state": [
-    "lane book keyed by lane id",
-    "/64 group book keyed by IPv6 prefix",
-    "session binding keyed by conversation and egress",
+    "lane book keyed by lane id (score, LastOK, Until=0 during recovery)",
+    "recovery set: lanes out until their probe answers 200",
+    "account refusal map + single-flight rotation state per account group",
+    "conversation id binding per (conversation, egress), retired on day-scale refusal",
     "no global provider wall state"
   ],
   "probe": "port/judge/cases/gate/429-redraw.toml",
   "status": "contract",
   "evidence": [
-    "port/reports/GATE-OPENCODE-429-REDRAW.json (oracle exit 0, rust exit 0, mutation restore-synthetic-503 caught)",
-    "crates/gateway/tests/pool_gate_loop.rs::day_scale_429_releases_repairs_and_retries_the_same_body",
-    "crates/gateway/tests/pool_gate_loop.rs::exhausted_lanes_return_the_gate_429_not_a_synthetic_503",
-    "crates/gateway/tests/pool_gate_loop.rs::terminal_gate_403_is_passed_through_without_burning_a_lane",
-    "crates/gateway/tests/pool_gate_loop.rs::terminal_gate_400_is_passed_through_unchanged",
-    "Go oracle: internal/route transport_cli tests pinned in port/UPSTREAM.lock"
+    "Go oracle: port/judge/cases/gate/429-redraw.toml runs TestDayScaleRefusalNeverWalls, TestDayRefusalsRotateAccountOnce, TestAccountWallE2E, TestFreshLane429NotParked, TestStaleLane429NotParked, TestShortWindow429ReleasesNotRetires, TestRotateFleetSkippedWhileLanesServe, TestRotateWaitsForActiveStreams, TestRotateGateUsesServingShare, TestRedrawLongParkedSelection from D:/src/ai-router (HEAD 20e9055 + uncommitted rotation work); oracle exit 0",
+    "Rust behavioral probe: port/judge/gate429/tests/gate429.rs; full port-gate port/reports/PORT-GATE-20261212-062512-full.log: oracle 0, Rust probe 0 (2/2), mutation restore-synthetic-503 caught",
+    "Short-window test: same lease retained, one acquire, no release to another lane, no pool mark/redraw, one refusal + one same-body retry",
+    "Day-scale test: no pool mark_429, recovery redraw/rotate observed, the other lane serves 200",
+    "port/reports/GATE-OPENCODE-429-REDRAW.json: result pass"
   ],
-  "divergence": "implementation timing is our 60 s mark + deferred redraw; the observable verdicts, lane walk and session retirement match the Go oracle"
+  "divergence": "none; the Rust router now retries short windows on the same lease and sends day-scale refusals to recovery without a park timer, matching the Go CLI transport."
 }

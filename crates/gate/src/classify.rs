@@ -34,8 +34,11 @@ pub enum Refusal {
     /// `403` shape verdict (`FreeTierError`, "used from within OpenCode",
     /// `MissingSessionID`) or a 429 for a body without gate shape.
     ShapeGate,
-    /// `429` without the free-usage body, or a <= 10 s window.
+    /// `429` with a `Retry-After` of at most 10 s: retry the same lane.
     ShortWindow,
+    /// A gate-shaped `429` that names neither a short window nor a
+    /// session-free wall: the lane's address is spent (Go recovery pool).
+    Group,
     /// `408`/`5xx` before an upstream verdict.
     Transport,
     /// Any other 4xx.
@@ -95,11 +98,16 @@ pub fn classify(status: u16, headers: &Headers, body: &[u8], shape_ok: bool) -> 
                     Some(ra) if ra <= SHORT_WINDOW_MAX_RA => {
                         (Refusal::ShortWindow, GateErrorKind::ShortWindow)
                     }
-                    None => (Refusal::ShortWindow, GateErrorKind::ShortWindow),
+                    // No window named: the lane/session pair is refused,
+                    // but only a day-scale RA proves the account's clock.
+                    // The Go sweep walks on and recovery-probes the lane.
+                    None => (Refusal::FreeUsageLimit, GateErrorKind::Session),
                     Some(_) => (Refusal::FreeUsageLimit, GateErrorKind::Session),
                 }
             } else {
-                (Refusal::ShortWindow, GateErrorKind::ShortWindow)
+                // A plain 429 with gate shape is an egress verdict in the
+                // live sweep: mark the lane and walk on, never retry it.
+                (Refusal::Group, GateErrorKind::Group)
             }
         }
         401 | 402 | 407 => (Refusal::AccountGate, GateErrorKind::Account),
@@ -187,6 +195,18 @@ mod tests {
     }
 
     #[test]
+    fn free_usage_without_a_window_is_a_lane_verdict() {
+        let body = br#"{"error":{"type":"FreeUsageLimitError"}}"#;
+        let c = classify(429, &headers(None), body, true).unwrap();
+        assert_eq!(c.refusal, Refusal::FreeUsageLimit);
+        assert_eq!(c.kind, GateErrorKind::Session);
+
+        let c = classify(429, &headers(Some("600")), body, true).unwrap();
+        assert_eq!(c.refusal, Refusal::FreeUsageLimit);
+        assert_eq!(c.retry_after_s, Some(600));
+    }
+
+    #[test]
     fn shape_refusals_are_never_lane_burns() {
         let tier = br#"{"type":"error","error":{"type":"FreeTierError","message":"can only be used from within OpenCode"}}"#;
         let c = classify(403, &headers(None), tier, true).unwrap();
@@ -214,13 +234,12 @@ mod tests {
     }
 
     #[test]
-    fn plain_429_is_a_short_window_and_5xx_is_transport() {
-        assert_eq!(
-            classify(429, &headers(None), b"Too Many Requests", true)
-                .unwrap()
-                .refusal,
-            Refusal::ShortWindow
-        );
+    fn plain_429_is_an_egress_verdict_and_5xx_is_transport() {
+        // The live sweep never retries a gate-shaped plain 429 on the same
+        // lane: it leaves the serving set and the recovery probe decides.
+        let c = classify(429, &headers(None), b"Too Many Requests", true).unwrap();
+        assert_eq!(c.refusal, Refusal::Group);
+        assert_eq!(c.kind, GateErrorKind::Group);
         assert_eq!(
             classify(503, &headers(None), b"", true).unwrap().kind,
             GateErrorKind::Transport

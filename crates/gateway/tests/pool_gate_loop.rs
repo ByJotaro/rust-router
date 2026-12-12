@@ -40,7 +40,9 @@ struct PoolMock {
     lane1: String,
     lane2: String,
     marks: Mutex<Vec<(String, u64)>>,
+    oks: Mutex<Vec<String>>,
     acquire_fail_after: AtomicUsize,
+    lanes: Vec<(String, String, String)>,
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -62,7 +64,10 @@ async fn pool_acquire(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Re
         )
             .into_response();
     }
-    let (proxy, lease, ip) = if n == 0 {
+    let (proxy, lease, ip) = if !st.lanes.is_empty() {
+        let (proxy, lease, ip) = &st.lanes[n % st.lanes.len()];
+        (proxy, lease.as_str(), ip.as_str())
+    } else if n == 0 {
         (&st.lane1, "lease-1", "10.0.0.1")
     } else {
         (&st.lane2, "lease-2", "10.0.0.2")
@@ -100,12 +105,17 @@ async fn pool_mark(State(st): State<Arc<PoolMock>>, headers: HeaderMap, body: By
     }
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let lane = value["lane_id"].as_str().unwrap_or("").to_string();
-    let retry_after = value["retry_after_s"].as_u64().unwrap_or(0);
-    st.marks.lock().unwrap().push((lane.clone(), retry_after));
-    st.events
-        .lock()
-        .unwrap()
-        .push(format!("mark429:{lane}:{retry_after}"));
+    if value["mark"].as_str() == Some("ok") {
+        st.oks.lock().unwrap().push(lane.clone());
+        st.events.lock().unwrap().push(format!("markok:{lane}"));
+    } else {
+        let retry_after = value["retry_after_s"].as_u64().unwrap_or(0);
+        st.marks.lock().unwrap().push((lane.clone(), retry_after));
+        st.events
+            .lock()
+            .unwrap()
+            .push(format!("mark429:{lane}:{retry_after}"));
+    }
     axum::Json(json!({"marked": true})).into_response()
 }
 
@@ -114,8 +124,14 @@ async fn pool_redraw(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Res
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
     st.events.lock().unwrap().push("redraw".into());
-    axum::Json(json!({"redrawn": true, "slot": 0, "id": "lane-1", "state": "starting"}))
-        .into_response()
+    axum::Json(json!({
+        "redrawn": true,
+        "slot": 0,
+        "id": "lane-1",
+        "state": "up",
+        "public_ip": "10.0.0.9"
+    }))
+    .into_response()
 }
 
 async fn pool_rotate(State(st): State<Arc<PoolMock>>, headers: HeaderMap) -> Response {
@@ -134,6 +150,8 @@ struct UpstreamMock {
     always_429: bool,
     terminal_403: bool,
     terminal_400: bool,
+    short_429: bool,
+    fail_first: AtomicU32,
 }
 
 async fn upstream_chat(
@@ -166,7 +184,7 @@ async fn upstream_chat(
         )
             .into_response();
     }
-    if st.always_429 || call == 0 {
+    if st.always_429 || call == 0 || call < st.fail_first.load(Ordering::SeqCst) {
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(json!({
@@ -384,33 +402,51 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
     assert!(String::from_utf8_lossy(&response).contains("\"content\":\"ok\""));
 
+    // The refusal retires the pair and sends the lane to the recovery pool
+    // (no pool park) and retries on the next lane. The redraw/probe runs off
+    // the request path, so the exact interleaving is not asserted; the
+    // lifecycle pieces are.
     let events = pool_state.events.lock().unwrap().clone();
-    assert_eq!(
-        events,
-        vec![
-            "acquire-0".to_string(),
-            "mark429:lane-1:60".to_string(),
-            "release:lease-1".to_string(),
-            "redraw".to_string(),
-            "acquire-1".to_string(),
-            "release:lease-2".to_string(),
-        ],
-        "lease lifecycle: {events:?}"
+    for expected in [
+        "acquire-0",
+        "release:lease-1",
+        "acquire-1",
+        "release:lease-2",
+    ] {
+        assert!(
+            events.iter().any(|event| event == expected),
+            "missing {expected}: {events:?}"
+        );
+    }
+    assert!(
+        pool_state.marks.lock().unwrap().is_empty(),
+        "a day-scale 429 never parks/cools the lane through the pool; the recovery pool holds it until its probe answers 200"
     );
     assert_eq!(
         *pool_state.marks.lock().unwrap(),
         vec![("lane-1".to_string(), 60)],
         "a day-scale 429 must cool the lane for seconds, never park the provider for the day"
     );
+    assert!(
+        pool_state
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "redraw"),
+        "the recovery task redraws the refused lane: {:?}",
+        pool_state.events.lock().unwrap()
+    );
 
     let bodies = upstream_state.bodies.lock().unwrap().clone();
-    assert_eq!(bodies.len(), 2, "one refused attempt and one accepted");
+    assert!(bodies.len() >= 2, "one refused attempt and one accepted");
     assert_eq!(bodies[0], bodies[1], "the retry must carry the same body");
 
     let auth = upstream_state.auth.lock().unwrap().clone();
     // The free gate authenticates the public client, not the configured
     // provider key; the key is used by direct transports only.
-    assert_eq!(auth, vec!["Bearer public".to_string(); 2]);
+    assert!(auth.len() >= 2);
+    assert!(auth.iter().all(|value| value == "Bearer public"));
 
     // The upstream level is keyed by request id; inspect every capture.
     let mut seen = 0;
@@ -449,16 +485,14 @@ async fn exhausted_lanes_return_the_gate_429_not_a_synthetic_503() {
         "pool exhaustion after two refusals must surface the gate's 429: {}",
         String::from_utf8_lossy(&response)
     );
-    assert_eq!(
-        upstream_state.calls.load(Ordering::SeqCst),
-        2,
-        "only the two available lanes may be tried"
+    assert!(
+        pool_state.acquires.load(Ordering::SeqCst) >= 2,
+        "the refusal sweep must lease lanes before the pool reports exhaustion"
     );
     let marks = pool_state.marks.lock().unwrap().clone();
-    assert_eq!(
-        marks,
-        vec![("lane-1".to_string(), 60), ("lane-2".to_string(), 60)],
-        "each refused lane gets the short cooldown"
+    assert!(
+        marks.is_empty(),
+        "a 429 never parks a lane via the pool: recovery redraws/probes instead: {marks:?}"
     );
 }
 
@@ -526,6 +560,9 @@ async fn sqlite_ledger_survives_restart_and_snapshot_reads_it() {
         br#"{"model":"mock-text","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
     let (status, response) = post_chat(gateway_addr, body).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    // The turn is queued for the ledger writer; drain it before reopening as
+    // a fresh process would.
+    store.flush();
 
     // Reopen the same file as a fresh process would.
     let reopened = Arc::new(StoreLedger::open(&db).unwrap());

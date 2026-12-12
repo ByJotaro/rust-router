@@ -200,13 +200,13 @@ fn main() {
                 ));
             }
         }
-        if matches!(contract.status.as_str(), "better" | "rejected") {
-            if !non_empty(&contract.divergence) || contract.divergence == "none" {
-                errors.push(format!(
-                    "{name}: status {} requires a divergence reason",
-                    contract.status
-                ));
-            }
+        if matches!(contract.status.as_str(), "better" | "rejected")
+            && (!non_empty(&contract.divergence) || contract.divergence == "none")
+        {
+            errors.push(format!(
+                "{name}: status {} requires a divergence reason",
+                contract.status
+            ));
         }
         if contract.status == "missing" && !contract.evidence.is_empty() {
             errors.push(format!("{name}: missing cannot have evidence"));

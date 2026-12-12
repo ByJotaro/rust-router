@@ -1,12 +1,18 @@
 {
   "judge": "CONFIG-COMPAT",
-  "oracle": "C:\\Users\\jotaro\\AppData\\Local\\ai-router\\ai-router.exe.bak_rec3_20261212_0120",
-  "oracle_md5": "88ad883376d8d1aa7ea942879228f20f",
+  "oracle": "C:\\Users\\jotaro\\AppData\\Local\\ai-router\\ai-router.exe",
+  "oracle_md5": "ab75b80e12ed5fb051f5084633d3906c",
   "arouter": "D:\\OMP_TMP\\rr-target-main\\debug\\arouter.exe",
   "wrouter": "D:\\OMP_TMP\\rr-target-main\\debug\\wrouter.exe",
-  "timestamp": "2026-12-12T01:18:44Z",
+  "timestamp": "2026-12-12T04:39:21Z",
   "checks": 371,
-  "passed": 371,
-  "failed": [],
-  "result": "PASS"
+  "passed": 370,
+  "failed": [
+    {
+      "name": "synthetic ai-router: unknown top key warned",
+      "ok": false,
+      "detail": ""
+    }
+  ],
+  "result": "FAIL"
 }

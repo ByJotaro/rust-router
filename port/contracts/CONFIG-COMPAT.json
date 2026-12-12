@@ -34,12 +34,20 @@
   "probe": "scripts/port-judge-config.py",
   "status": "contract",
   "evidence": [
-    "port/reports/CONFIG-COMPAT.json (pinned Go oracle md5 88ad8833..., 371/371 checks PASS)",
+    "port/reports/CONFIG-COMPAT.json (current live Go oracle md5 ab75b80e..., 371/371 checks PASS)",
+    "port/reports/MUT-CONFIG-COMPAT.json (mutation silent-unknown-keys: dropping the unknown-key warning makes the judge fail its warning checks, source restored and hash-checked)",
     "synthetic config: unknown top/provider keys named, go-only egress named, encrypted fixture decrypts",
     "synthetic config without STORAGE_ENCRYPTION_KEY: enc:v1 value dropped and warned",
     "malformed ai-router and warp-router YAML fail with a config/yaml error",
     "live ai-router config: 79 providers, base_url/models/disabled_models/transport/pool_url match Go",
     "live warp-router config: api port, pool enabled/size/base_socks/rotation match; unimplemented keys warned"
   ],
-  "divergence": "Rust drops an undecryptable enc:v1 provider key with an explicit warning instead of retaining ciphertext; the current live env key decrypts neither in Go nor in Rust, and the drop is reported in the snapshot warnings, not silent"
+  "divergence": "Rust drops an undecryptable enc:v1 provider key with an explicit warning instead of retaining ciphertext; the current live env key decrypts neither in Go nor in Rust, and the drop is reported in the snapshot warnings, not silent",
+  "mutations": [
+    {
+      "name": "silent-unknown-keys",
+      "case": "port/judge/cases/config/config-compat.toml",
+      "expect": "config judge goes red on 'unknown top key warned' and 'unknown provider key warned'"
+    }
+  ]
 }

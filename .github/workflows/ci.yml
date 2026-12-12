@@ -29,4 +29,10 @@ jobs:
       - name: Test (Windows)
         if: runner.os != 'Linux'
         run: cargo test --workspace -- --test-threads=1
+      - name: Panel headless smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo run -p panel -- --headless --mock
+      - name: Panel headless smoke (Windows)
+        if: runner.os == 'Windows'
+        run: cargo run -p panel -- --headless --mock
       - run: cargo build --workspace --release

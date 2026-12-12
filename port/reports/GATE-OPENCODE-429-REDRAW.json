@@ -1,7 +1,7 @@
 {
   "judge": "GATE-OPENCODE-429-REDRAW",
   "probe": "port/judge/cases/gate/429-redraw.toml",
-  "started": "2026-12-12T01:17:29Z",
+  "started": "2026-12-12T04:29:05Z",
   "result": "pass",
   "checks": [
     {
@@ -10,32 +10,32 @@
         "test",
         "./internal/route",
         "-run",
-        "TestDayScaleRefusalNeverWalls|TestFreshLane429NotParked|TestStaleLane429NotParked|TestMaybeRedrawLaneClearsParkAfterRedraw|TestMaybeRedrawLaneRejectedKeepsPark",
+        "TestDayScaleRefusalNeverWalls|TestDayRefusalsRotateAccountOnce|TestAccountWallE2E|TestFreshLane429NotParked|TestStaleLane429NotParked|TestShortWindow429ReleasesNotRetires|TestRotateFleetSkippedWhileLanesServe|TestRotateWaitsForActiveStreams|TestRotateGateUsesServingShare|TestRedrawLongParkedSelection",
         "-count=1"
       ],
       "cwd": "D:\\src\\ai-router",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 6.118,
-      "output_tail": "ok  \tgithub.com/ByJotaro/ai-router/internal/route\t1.136s\n",
+      "duration_s": 34.913,
+      "output_tail": "ok  \tgithub.com/ByJotaro/ai-router/internal/route\t8.303s\n",
       "side": "oracle"
     },
     {
       "argv": [
         "D:\\Rust\\cargo\\bin\\cargo.exe",
         "test",
-        "-p",
-        "rr-gateway",
+        "--manifest-path",
+        "port/judge/gate429/Cargo.toml",
         "--test",
-        "pool_gate_loop",
+        "gate429",
         "--",
         "--nocapture"
       ],
       "cwd": "D:\\С_PROJECTS\\rust-router",
       "exit_code": 0,
       "timed_out": false,
-      "duration_s": 36.986,
-      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 34.81s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 8 tests\ntest pool_refresh_reads_lanes_from_v2_snapshot ... ok\ntest no_pool_keeps_direct_provider_behaviour ... ok\ntest terminal_gate_400_is_passed_through_unchanged ... ok\ntest terminal_gate_403_is_passed_through_without_burning_a_lane ... ok\ntest sqlite_ledger_survives_restart_and_snapshot_reads_it ... ok\ntest day_scale_429_releases_repairs_and_retries_the_same_body ... ok\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... ok\ntest pool_refresh_failure_is_reported_not_faked ... ok\n\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.02s\n\n",
+      "duration_s": 16.614,
+      "output_tail": "    Blocking waiting for file lock on build directory\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.40s\n     Running tests\\gate429.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\gate429-probe/d0939a5c33a2afc9\\out\\gate429-d0939a5c33a2afc9.exe)\n\nrunning 2 tests\ntest short_window_retry_stays_on_the_same_lane ... ok\ntest day_scale_refusal_does_not_park_and_serves_from_another_lane ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s\n\n",
       "side": "rust"
     }
   ],
@@ -45,10 +45,10 @@
       "expect_failure": true,
       "caught": true,
       "exit_code": 101,
-      "duration_s": 21.678,
-      "output_tail": "   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 21.37s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/9cc4707e42254fca\\out\\pool_gate_loop-9cc4707e42254fca.exe)\n\nrunning 1 test\n\nthread 'exhausted_lanes_return_the_gate_429_not_a_synthetic_503' (2876) panicked at crates\\gateway\\tests\\pool_gate_loop.rs:449:5:\nassertion `left == right` failed: pool exhaustion after two refusals must surface the gate's 429: {\"error\":{\"message\":\"no usable egress: pool acquire failed: acquire HTTP 409: {\\\"error\\\":{\\\"message\\\":\\\"no healthy pool backend\\\"}}\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n  left: 503\n right: 429\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... FAILED\n\nfailures:\n\nfailures:\n    exhausted_lanes_return_the_gate_429_not_a_synthetic_503\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.15s\n\nerror: test failed, to rerun pass `-p rr-gateway --test pool_gate_loop`\n"
+      "duration_s": 96.05,
+      "output_tail": "   Compiling cfg-if v1.0.5\n   Compiling proc-macro2 v1.0.107\n   Compiling quote v1.0.47\n   Compiling unicode-ident v1.0.27\n   Compiling version_check v0.9.5\n   Compiling serde_core v1.0.229\n   Compiling typenum v1.20.1\n   Compiling serde v1.0.229\n   Compiling getrandom v0.4.4\n   Compiling shlex v2.0.1\n   Compiling find-msvc-tools v0.1.17\n   Compiling once_cell v1.21.4\n   Compiling getrandom v0.2.17\n   Compiling subtle v2.6.1\n   Compiling rand_core v0.6.4\n   Compiling windows-link v0.2.1\n   Compiling fs_extra v1.3.0\n   Compiling generic-array v0.14.7\n   Compiling pin-project-lite v0.2.19\n   Compiling dunce v1.0.5\n   Compiling smallvec v1.16.6\n   Compiling log v0.4.35\n   Compiling parking_lot_core v0.9.12\n   Compiling windows-sys v0.61.2\n   Compiling scopeguard v1.2.0\n   Compiling equivalent v1.0.3\n   Compiling lock_api v0.4.14\n   Compiling hashbrown v0.17.2\n   Compiling jobserver v0.1.35\n   Compiling zmij v1.0.23\n   Compiling aws-lc-rs v1.19.0\n   Compiling futures-core v0.3.34\n   Compiling cc v1.13.0\n   Compiling httparse v1.10.1\n   Compiling serde_json v1.0.157\n   Compiling zeroize v1.9.2\n   Compiling parking_lot v0.12.5\n   Compiling syn v3.0.10\n   Compiling cpufeatures v0.2.17\n   Compiling syn v2.0.119\n   Compiling memchr v2.8.4\n   Compiling zerocopy v0.8.66\n   Compiling crypto-common v0.1.7\n   Compiling inout v0.1.4\n   Compiling block-buffer v0.10.4\n   Compiling foldhash v0.2.0\n   Compiling cipher v0.4.4\n   Compiling rustls-pki-types v1.16.0\n   Compiling digest v0.10.7\n   Compiling ahash v0.8.17\n   Compiling cmake v0.1.58\n   Compiling tracing-core v0.1.36\n   Compiling cpufeatures v0.3.2\n   Compiling hybrid-array v0.4.16\n   Compiling try-lock v0.2.5\n   Compiling pkg-config v0.3.34\n   Compiling thiserror v2.0.21\n   Compiling indexmap v2.14.2\n   Compiling slab v0.4.12\n   Compiling libc v0.2.191\n   Compiling futures-task v0.3.34\n   Compiling ryu v1.0.23\n   Compiling tower-service v0.3.3\n   Compiling aws-lc-sys v0.47.0\n   Compiling socket2 v0.6.5\n   Compiling mio v1.2.5\n   Compiling vcpkg v0.2.15\n   Compiling percent-encoding v2.3.2\n   Compiling untrusted v0.9.0\n   Compiling sync_wrapper v1.0.3\n   Compiling crypto-common v0.2.2\n   Compiling want v0.3.2\n   Compiling universal-hash v0.5.1\n   Compiling opaque-debug v0.3.1\n   Compiling httpdate v1.0.3\n   Compiling tower-layer v0.3.3\n   Compiling libsqlite3-sys v0.30.1\n   Compiling atomic-waker v1.1.2\n   Compiling polyval v0.6.2\n   Compiling keccak v0.2.3\n   Compiling form_urlencoded v1.2.3\n   Compiling sha2 v0.10.9\n   Compiling digest v0.11.3\n   Compiling hmac v0.12.1\n   Compiling futures-channel v0.3.34\n   Compiling sponge-cursor v0.1.0\n   Compiling base64ct v1.8.3\n   Compiling rustls v0.23.48\n   Compiling mime v0.3.18\n   Compiling shaped-rustls v0.23.4600\n   Compiling pbkdf2 v0.12.2\n   Compiling shake v0.1.0\n   Compiling ghash v0.5.1\n   Compiling serde_path_to_error v0.1.20\n   Compiling webpki-roots v1.0.12\n   Compiling ctr v0.9.2\n   Compiling password-hash v0.5.0\n   Compiling salsa20 v0.10.2\n   Compiling serde_derive v1.0.229\n   Compiling tokio-macros v2.7.2\n   Compiling futures-macro v0.3.34\n   Compiling thiserror-impl v2.0.21\n   Compiling aes v0.8.4\n   Compiling aead v0.5.2\n   Compiling unsafe-libyaml v0.2.11\n   Compiling fallible-iterator v0.3.0\n   Compiling hashbrown v0.14.5\n   Compiling matchit v0.8.4\n   Compiling bitflags v2.13.2\n   Compiling base64 v0.23.1\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling futures-util v0.3.34\n   Compiling aes-gcm v0.10.3\n   Compiling tracing-attributes v0.1.31\n   Compiling scrypt v0.11.0\n   Compiling base64 v0.22.1\n   Compiling hashlink v0.9.1\n   Compiling utf8-zero v0.8.1\n   Compiling hex v0.4.3\n   Compiling tracing v0.1.44\n   Compiling bytes v1.12.2\n   Compiling rr-common v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\common)\n   Compiling serde_urlencoded v0.7.1\n   Compiling rr-control v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\control)\n   Compiling serde_yaml v0.9.34+deprecated\n   Compiling rr-responses v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\responses)\n   Compiling http v1.6.0\n   Compiling tokio v1.54.1\n   Compiling http-body v1.1.0\n   Compiling ureq-proto v0.7.2\n   Compiling http-body-util v0.1.5\n   Compiling axum-core v0.5.6\n   Compiling rusqlite v0.32.1\n   Compiling rr-store v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\store)\n   Compiling hyper v1.13.1\n   Compiling tower v0.5.3\n   Compiling rr-net v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\net)\n   Compiling hyper-util v0.1.22\n   Compiling axum v0.8.9\n   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n   Compiling rustls-webpki v0.103.17\n   Compiling ureq v3.6.0\n   Compiling rr-gate v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gate)\n   Compiling rr-gateway v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\gateway)\n    Finished `test` profile [unoptimized] target(s) in 1m 35s\n     Running tests\\pool_gate_loop.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-gateway/e1525bff7e2a9694\\out\\pool_gate_loop-e1525bff7e2a9694.exe)\n\nrunning 1 test\n\nthread 'exhausted_lanes_return_the_gate_429_not_a_synthetic_503' (28348) panicked at crates\\gateway\\tests\\pool_gate_loop.rs:494:5:\nassertion `left == right` failed: pool exhaustion after two refusals must surface the gate's 429: {\"error\":{\"message\":\"no usable egress: pool acquire failed: acquire HTTP 409: {\\\"error\\\":{\\\"message\\\":\\\"no healthy pool backend\\\"}}\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n  left: 503\n right: 429\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest exhausted_lanes_return_the_gate_429_not_a_synthetic_503 ... FAILED\n\nfailures:\n\nfailures:\n    exhausted_lanes_return_the_gate_429_not_a_synthetic_503\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.14s\n\nerror: test failed, to rerun pass `-p rr-gateway --test pool_gate_loop`\n"
     }
   ],
-  "finished": "2026-12-12T01:17:29Z",
-  "upstream": "source_ai_router=D:/src/ai-router\ncommit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1\nbinary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe\nmd5_ai_router=88ad883376d8d1aa7ea942879228f20f\n\nsource_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl\ncommit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc\nbinary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe\nmd5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5\n\ncaptured=2026-12-12\ntarget=D:/С_PROJECTS/rust-router\n"
+  "finished": "2026-12-12T04:29:05Z",
+  "upstream": "source_ai_router=D:/src/ai-router\ncommit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1\nbrief_head_ai_router=20e9055f6c72c25bcbb1f7df5d486cfd7d1cb216\nbinary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe\nmd5_ai_router=ab75b80e12ed5fb051f5084633d3906c\ndiff_sha256_ai_router=dda163e21f3f1e2681df5fa667d41b4b13bfbc0e355de39c15fe8d50fa4e00cd\ndiffstat_ai_router=8 files changed, 719 insertions(+), 295 deletions(-)\ndirty_ai_router=internal/route/live_pool_probe_test.go;internal/route/route.go;internal/route/transport_cli.go;internal/route/transport_cli_account_wall_test.go;internal/route/transport_cli_hedge.go;internal/route/transport_cli_quota_wall_test.go;internal/route/transport_cli_redraw_test.go;internal/route/transport_cli_test.go\n\nsource_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl\ncommit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc\nbinary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe\nmd5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5\ndirty_warp_router=cmd/warp-router/inproc.go\n\ncaptured=2026-12-12T01:56:33Z\ntarget=D:/С_PROJECTS/rust-router\nhistorical_lock=port/UPSTREAM.lock.historical-88ad\nnote=oracle repinned after the 5B-tokens/day rotation update; reports stamped with md5 88ad883376d8d1aa7ea942879228f20f are historical\n"
 }

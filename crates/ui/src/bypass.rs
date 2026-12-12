@@ -15,6 +15,10 @@ pub struct BypassUi {
     pub all_params: bool,
     pub apply_id: String,
     pub notice: Option<String>,
+    /// Last gateway error for a Bypass action. Rendered in the panel card so a
+    /// refused sweep or apply is visible next to the controls, not only in the
+    /// window-wide status strip.
+    pub error: Option<String>,
     pub requested_catalog: bool,
     pub requested_state: bool,
 }
@@ -82,6 +86,7 @@ impl BypassUi {
     pub fn apply_catalog(&mut self, data: &serde_json::Value) {
         match parse_catalog(data) {
             Ok(catalog) => {
+                self.error = None;
                 self.notice = if catalog.is_empty() {
                     Some("catalog is empty".to_owned())
                 } else {
@@ -92,12 +97,13 @@ impl BypassUi {
                 // keep the notice so an empty catalog is not silent.
                 let _ = catalog;
             }
-            Err(err) => self.notice = Some(err),
+            Err(err) => self.error = Some(err),
         }
     }
 
     pub fn apply_state(&mut self, data: &serde_json::Value) -> Result<BypassState, String> {
         let state = parse_state(data)?;
+        self.error = None;
         self.adopt(&state, "");
         self.requested_state = true;
         Ok(state)
@@ -192,6 +198,58 @@ mod tests {
             parse_state(&json!({"catalog": [{"id": "b"}], "rows": [{"id": "r1"}]})).unwrap();
         assert_eq!(state.catalog[0].id, "b");
         assert_eq!(state.rows[0].id, "r1");
+    }
+
+    #[test]
+    fn gateway_run_envelope_parses_flat_state_and_plan() {
+        // Shape returned by `Gateway::bypass_run_options_action`: the panel's
+        // flat BypassState plus `plan`/template metadata. Unknown keys must not
+        // break the panel and the `plan` must stay out of the typed state.
+        let data = json!({
+            "running": true,
+            "phase": "starting",
+            "started_at": "2026-12-12T01:36:00Z",
+            "finished_at": "",
+            "fresh": 4,
+            "all_params": false,
+            "catalog": [{"id": "current", "label": "current identity"}],
+            "active": {"tool_kit": "camel", "ua": "opencode/latest", "session": "", "model": "mock-text"},
+            "lanes": [],
+            "rows": [],
+            "error": "",
+            "plan": {"fresh": 4, "model": "mock-text", "variants": 8, "feature_enabled": true},
+            "template": null,
+            "default_model": "deepseek-v4.1-flash-free",
+            "feature_enabled": true,
+            "recipe": "base -> variant -> base"
+        });
+        let state = parse_state(&data).unwrap();
+        assert!(state.running);
+        assert_eq!(state.phase, "starting");
+        assert_eq!(state.fresh, 4);
+        assert_eq!(state.active.model, "mock-text");
+        assert_eq!(state.catalog[0].id, "current");
+
+        // A refused run keeps the gateway's error in the panel model.
+        let mut ui = BypassUi::new();
+        ui.error = Some("no gate provider serves model mock-text".into());
+        ui.apply_state(&data).unwrap();
+        assert!(ui.error.is_none(), "a parsed state clears the stale error");
+    }
+
+    #[test]
+    fn adopt_replaces_a_stale_winner_selection() {
+        let mut ui = BypassUi::new();
+        ui.apply_id = "old-row".into();
+        let state = BypassState {
+            rows: vec![crate::model::BypassRow {
+                id: "new-row".into(),
+                ..crate::model::BypassRow::default()
+            }],
+            ..BypassState::default()
+        };
+        ui.adopt(&state, "m");
+        assert_eq!(ui.apply_id, "new-row", "apply must target a live row");
     }
 
     #[test]

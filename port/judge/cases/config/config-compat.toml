@@ -1,0 +1,29 @@
+id = "CONFIG-COMPAT"
+
+# Baseline: Go YAML dump vs the Rust loaders on synthetic + live configs.
+[build]
+argv = ["{cargo}", "build", "-q", "-p", "arouter", "-p", "wrouter"]
+
+[check]
+argv = [
+  "{python}", "{repo}/scripts/port-judge-config.py",
+  "--arouter", "{debug}/arouter.exe",
+  "--wrouter", "{debug}/wrouter.exe",
+]
+
+# Mutation: silently swallow unknown keys instead of naming them. The judge
+# must fail its "unknown top key warned" / "unknown provider key warned"
+# checks, proving the warning surface is actually tested.
+[[mutations]]
+name = "silent-unknown-keys"
+build = { argv = ["{cargo}", "build", "-q", "-p", "arouter"] }
+check = { argv = [
+  "{python}", "{repo}/scripts/port-judge-config.py",
+  "--arouter", "{debug}/arouter.exe",
+  "--wrouter", "{debug}/wrouter.exe",
+] }
+
+[[mutations.patch]]
+path = "crates/store/src/config/arouter.rs"
+old = '''                None => out.push(name.to_string()),'''
+new = '''                    None => {}'''

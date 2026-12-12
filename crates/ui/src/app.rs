@@ -926,6 +926,10 @@ impl PanelApp {
     }
 
     pub fn dispatch_action(&mut self, action: UiAction) {
+        if action.name().starts_with("bypass_") {
+            self.bypass.error = None;
+            self.bypass.notice = None;
+        }
         if let Backend::Remote(session) = &self.backend {
             if session.dispatch(action.clone()) {
                 self.busy = Some(action.name());
@@ -953,6 +957,7 @@ impl PanelApp {
                         text: format!("{}: {}", action.name(), err.message),
                         ok: false,
                     });
+                    self.note_bypass_transport_error(&action, &err.message);
                     self.error = Some(err.message);
                 }
             }
@@ -985,6 +990,7 @@ impl PanelApp {
                                 text: format!("{}: {}", action.name(), err.message),
                                 ok: false,
                             });
+                            self.note_bypass_transport_error(&action, &err.message);
                             self.error = Some(err.message);
                         }
                     }
@@ -1061,6 +1067,7 @@ impl PanelApp {
                         text: format!("{}: {}", action.name(), err.message),
                         ok: false,
                     });
+                    self.note_bypass_transport_error(&action, &err.message);
                     self.error = Some(err.message);
                 }
                 LiveMsg::SnapshotError(message) => {
@@ -1203,6 +1210,14 @@ impl PanelApp {
         }
     }
 
+    /// Keep a bypass transport failure visible on the Bypass card itself.
+    fn note_bypass_transport_error(&mut self, action: &UiAction, message: &str) {
+        if action.name().starts_with("bypass_") {
+            self.bypass.error = Some(message.to_owned());
+            self.bypass.notice = None;
+        }
+    }
+
     /// Single fan-in for local, task-thread and remote action completions:
     /// status, secret, typed `data`, and screen-specific state transitions.
     fn finish_action(&mut self, action: &UiAction, result: ActionResult) {
@@ -1244,9 +1259,18 @@ impl PanelApp {
                 }
                 UiAction::BypassRun { .. } => {
                     self.bypass.requested_state = false;
+                    self.bypass.error = None;
+                    self.bypass.notice = Some(result.message.clone());
                 }
                 UiAction::BypassReset => {
                     self.bypass.requested_state = false;
+                    self.bypass.apply_id.clear();
+                    self.bypass.error = None;
+                    self.bypass.notice = Some(result.message.clone());
+                }
+                UiAction::BypassCatalog | UiAction::BypassState | UiAction::BypassApply { .. } => {
+                    self.bypass.error = None;
+                    self.bypass.notice = Some(result.message.clone());
                 }
                 _ => {}
             }
@@ -1276,6 +1300,14 @@ impl PanelApp {
                 UiAction::UsageAnalytics { .. } | UiAction::DailyUsage { .. } => {
                     self.usage.loading = false;
                     self.usage.error = Some(result.message.clone());
+                }
+                UiAction::BypassCatalog
+                | UiAction::BypassState
+                | UiAction::BypassRun { .. }
+                | UiAction::BypassApply { .. }
+                | UiAction::BypassReset => {
+                    self.bypass.error = Some(result.message.clone());
+                    self.bypass.notice = None;
                 }
                 _ => {}
             }
@@ -1406,7 +1438,7 @@ impl PanelApp {
                     }
                     self.bypass.requested_catalog = true;
                 }
-                Err(err) => self.bypass.notice = Some(err),
+                Err(err) => self.bypass.error = Some(err),
             },
             UiAction::BypassState | UiAction::BypassRun { .. } | UiAction::BypassApply { .. } => {
                 match parse_state(data) {
@@ -1426,7 +1458,6 @@ impl PanelApp {
                             snap.bypass = state;
                         }
                     }
-                    Err(err) => self.bypass.notice = Some(err),
                 }
             }
             _ => {}
@@ -3163,14 +3194,15 @@ impl PanelApp {
                     pending.push(UiAction::BypassCatalog);
                 }
                 if ui
-                    .button(tr(lang, "Состояние", "State"))
+                    .add_enabled(!action_busy, Button::new(tr(lang, "Состояние", "State")))
                     .on_hover_text("bypass_state")
                     .clicked()
                 {
                     pending.push(UiAction::BypassState);
                 }
-                if let Some(notice) = &self.bypass.notice {
-                    ui.label(RichText::new(notice).size(10.5).color(p.info));
+                if action_busy {
+                    ui.spinner();
+                    ui.label(mono(busy_label, 10.5, p.info));
                 }
             });
             if !state.error.is_empty() {
@@ -3277,7 +3309,7 @@ impl PanelApp {
                 if run.clicked() {
                     match self.bypass.run_action(&state) {
                         Ok(action) => pending.push(action),
-                        Err(err) => self.bypass.notice = Some(err),
+                        Err(err) => self.bypass.error = Some(err),
                     }
                 }
                 if let Some(reason) = run_error {
@@ -3375,34 +3407,6 @@ impl PanelApp {
                                 }
                             });
                     });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(tr(lang, "Применить победителя", "Apply winner"))
-                        .on_hover_text("bypass_apply")
-                        .clicked()
-                    {
-                        match self.bypass.apply_action() {
-                            Ok(action) => pending.push(action),
-                            Err(err) => self.bypass.notice = Some(err),
-                        }
-                    }
-                    let reset_id = ui.make_persistent_id("bypass-reset-armed");
-                    let armed = ui.data(|data| data.get_temp::<bool>(reset_id).unwrap_or(false));
-                    let label = if armed {
-                        tr(lang, "Сбросить? ещё раз", "Reset? click again")
-                    } else {
-                        tr(lang, "Сбросить", "Reset")
-                    };
-                    if ui.button(label).clicked() {
-                        if armed {
-                            ui.data_mut(|data| data.insert_temp(reset_id, false));
-                            pending.push(self.bypass.reset_action());
-                        } else {
-                            ui.data_mut(|data| data.insert_temp(reset_id, true));
-                        }
-                    }
-                });
             } else if !state.running {
                 ui.label(
                     RichText::new(tr(
@@ -7326,7 +7330,7 @@ impl PanelApp {
                             .color(p.warn),
                     );
                 } else {
-                    egui::ComboBox::from_id_salt("provider-model-test")
+                    let combo = egui::ComboBox::from_id_salt("provider-model-test")
                         .selected_text(if test_model.is_empty() {
                             models[0].as_str()
                         } else {
@@ -7337,6 +7341,11 @@ impl PanelApp {
                                 ui.selectable_value(&mut test_model, model.clone(), model);
                             }
                         });
+                    name_widget(
+                        &combo.response,
+                        egui::accesskit::Role::ComboBox,
+                        "test_model",
+                    );
                 }
                 let test = ui.add_enabled(
                     !test_model.is_empty(),
@@ -7350,8 +7359,8 @@ impl PanelApp {
                         max_tokens: 32,
                     });
                 }
-                if provider.name == "deepai-code" {
-                    if ui
+                if provider.name == "deepai-code"
+                    && ui
                         .button(tr(lang, "Войти в DeepAI", "DeepAI sign-in"))
                         .on_hover_text(tr(
                             lang,
@@ -7359,11 +7368,10 @@ impl PanelApp {
                             "opens the browser and adds the key",
                         ))
                         .clicked()
-                    {
-                        pending = Some(UiAction::DeepAILogin {
-                            provider: provider.name.clone(),
-                        });
-                    }
+                {
+                    pending = Some(UiAction::DeepAILogin {
+                        provider: provider.name.clone(),
+                    });
                 }
             });
             if let Some(outcome) = self
@@ -8105,6 +8113,63 @@ mod tests {
     }
 
     #[test]
+    fn bypass_actions_surface_gateway_result_and_error_in_the_panel() {
+        let mut app = PanelApp::demo();
+        let action = UiAction::BypassRun {
+            fresh: 4,
+            model: "mock-text".to_owned(),
+            all_params: false,
+        };
+
+        // A refused sweep keeps the gateway's honest error on the Bypass card,
+        // not only in the window-wide status strip.
+        app.finish_action(
+            &action,
+            ActionResult::err("no gate provider serves model mock-text"),
+        );
+        assert_eq!(
+            app.bypass.error.as_deref(),
+            Some("no gate provider serves model mock-text")
+        );
+        assert!(app.status.as_ref().is_some_and(|status| !status.ok));
+        app.set_screen(Screen::Network);
+        let report = render_headless(&mut app, 2);
+        assert!(report.shapes_last > 0, "error state should emit shapes");
+
+        // A started run returns the flat gateway state; the panel adopts it.
+        let mut running = app.snap.as_ref().unwrap().bypass.clone();
+        running.running = true;
+        running.phase = "starting".to_owned();
+        app.finish_action(
+            &action,
+            ActionResult::ok("bypass sweep started")
+                .with_data(serde_json::to_value(&running).unwrap()),
+        );
+        assert!(app.bypass.error.is_none());
+        assert!(app
+            .bypass
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("started")));
+        assert!(app.snap.as_ref().unwrap().bypass.running);
+        assert_eq!(app.snap.as_ref().unwrap().bypass.phase, "starting");
+
+        // Reset adopts the returned idle state and drops the winner selection.
+        app.bypass.apply_id = "row-1".to_owned();
+        let mut idle = app.snap.as_ref().unwrap().bypass.clone();
+        idle.running = false;
+        idle.rows.clear();
+        app.finish_action(
+            &UiAction::BypassReset,
+            ActionResult::ok("bypass overrides reset")
+                .with_data(serde_json::to_value(&idle).unwrap()),
+        );
+        assert!(!app.snap.as_ref().unwrap().bypass.running);
+        assert!(app.bypass.apply_id.is_empty());
+        assert!(app.bypass.error.is_none());
+    }
+
+    #[test]
     fn provider_add_validates_and_builds_upsert_with_keys_and_models() {
         let mut form = ProviderAdd::empty();
         assert!(form.validate().is_err(), "empty form is invalid");
@@ -8144,8 +8209,6 @@ mod tests {
             user_agent: String::new(),
             responses_api: false,
             responses_models: String::new(),
-            key_swap: String::new(),
-            error_policy: String::new(),
             sync_prune: false,
             confirm_delete: false,
         });

@@ -1,0 +1,54 @@
+{
+  "judge": "POOL-LEASE-REDRAW",
+  "probe": "port/judge/cases/pool/lease-redraw.toml",
+  "started": "2026-12-12T01:17:53Z",
+  "result": "pass",
+  "checks": [
+    {
+      "argv": [
+        "C:\\Program Files\\Go\\bin\\go.exe",
+        "test",
+        "./internal/pool",
+        "-run",
+        "TestAcquirePrefersDistinctIP|TestReleaseSuccessAndUnknown|TestAcquireNoHealthy|TestRedrawOneTouchesOnlyTargetSlot|TestRedrawOneRefusesRangeStaticAndBusy|TestStaticRestartIsNoop",
+        "-count=1"
+      ],
+      "cwd": "D:\\С_PROJECTS\\warp-router\\.worktrees\\impl",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 1.736,
+      "output_tail": "ok  \tgithub.com/jotaro/warp-router/internal/pool\t0.099s\n",
+      "side": "oracle"
+    },
+    {
+      "argv": [
+        "D:\\Rust\\cargo\\bin\\cargo.exe",
+        "test",
+        "-p",
+        "rr-pool",
+        "v1_",
+        "--",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "D:\\С_PROJECTS\\rust-router",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 11.232,
+      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 10.47s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 10 tests\ntest api::tests::v1_acquire_release_and_pool ... ok\ntest api::tests::v1_acquire_without_a_healthy_lane_is_conflict_not_an_invented_lane ... ok\ntest api::tests::v1_bad_json_is_400_not_500 ... ok\ntest api::tests::v1_control_surfaces_are_honest_and_shaped ... ok\ntest api::tests::v1_enabling_an_enabled_pool_is_conflict ... ok\ntest api::tests::v1_redraw_one_lane_replaces_only_that_address_and_keeps_size ... ok\ntest api::tests::v1_redraw_refuses_a_static_lane ... ok\ntest api::tests::v1_redraw_unknown_selector_is_conflict ... ok\ntest api::tests::v1_release_unknown_is_conflict_like_go ... ok\ntest api::tests::v1_rotate_honors_n_and_reports_the_true_count ... ok\n\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.65s\n\n",
+      "side": "rust"
+    }
+  ],
+  "mutations": [
+    {
+      "name": "static-guard-off",
+      "expect_failure": true,
+      "caught": true,
+      "exit_code": 101,
+      "duration_s": 11.403,
+      "output_tail": "   Compiling rr-pool v0.1.0 (D:\\С_PROJECTS\\rust-router\\crates\\pool)\n    Finished `test` profile [unoptimized] target(s) in 10.69s\n     Running unittests src\\lib.rs (D:\\OMP_TMP\\rr-target-main\\debug\\build\\rr-pool/49baea406ec6141f\\out\\rr_pool-49baea406ec6141f.exe)\n\nrunning 1 test\n\nthread 'api::tests::v1_redraw_refuses_a_static_lane' (20056) panicked at crates\\pool\\src\\api.rs:2253:9:\n{\"error\":{\"code\":\"Conflict\",\"message\":\"lane disappeared before redraw\"}}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\ntest api::tests::v1_redraw_refuses_a_static_lane ... FAILED\n\nfailures:\n\nfailures:\n    api::tests::v1_redraw_refuses_a_static_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 79 filtered out; finished in 0.61s\n\nerror: test failed, to rerun pass `-p rr-pool --lib`\n"
+    }
+  ],
+  "finished": "2026-12-12T01:17:53Z",
+  "upstream": "source_ai_router=D:/src/ai-router\ncommit_ai_router=ee51a1d63b05a540c532a48a6b0adc2d2cf50ce1\nbinary_ai_router=C:/Users/jotaro/AppData/Local/ai-router/ai-router.exe\nmd5_ai_router=88ad883376d8d1aa7ea942879228f20f\n\nsource_warp_router=D:/С_PROJECTS/warp-router/.worktrees/impl\ncommit_warp_router=9f50761d81ba1febf69d77affc3549d718fd08cc\nbinary_warp_router=C:/Users/jotaro/AppData/Local/warp-router/warp-router.exe\nmd5_warp_router=68baf32163a60ed3ac0ac2063b73f0a5\n\ncaptured=2026-12-12\ntarget=D:/С_PROJECTS/rust-router\n"
+}

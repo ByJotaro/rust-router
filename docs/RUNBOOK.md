@@ -345,8 +345,12 @@ accounts directory, starts `wrouter` on `8787`, `arouter` on `9001` (UI
 `9002`), waits for authenticated readiness, then opens the native panel.
 Runtime state and logs default to `D:\rust-router` (`RR_HOME` overrides);
 nothing in the start path writes to a full `C:` drive. Cutover from the Go
-daemons additionally needs `-StopLegacy`, which stops every `ai-router` and
-`warp-router` process by name, so use it only in a maintenance window.
+daemons additionally needs `-StopLegacy`, which stops only processes running
+from the installed live binaries (`%LOCALAPPDATA%\ai-router\ai-router.exe` and
+`%LOCALAPPDATA%\warp-router\warp-router.exe`), so use it only in a maintenance
+window. Without `-StopLegacy`, the normal start path refuses while a live
+`ai-router.exe`/`warp-router.exe` process exists or its guard tasks/HKCU Run
+entry are still active; a momentary listener gap does not make `:9001` safe.
 
 Rollback (one command):
 
@@ -362,13 +366,36 @@ config. Use `-KeepRust` to skip the stop step and `-WhatIf` to preview.
 The Go autostart/watchdog ownership is not modified by this repository.
 
 A Rust daemon with `enc:v1` provider keys needs the same
-`STORAGE_ENCRYPTION_KEY` User environment variable that wrote them; both start
-scripts fail early instead of silently dropping those keys.
+`STORAGE_ENCRYPTION_KEY` User environment variable that wrote them. Preview the
+whole cutover without touching processes, scheduled tasks or live ports:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-stack.ps1 -PreflightOnly
+```
+
+The Windows start script measures decryption with the User key. It fails early
+only when an undecryptable key leaves a provider with a non-empty models list
+without any usable key; otherwise it names the dropped providers/models and
+continues. The shell launcher still requires `STORAGE_ENCRYPTION_KEY` to be
+exported before start.
+
+`-PreflightOnly` is read-only: it does not stop a process, bind a listener, or
+change a scheduled task. It treats the live stack as busy when the installed
+`ai-router.exe`/`warp-router.exe` process exists, or when its guard tasks/HKCU
+Run entry are active, even if no `LISTENING` row is present at that instant.
+On this host the `127.0.0.1:9001` listener flaps while the Go process persists
+(observed both present and absent in a 65 s sample), and `netstat -p tcp` can
+omit a live listener; the probe reads the unfiltered TCP table and falls back
+to the live process identity. A normal start without `-StopLegacy` refuses with
+`live Go stack process(es) running ...; rerun with -StopLegacy -TakeOver`.
 
 ### 7.1 Freeze and copy (read-only)
 
-1. Record the live listener owners without killing them:
-   `Get-NetTCPConnection -LocalPort 8787,9001 -State Listen` on Windows.
+1. Record the live listener owners without killing them. Prefer
+   `scripts/start-rust-stack.ps1 -PreflightOnly`, which reads the unfiltered
+   `netstat -ano` table and the installed process identity. On this host
+   `Get-NetTCPConnection -State Listen` can throw an enum-conversion error and
+   `netstat -p tcp` can omit the `:9001` listener while the process persists.
 2. Copy live configs and a consistent `state.db` **copy** to `.run/migration/`.
    Never open the live database for writes. If a WAL exists, copy the database
    plus its `-wal`/`-shm` companions while the old daemon is paused, or use the

@@ -22,6 +22,15 @@ use crate::ui_api::{LaneView, PoolView};
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
+/// What a pool redraw bound: the lane may come back `down` and on the same
+/// `/64`, in which case it is not a fresh window yet.
+#[derive(Clone, Debug, Default)]
+pub struct RedrawOutcome {
+    pub lane_id: String,
+    pub state: String,
+    pub public_ip: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct PoolLane {
     pub id: String,
@@ -99,6 +108,20 @@ impl PoolClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<(u16, Bytes), String> {
+        self.call_with_timeout(method, path, body, Duration::from_secs(10))
+            .await
+    }
+
+    /// A pool call with an explicit deadline. Redraw/rotate wait for a WARP
+    /// handshake (up to 12 s each) and must not be cut off at the 10 s
+    /// control-plane budget: a cancelled redraw leaves the lane parked.
+    async fn call_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        timeout: Duration,
+    ) -> Result<(u16, Bytes), String> {
         let url = format!("{}{}", self.base, path);
         let mut builder = http::Request::builder()
             .method(method)
@@ -113,7 +136,7 @@ impl PoolClient {
         let req = builder
             .body(Full::new(body.unwrap_or_default()))
             .map_err(|e| format!("build {method} {url}: {e}"))?;
-        let resp = tokio::time::timeout(Duration::from_secs(10), self.client.request(req))
+        let resp = tokio::time::timeout(timeout, self.client.request(req))
             .await
             .map_err(|_| format!("{method} {url}: timed out"))?
             .map_err(|e| format!("{method} {url}: {e}"))?;
@@ -277,16 +300,62 @@ impl PoolClient {
     }
 
     pub async fn redraw(&self, id: Option<&str>) -> Result<(), String> {
+        self.redraw_outcome(id).await.map(|_| ())
+    }
+
+    /// Redraw one lane and report what the pool actually bound. A redraw
+    /// that leaves the lane `down` or on the same `/64` is not a fresh
+    /// window; the caller probes the gate and rotates again instead of
+    /// releasing the lane into the serving set.
+    pub async fn redraw_outcome(&self, id: Option<&str>) -> Result<RedrawOutcome, String> {
         let body = Bytes::from(match id {
             Some(id) => json!({"id": id}).to_string(),
             None => "{}".to_string(),
         });
-        let (status, resp) = self.call("POST", "/api/v1/pool/redraw", Some(body)).await?;
+        let (status, resp) = self
+            .call_with_timeout(
+                "POST",
+                "/api/v1/pool/redraw",
+                Some(body),
+                Duration::from_secs(90),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "redraw HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        #[derive(Deserialize, Default)]
+        struct RedrawReply {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            public_ip: String,
+        }
+        let reply: RedrawReply = serde_json::from_slice(&resp).unwrap_or_default();
+        Ok(RedrawOutcome {
+            lane_id: reply.id,
+            state: reply.state,
+            public_ip: reply.public_ip,
+        })
+    }
+
+    /// Mark a lane recovered after its gate probe answered 200. `public_ip`
+    /// is what the redraw bound; an empty value keeps the lane's cached
+    /// address (the pool only rejects a lane with no address at all).
+    pub async fn mark_ok(&self, lane_id: &str, public_ip: &str) -> Result<(), String> {
+        let body = Bytes::from(
+            json!({"lane_id": lane_id, "mark": "ok", "public_ip": public_ip}).to_string(),
+        );
+        let (status, resp) = self.call("POST", "/api/v2/pool/mark", Some(body)).await?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
             Err(format!(
-                "redraw HTTP {status}: {}",
+                "mark ok HTTP {status}: {}",
                 String::from_utf8_lossy(&resp)
             ))
         }

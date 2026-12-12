@@ -314,6 +314,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(store) = &store {
         println!("[arouter] ledger sqlite {}", store.path().display());
     }
+    // Keep a handle past the gateway move so a graceful shutdown can drain
+    // the async ledger queue before the process exits.
+    let ledger_store = store.clone();
     let price_table = cfg
         .prices
         .iter()
@@ -402,9 +405,19 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    rr_gateway::server::serve(&listen, gateway)
-        .await
-        .with_context(|| format!("serve on {listen}"))
+    let served = tokio::select! {
+        result = rr_gateway::server::serve(&listen, gateway) => {
+            result.with_context(|| format!("serve on {listen}"))
+        }
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutdown signal received; flushing the ledger");
+            Ok(())
+        }
+    };
+    if let Some(store) = &ledger_store {
+        store.flush();
+    }
+    served
 }
 
 /// The live stack ports are off-limits unless the operator opts in. A test,
