@@ -247,10 +247,7 @@ async fn spawn_gate_stack(
 ) -> (SocketAddr, Arc<PoolMock>) {
     let upstream = spawn_app(
         AxumRouter::new()
-            .route(
-                "/inference/openai/v1/chat/completions",
-                post(upstream_chat),
-            )
+            .route("/inference/openai/v1/chat/completions", post(upstream_chat))
             .route("/v1/chat/completions", post(upstream_chat))
             .with_state(upstream_state),
     )
@@ -447,7 +444,8 @@ async fn exhausted_lanes_return_the_gate_429_not_a_synthetic_503() {
         br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
     let (status, response) = post_chat(gateway_addr, body).await;
     assert_eq!(
-        status, 429,
+        status,
+        429,
         "pool exhaustion after two refusals must surface the gate's 429: {}",
         String::from_utf8_lossy(&response)
     );

@@ -2165,7 +2165,11 @@ mod tests {
         );
 
         let after = manager.snapshot();
-        assert_eq!(after.lanes.len(), before.len(), "redraw must not resize the pool");
+        assert_eq!(
+            after.lanes.len(),
+            before.len(),
+            "redraw must not resize the pool"
+        );
         assert_eq!(after.up, 4, "the redrawn lane must come back up");
         let fresh = after.lanes.iter().find(|lane| lane.id == target).unwrap();
         assert_ne!(fresh.public_ip, old_ip, "the old address must be gone");
@@ -2206,8 +2210,14 @@ mod tests {
         for lane in manager.snapshot().lanes {
             manager.mark_429(&lane.id, 3600).unwrap();
         }
-        let (status, body) =
-            call(&app, "POST", "/api/v1/pool/acquire", Some("test-token"), None).await;
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool/acquire",
+            Some("test-token"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(
             body["error"]["message"]
