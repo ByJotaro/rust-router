@@ -2832,6 +2832,8 @@ impl PanelApp {
                     let width = ((ui.available_width() - gap * (cols - 1) as f32)
                         / cols as f32)
                         .max(240.0);
+                    let old_spacing_y = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for chunk in filtered.chunks(cols) {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -2848,6 +2850,7 @@ impl PanelApp {
                         });
                         ui.add_space(gap);
                     }
+                    ui.spacing_mut().item_spacing.y = old_spacing_y;
                 }
             });
         }
@@ -5768,26 +5771,51 @@ impl PanelApp {
                     .max_height((ui.available_height() - 24.0).max(140.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        egui::Grid::new("request-journal-grid")
-                            .num_columns(7)
-                            .spacing([16.0, 8.0])
-                            .striped(false)
-                            .show(ui, |ui| {
-                                table_head(
-                                    ui,
-                                    p,
-                                    &[
-                                        tr(lang, "ВРЕМЯ", "TIME"),
-                                        tr(lang, "СТАТУС", "STATUS"),
-                                        tr(lang, "МОДЕЛЬ", "MODEL"),
-                                        tr(lang, "ПРОВАЙДЕР", "PROVIDER"),
-                                        tr(lang, "ДЛИТ.", "DUR."),
-                                        tr(lang, "ТОКЕНЫ", "TOKENS"),
-                                        "HTTP",
-                                    ],
-                                );
-                                for row in rows.iter().copied() {
-                                    let level = journal_level(row);
+                        let table_w = ui.available_width().max(640.0);
+                        let widths: [f32; 7] = [
+                            64.0,
+                            82.0,
+                            (table_w - 462.0).max(180.0),
+                            118.0,
+                            68.0,
+                            78.0,
+                            52.0,
+                        ];
+                        let total_w: f32 = widths.iter().sum();
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (i, label) in [
+                                tr(lang, "ВРЕМЯ", "TIME"),
+                                tr(lang, "СТАТУС", "STATUS"),
+                                tr(lang, "МОДЕЛЬ", "MODEL"),
+                                tr(lang, "ПРОВАЙДЕР", "PROVIDER"),
+                                tr(lang, "ДЛИТ.", "DUR."),
+                                tr(lang, "ТОКЕНЫ", "TOKENS"),
+                                "HTTP",
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                journal_cell(ui, widths[i], |ui| {
+                                    ui.label(mono(label, 9.0, p.faint));
+                                });
+                            }
+                        });
+                        let (line, _) = ui.allocate_exact_size(
+                            egui::vec2(total_w, 1.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            line,
+                            CornerRadius::same(0),
+                            p.stroke.gamma_multiply(0.5),
+                        );
+                        for row in rows.iter().copied() {
+                            let level = journal_level(row);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                journal_cell(ui, widths[0], |ui| {
                                     if ui
                                         .link(mono(&journal_time(row), 10.0, p.dim))
                                         .on_hover_text(row.time_label())
@@ -5795,24 +5823,35 @@ impl PanelApp {
                                     {
                                         pending.push(UiAction::RequestDetail { id: row.id });
                                     }
-                                    let status = journal_status_chip(ui, p, lang, row, level);
+                                });
+                                journal_cell(ui, widths[1], |ui| {
+                                    let status =
+                                        journal_status_chip(ui, p, lang, row, level);
                                     if status.clicked() {
                                         pending.push(UiAction::RequestDetail { id: row.id });
                                     }
+                                });
+                                journal_cell(ui, widths[2], |ui| {
                                     let model = if row.requested_model.is_empty() {
                                         row.model.as_str()
                                     } else {
                                         row.requested_model.as_str()
                                     };
-                                    ui.label(mono(&truncate_text(model, 30), 10.0, p.text))
-                                        .on_hover_text(format!(
-                                            "{}\nid {}\nlane {}\nip {}\nacc {}",
-                                            row.model,
-                                            row.id,
-                                            row.lane_id,
-                                            row.public_ip,
-                                            row.account
-                                        ));
+                                    ui.label(mono(
+                                        &truncate_text(model, 30),
+                                        10.0,
+                                        p.text,
+                                    ))
+                                    .on_hover_text(format!(
+                                        "{}\nid {}\nlane {}\nip {}\nacc {}",
+                                        row.model,
+                                        row.id,
+                                        row.lane_id,
+                                        row.public_ip,
+                                        row.account
+                                    ));
+                                });
+                                journal_cell(ui, widths[3], |ui| {
                                     ui.label(mono(
                                         if row.provider.is_empty() {
                                             "—"
@@ -5822,6 +5861,8 @@ impl PanelApp {
                                         10.0,
                                         p.dim,
                                     ));
+                                });
+                                journal_cell(ui, widths[4], |ui| {
                                     let duration =
                                         row.duration_ms.max(row.waited_ms.max(0) as u64);
                                     ui.label(mono(
@@ -5835,6 +5876,8 @@ impl PanelApp {
                                             p.faint
                                         },
                                     ));
+                                });
+                                journal_cell(ui, widths[5], |ui| {
                                     let tokens = row.prompt.saturating_add(row.completion);
                                     ui.label(mono(
                                         &if tokens > 0 {
@@ -5845,6 +5888,8 @@ impl PanelApp {
                                         10.0,
                                         p.dim,
                                     ));
+                                });
+                                journal_cell(ui, widths[6], |ui| {
                                     let http = if row.http_status > 0 {
                                         row.http_status.to_string()
                                     } else {
@@ -5864,9 +5909,18 @@ impl PanelApp {
                                     } else {
                                         row.error.clone()
                                     });
-                                    ui.end_row();
-                                }
+                                });
                             });
+                            let (line, _) = ui.allocate_exact_size(
+                                egui::vec2(total_w, 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                line,
+                                CornerRadius::same(0),
+                                p.stroke.gamma_multiply(0.35),
+                            );
+                        }
                     });
             });
         if let Some(detail) = &self.journal.detail {
@@ -9918,11 +9972,31 @@ fn mono(text: &str, size: f32, color: Color32) -> RichText {
     RichText::new(text).size(size).monospace().color(color)
 }
 
+fn journal_cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
 fn table_head(ui: &mut Ui, p: &Palette, cols: &[&str]) {
     for col in cols {
         ui.label(RichText::new(*col).size(10.0).color(p.faint).strong());
     }
     ui.end_row();
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+    )
 }
 
 /// One compact provider card: icon + name + tier, model pills, four meta
@@ -9938,13 +10012,13 @@ fn provider_card(
 ) {
     let height = 128.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let hovered = response.hovered();
-    let fill = if hovered { p.raised } else { p.panel_alt };
-    let stroke = if hovered {
-        Stroke::new(1.0, p.accent.gamma_multiply(0.75))
-    } else {
-        Stroke::new(1.0, p.stroke)
-    };
+    let hover_t = ui.ctx().animate_bool_with_time(
+        egui::Id::new(("provider-card-hover", provider.name.as_str())),
+        response.hovered(),
+        0.14,
+    );
+    let fill = blend_color(p.panel_alt, p.raised, hover_t);
+    let stroke = Stroke::new(1.0, blend_color(p.stroke, p.accent, hover_t * 0.8));
     ui.painter().rect_filled(rect, CORNER, fill);
     ui.painter()
         .rect_stroke(rect, CORNER, stroke, egui::StrokeKind::Inside);
@@ -10047,9 +10121,14 @@ fn provider_card(
         egui::pos2(inner.left(), inner.top() + 38.0),
         inner.right_bottom(),
     );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
-    child.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
     child.set_width(body.width());
+    child.set_clip_rect(rect);
     child.horizontal(|ui| {
         if provider.models.is_empty() {
             provider_pill(
@@ -10111,7 +10190,7 @@ fn provider_card(
             p.dim,
         );
     });
-    child.add_space(3.0);
+    child.add_space(2.0);
     let frac = if provider.keys_total == 0 {
         0.0
     } else {
