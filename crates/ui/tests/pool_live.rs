@@ -189,7 +189,7 @@ fn empty_pair_of_sources_keeps_the_unavailable_screen() {
         .with_size(egui::vec2(1280.0, 800.0))
         .with_max_steps(16)
         .build_eframe(move |_cc| PanelApp::with_api(Arc::new(StaticUiApi { snap })));
-    h.get_by_label_contains("Пул / Egress").click();
+    h.get_by_label_contains("Прокси").click();
     h.run();
 
     assert!(

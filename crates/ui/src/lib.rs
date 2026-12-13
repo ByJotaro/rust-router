@@ -12,6 +12,7 @@ pub mod combos;
 pub mod config_editor;
 pub mod demo;
 pub mod gateway_client;
+pub mod home;
 pub mod i18n;
 pub mod journal;
 pub mod model;

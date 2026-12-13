@@ -173,6 +173,7 @@ pub enum ProviderState {
 pub struct ProviderView {
     pub name: String,
     pub kind: String,
+    pub tier: String,
     pub base_url: String,
     pub state: ProviderState,
     pub egress: String,

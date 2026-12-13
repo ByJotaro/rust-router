@@ -18,7 +18,7 @@ fn shell_renders_tabs_and_mock_data() {
 
     // Home is the default screen and carries the mock snapshot.
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Сводка").is_some(),
+        h.query_by_label_contains("Сводка за").is_some(),
         "home heading"
     );
 
@@ -57,7 +57,7 @@ fn shell_renders_tabs_and_mock_data() {
     assert!(h.query_by_label("frontend").is_some(), "second key row");
 
     // Pool tab.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул / Egress")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Прокси")
         .click();
     h.run();
     assert!(
@@ -128,18 +128,30 @@ fn provider_detail_opens_from_providers() {
 #[test]
 fn language_toggle_switches_both_ways() {
     let mut h = harness();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Настройки")
+        .click();
+    h.run();
     h.get_by_label("EN").click();
     h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Home")
+        .click();
+    h.run();
     assert!(
-        h.query_by_label_contains("Overview").is_some(),
+        h.query_by_label_contains("Home").is_some(),
         "EN nav label"
     );
-    assert!(h.query_by_label("Summary").is_some(), "EN heading");
+    assert!(
+        h.query_by_label_contains("Summary last").is_some(),
+        "EN heading"
+    );
 
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Settings")
+        .click();
+    h.run();
     h.get_by_label("RU").click();
     h.run();
     assert!(
-        h.query_by_label_contains("Обзор").is_some(),
+        h.query_by_label_contains("Главная").is_some(),
         "RU nav label restored"
     );
 }
@@ -166,7 +178,7 @@ fn network_tab_renders_accounts_servers_and_pool() {
 #[test]
 fn rotate_action_updates_demo_snapshot() {
     let mut h = harness();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул / Egress")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Прокси")
         .click();
     h.run();
     let before = h

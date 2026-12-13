@@ -3531,6 +3531,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rr-wui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "rr-ui",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5181,6 +5189,14 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "wpanel"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "rr-wui",
 ]
 
 [[package]]

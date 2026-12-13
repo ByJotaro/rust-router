@@ -22,7 +22,7 @@ pub fn badge(ui: &mut Ui, _p: &Palette, text: &str, fg: Color32) -> Response {
         .corner_radius(CORNER_SM)
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).monospace().color(fg));
+            ui.label(RichText::new(text).size(10.0).monospace().color(fg));
         })
         .response
         .on_hover_text(text)
@@ -36,24 +36,24 @@ pub fn dot(ui: &mut Ui, color: Color32, radius: f32) {
 
 pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, _accent: Color32) {
     card(ui, p, |ui| {
-        ui.set_min_height(78.0);
+        ui.set_min_height(60.0);
         ui.label(
             RichText::new(label.to_uppercase())
-                .size(9.5)
+                .size(10.0)
                 .monospace()
                 .color(p.dim),
         );
         ui.add_space(3.0);
         ui.label(
             RichText::new(value)
-                .size(24.0)
+                .size(20.0)
                 .monospace()
                 .color(p.text)
                 .strong(),
         );
         ui.add_space(1.0);
         if !sub.is_empty() {
-            ui.label(RichText::new(sub).size(10.5).color(p.faint));
+            ui.label(RichText::new(sub).size(10.0).color(p.faint));
         }
     });
 }
@@ -81,25 +81,25 @@ pub fn caption(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title.to_uppercase())
-                .size(9.5)
+                .size(10.0)
                 .monospace()
                 .strong()
                 .color(p.dim),
         );
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(9.5).color(p.faint));
+            ui.label(RichText::new(hint).size(10.0).color(p.faint));
         }
     });
 }
 
 pub fn section(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(14.0).strong().color(p.text));
+        ui.label(RichText::new(title).size(15.0).strong().color(p.text));
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(10.5).color(p.faint));
+            ui.label(RichText::new(hint).size(11.0).color(p.faint));
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 }
 
 pub fn kv(ui: &mut Ui, p: &Palette, key: &str, value: &str) {

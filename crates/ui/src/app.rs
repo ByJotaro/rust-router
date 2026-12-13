@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Ui, Vec2,
+    Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use rr_common::LaneState;
 
@@ -50,17 +50,26 @@ pub enum Screen {
     ProviderDetail,
 }
 
-const TABS: [(Screen, &str, &str, &str); 10] = [
-    (Screen::Home, "01", "Обзор", "Overview"),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProviderFilter {
+    #[default]
+    All,
+    Online,
+    Paused,
+    Breaker,
+}
+
+// Warp-router owns its own binary and window (`wpanel`); the AI panel keeps
+// only the gateway surfaces, so the pool/network pages are not duplicated here.
+const TABS: [(Screen, &str, &str, &str); 8] = [
+    (Screen::Home, "01", "Главная", "Home"),
     (Screen::Providers, "02", "Провайдеры", "Providers"),
-    (Screen::Keys, "03", "Ключи", "Keys"),
-    (Screen::Pool, "04", "Пул / Egress", "Pool / Egress"),
+    (Screen::Combos, "03", "Комбо", "Combos"),
+    (Screen::Usage, "04", "Использование", "Usage"),
     (Screen::Logs, "05", "Журналы", "Logs"),
     (Screen::Settings, "06", "Настройки", "Settings"),
-    (Screen::Network, "07", "Сеть", "Network"),
-    (Screen::Usage, "08", "Использование", "Usage"),
-    (Screen::Combos, "09", "Комбо", "Combos"),
-    (Screen::Config, "10", "Конфиг", "Config"),
+    (Screen::Keys, "07", "Ключи", "Keys"),
+    (Screen::Config, "08", "Конфиг", "Config"),
 ];
 
 #[derive(Clone, Debug)]
@@ -481,6 +490,8 @@ pub struct PanelApp {
     snap: Option<PanelSnapshot>,
     events: Option<EventStream>,
     screen: Screen,
+    /// When the visible screen last changed; drives the graphite reveal.
+    screen_started: Instant,
     selected_provider: Option<String>,
     prefs: UiPrefs,
     palette: Palette,
@@ -510,6 +521,8 @@ pub struct PanelApp {
     key_create: Option<KeyCreate>,
     provider_edit: Option<ProviderEdit>,
     provider_add: Option<ProviderAdd>,
+    provider_q: String,
+    provider_filter: ProviderFilter,
     provider_keys_form: Option<ProviderKeysForm>,
     model_test_provider: String,
     model_test_model: String,
@@ -606,6 +619,7 @@ impl PanelApp {
             snap: None,
             events: None,
             screen: Screen::Home,
+            screen_started: Instant::now(),
             selected_provider: None,
             prefs: UiPrefs::default(),
             palette: PALETTE,
@@ -633,6 +647,8 @@ impl PanelApp {
             key_create: None,
             provider_edit: None,
             provider_add: None,
+            provider_q: String::new(),
+            provider_filter: ProviderFilter::All,
             provider_keys_form: None,
             model_test_provider: String::new(),
             model_test_model: String::new(),
@@ -764,7 +780,16 @@ impl PanelApp {
     }
 
     pub fn set_screen(&mut self, screen: Screen) {
+        if self.screen != screen {
+            self.screen_started = Instant::now();
+        }
         self.screen = screen;
+    }
+
+    /// Cubic ease-out for the 240 ms graphite reveal on a screen change.
+    fn screen_reveal(&self) -> f32 {
+        let t = (self.screen_started.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
     }
 
     /// Open the provider detail screen; used by the headless screenshot/evidence
@@ -772,10 +797,14 @@ impl PanelApp {
     pub fn open_provider(&mut self, name: impl Into<String>) {
         self.selected_provider = Some(name.into());
         self.screen = Screen::ProviderDetail;
+        self.screen_started = Instant::now();
     }
 
     /// Show one journal branch (daemon/request/egress) for an evidence pass.
     pub fn show_logs_branch(&mut self, branch: crate::journal::LogsBranch) {
+        if self.screen != Screen::Logs {
+            self.screen_started = Instant::now();
+        }
         self.screen = Screen::Logs;
         self.journal.branch = branch;
     }
@@ -1699,6 +1728,178 @@ impl PanelApp {
         }
     }
 
+    fn nav2(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        let mut target = self.screen;
+        let app_version = self
+            .snap
+            .as_ref()
+            .map(|snap| snap.app_version.clone())
+            .unwrap_or_else(|| "demo".to_owned());
+        let pool_footer = {
+            let live = self
+                .pool
+                .snap
+                .as_ref()
+                .and_then(|snapshot| snapshot.pool.as_ref());
+            match (live, self.snap.as_ref()) {
+                (Some(pool), _) => Some((pool.up(), pool.size.max(pool.backends.len()))),
+                (None, Some(snap)) => Some((snap.pool.up, snap.pool.total)),
+                _ => None,
+            }
+        };
+        egui::Panel::left("nav")
+            .exact_size(208.0)
+            .resizable(false)
+            .frame(Frame::new().fill(p.panel).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 16,
+                bottom: 10,
+            }))
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                let painter = ui.painter();
+                painter.rect_filled(full, CornerRadius::ZERO, p.panel);
+                painter.vline(
+                    full.right() - 0.5,
+                    full.y_range(),
+                    Stroke::new(1.0, p.stroke),
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui.available_height()),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            // Go brand block: a 37.3 px text column with the
+                            // 28 px mark centred on it, then the nav gap tuned
+                            // to keep the first tab at y=81.3.
+                            let (mark, _) = ui.allocate_exact_size(
+                                Vec2::new(28.0, 37.3),
+                                Sense::hover(),
+                            );
+                            let logo = egui::Rect::from_min_size(
+                                egui::pos2(mark.left(), mark.top() + 4.65),
+                                Vec2::new(28.0, 28.0),
+                            );
+                            ui.painter()
+                                .rect_filled(logo, CornerRadius::same(8), p.accent);
+                            ui.painter().rect_filled(
+                                logo.shrink(8.5),
+                                CornerRadius::same(5),
+                                p.bg,
+                            );
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(
+                                    RichText::new("OmniGate")
+                                        .font(crate::theme::bold_sans(15.0))
+                                        .color(p.text),
+                                );
+                                ui.add_space(5.0);
+                                ui.add(Label::new(crate::home::spaced_job(
+                                    "AI-ROUTER",
+                                    10.0,
+                                    p.dim,
+                                    2.0,
+                                )));
+                            });
+                        });
+                        ui.add_space(6.7);
+                        egui::Panel::bottom("nav-footer")
+                            .show_separator_line(false)
+                            .exact_size(110.0)
+                            .frame(Frame::new().fill(p.panel).inner_margin(Margin {
+                                left: 8,
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                            }))
+                            .show(ui, |ui| {
+                                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                    ui.add_space(20.0);
+                                    let version = version_label(&app_version);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            version,
+                                            if matches!(self.mode(), ApiMode::Live) {
+                                                "live"
+                                            } else {
+                                                "demo"
+                                            }
+                                        ))
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(p.dim),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if let Some((up, total)) = pool_footer {
+                                    let color = p.text;
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(9.0, 9.0),
+                                                Sense::hover(),
+                                            );
+                                            crate::home::pulse_dot(ui, dot_rect.center(), color);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} {}/{}",
+                                                    tr(lang, "пул", "pool"),
+                                                    up,
+                                                    total
+                                                ))
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.dim),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(tr(lang, "пул n/a", "pool n/a"))
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(p.faint),
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+                        egui::CentralPanel::default()
+                            .frame(
+                                Frame::new()
+                                    .fill(p.panel)
+                                    .inner_margin(Margin::symmetric(0, 0)),
+                            )
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("nav-scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (screen, _idx, ru, en) in TABS {
+                                            let label = tr(lang, ru, en).to_owned();
+                                            let selected = self.screen == screen
+                                                || (screen == Screen::Providers
+                                                    && self.screen == Screen::ProviderDetail);
+                                            if nav_row(ui, &p, &label, nav_icon(screen), selected)
+                                                .clicked()
+                                            {
+                                                target = screen;
+                                            }
+                                            ui.add_space(1.0);
+                                        }
+                                    });
+                            });
+                    },
+                );
+            });
+        self.set_screen(target);
+    }
+
     fn nav(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let lang = self.prefs.lang;
@@ -1886,8 +2087,9 @@ impl PanelApp {
                                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "v{} · rr-ui {}",
-                                            app_version, UI_VERSION
+                                            "{} · rr-ui {}",
+                                            version_label(&app_version),
+                                            UI_VERSION
                                         ))
                                         .size(9.5)
                                         .monospace()
@@ -1923,9 +2125,7 @@ impl PanelApp {
                     },
                 );
             });
-        if target != self.screen {
-            self.screen = target;
-        }
+        self.set_screen(target);
     }
 
     /// Draw the whole shell. Safe to call from eframe, egui_kittest and headless.
@@ -1959,38 +2159,157 @@ impl PanelApp {
             ctx.copy_text(text);
         }
 
-        self.nav(ui);
+        self.nav2(ui);
         let p = self.palette;
         let screen = self.screen;
+        let home_screen = screen == Screen::Home;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(16, 14)),
+                    .inner_margin(if home_screen {
+                        Margin::ZERO
+                    } else {
+                        Margin::symmetric(16, 14)
+                    }),
             )
             .show(ui, |ui| {
-                if screen == Screen::Logs {
-                    // The log list owns its fixed-height virtualized viewport.
-                    self.logs(ui);
-                } else {
-                    ScrollArea::vertical()
-                        .id_salt(screen_key(screen))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match screen {
-                            Screen::Home => self.home(ui),
-                            Screen::Providers => self.providers(ui),
-                            Screen::Keys => self.keys(ui),
-                            Screen::Pool => self.pool(ui),
-                            Screen::Logs => {}
-                            Screen::Settings => self.settings(ui),
-                            Screen::Network => self.network(ui),
-                            Screen::Usage => self.usage(ui),
-                            Screen::Combos => self.combos(ui),
-                            Screen::Config => self.config_screen(ui),
-                            Screen::ProviderDetail => self.provider_detail(ui),
-                        });
+                graphite_backdrop(ui, &p);
+                if home_screen {
+                    self.home2(ui);
+                    return;
                 }
+                let reveal = self.screen_reveal();
+                ui.scope(|ui| {
+                    ui.set_opacity(reveal);
+                    ui.add_space((1.0 - reveal) * 10.0);
+                    if screen == Screen::Logs {
+                        // The log list owns its fixed-height virtualized viewport.
+                        self.logs(ui);
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt(screen_key(screen))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match screen {
+                                Screen::Home => {}
+                                Screen::Providers => self.providers(ui),
+                                Screen::Keys => self.keys(ui),
+                                Screen::Pool => self.pool(ui),
+                                Screen::Logs => {}
+                                Screen::Settings => self.settings(ui),
+                                Screen::Network => self.network(ui),
+                                Screen::Usage => self.usage(ui),
+                                Screen::Combos => self.combos(ui),
+                                Screen::Config => self.config_screen(ui),
+                                Screen::ProviderDetail => self.provider_detail(ui),
+                            });
+                    }
+                });
             });
+    }
+
+    fn home2(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let lang = self.prefs.lang;
+        let Some(snap) = self.snap.as_ref() else {
+            let view = crate::home::HomeView {
+                lang,
+                days: &[],
+                models: &[],
+                providers_healthy: 0,
+                providers_total: 0,
+                open_breakers: 0,
+                providers_down: 0,
+                today_requests: 0,
+                today_errors: 0,
+                requests_30: 0,
+                requests_5m: 0,
+                tokens_30: 0,
+                tokens_in_30: 0,
+                tokens_out_30: 0,
+                spend_cents: 0,
+                error_logs: 0,
+                endpoint: self.endpoint(),
+                version: "demo".to_owned(),
+                live: self.mode() == ApiMode::Live,
+            };
+            let _ = crate::home::draw(ui, &p, &view);
+            return;
+        };
+        let gate = &snap.gateway;
+        let usage30 = if snap.usage_days.len() > 30 {
+            &snap.usage_days[snap.usage_days.len() - 30..]
+        } else {
+            snap.usage_days.as_slice()
+        };
+        let tokens_in_30: i64 = usage30.iter().map(|day| day.prompt.max(0)).sum();
+        let tokens_out_30: i64 = usage30.iter().map(|day| day.completion.max(0)).sum();
+        let tokens_30 = tokens_in_30.saturating_add(tokens_out_30);
+        let spend_cents: u64 = usage30.iter().map(|day| day.cost_cents.max(0) as u64).sum();
+        let today_requests = if snap.usage.today.requests > 0 {
+            snap.usage.today.requests as u64
+        } else {
+            usage30
+                .last()
+                .map(|day| day.requests.max(0) as u64)
+                .unwrap_or(gate.requests_total)
+        };
+        let today_errors = snap.usage.today.errors.max(0) as u64;
+        let providers_healthy = snap
+            .providers
+            .iter()
+            .filter(|provider| {
+                provider.keys_healthy > 0
+                    && provider.breaker != "open"
+                    && provider.state != ProviderState::Disabled
+            })
+            .count();
+        let open_breakers = snap
+            .providers
+            .iter()
+            .filter(|provider| provider.breaker == "open")
+            .count();
+        let providers_down = snap
+            .providers
+            .iter()
+            .filter(|provider| provider.state == ProviderState::Down)
+            .count();
+        let error_logs = snap
+            .logs
+            .iter()
+            .filter(|entry| entry.level.severity() >= LogLevel::Warn.severity())
+            .count();
+        let view = crate::home::HomeView {
+            lang,
+            days: snap.usage_days.as_slice(),
+            models: snap.usage_models.as_slice(),
+            providers_healthy,
+            providers_total: snap.providers.len(),
+            open_breakers,
+            providers_down,
+            today_requests,
+            today_errors,
+            requests_30: snap
+                .usage_days
+                .iter()
+                .rev()
+                .take(30)
+                .map(|day| day.requests.max(0) as u64)
+                .sum(),
+            requests_5m: gate.requests_5m,
+            tokens_30,
+            tokens_in_30,
+            tokens_out_30,
+            spend_cents,
+            error_logs,
+            endpoint: self.endpoint(),
+            version: snap.app_version.clone(),
+            live: self.mode() == ApiMode::Live,
+        };
+        let open_usage = crate::home::draw(ui, &p, &view);
+        if open_usage {
+            self.screen = Screen::Usage;
+        }
     }
 
     fn home(&mut self, ui: &mut Ui) {
@@ -2331,8 +2650,9 @@ impl PanelApp {
                     "routes, keys, breakers and healthchecks",
                 ),
             );
-            let healthy = snap
-                .providers
+            let providers = snap.providers.clone();
+            let total = providers.len();
+            let healthy = providers
                 .iter()
                 .filter(|provider| {
                     provider.keys_healthy > 0
@@ -2340,27 +2660,19 @@ impl PanelApp {
                         && provider.state != ProviderState::Disabled
                 })
                 .count();
-            let open_breakers = snap
-                .providers
+            let open_breakers = providers
                 .iter()
                 .filter(|provider| provider.breaker == "open")
                 .count();
+            drop(snap);
             ui.horizontal_wrapped(|ui| {
-                dot(
-                    ui,
-                    if healthy == snap.providers.len() {
-                        p.ok
-                    } else {
-                        p.warn
-                    },
-                    3.0,
-                );
+                dot(ui, if healthy == total { p.ok } else { p.warn }, 3.0);
                 ui.label(
                     RichText::new(format!(
                         "{} {}/{} · {} {}",
                         tr(lang, "живы", "healthy"),
                         healthy,
-                        snap.providers.len(),
+                        total,
                         open_breakers,
                         tr(lang, "брейкеров открыто", "breakers open")
                     ))
@@ -2371,34 +2683,172 @@ impl PanelApp {
             });
             ui.add_space(8.0);
             card(ui, &p, |ui| {
-                section(
-                    ui,
-                    &p,
-                    tr(lang, "Все провайдеры", "All providers"),
-                    tr(
-                        lang,
-                        "нажмите на имя для деталей",
-                        "click a name for detail",
-                    ),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button(tr(lang, "+ Провайдер", "+ Provider")).clicked() {
-                        open_add = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono(tr(lang, "ПОИСК", "SEARCH"), 10.0, p.faint));
+                    let search = TextEdit::singleline(&mut self.provider_q)
+                        .hint_text(tr(lang, "имя, модель, хост", "name, model, host"))
+                        .desired_width(240.0);
+                    name_widget(&ui.add(search), egui::accesskit::Role::Search, "provider search");
+                    ui.add_space(4.0);
+                    for (filter, ru, en) in [
+                        (ProviderFilter::All, "Все", "All"),
+                        (ProviderFilter::Online, "В сети", "Online"),
+                        (ProviderFilter::Paused, "Пауза", "Paused"),
+                        (ProviderFilter::Breaker, "Брейкер", "Breaker"),
+                    ] {
+                        let selected = self.provider_filter == filter;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(tr(lang, ru, en))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(if selected { p.text } else { p.dim }),
+                                )
+                                .selected(selected)
+                                .fill(if selected { p.raised } else { Color32::TRANSPARENT })
+                                .stroke(if selected {
+                                    Stroke::new(1.0, p.stroke)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .min_size(egui::vec2(64.0, 25.0)),
+                            )
+                            .clicked()
+                        {
+                            self.provider_filter = filter;
+                        }
                     }
-                    if ui
-                        .button(tr(lang, "Healthcheck", "Healthcheck"))
-                        .on_hover_text(tr(
-                            lang,
-                            "проверить маршруты всех провайдеров",
-                            "probe every provider route",
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(tr(lang, "Healthcheck", "Healthcheck"))
+                            .on_hover_text(tr(
+                                lang,
+                                "проверить маршруты всех провайдеров",
+                                "probe every provider route",
+                            ))
+                            .clicked()
+                        {
+                            healthcheck_all = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new(tr(lang, "+ Провайдер", "+ Provider"))
+                                    .fill(p.accent)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            open_add = true;
+                        }
+                    });
+                });
+                let q = self.provider_q.trim().to_ascii_lowercase();
+                let filtered: Vec<ProviderView> = providers
+                    .iter()
+                    .filter(|provider| {
+                        let status_match = match self.provider_filter {
+                            ProviderFilter::All => true,
+                            ProviderFilter::Online => {
+                                provider.keys_healthy > 0
+                                    && provider.breaker != "open"
+                                    && provider.state != ProviderState::Disabled
+                            }
+                            ProviderFilter::Paused => {
+                                provider.keys_healthy == 0 && provider.breaker != "open"
+                            }
+                            ProviderFilter::Breaker => provider.breaker == "open",
+                        };
+                        let text_match = q.is_empty()
+                            || provider.name.to_ascii_lowercase().contains(&q)
+                            || provider.base_url.to_ascii_lowercase().contains(&q)
+                            || provider
+                                .models
+                                .iter()
+                                .any(|model| model.to_ascii_lowercase().contains(&q));
+                        status_match && text_match
+                    })
+                    .cloned()
+                    .collect();
+                ui.add_space(7.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} / {}",
+                            tr(lang, "показано", "showing"),
+                            filtered.len(),
+                            total
                         ))
-                        .clicked()
-                    {
-                        healthcheck_all = true;
+                        .size(10.0)
+                        .monospace()
+                        .color(p.faint),
+                    );
+                    if !q.is_empty() || self.provider_filter != ProviderFilter::All {
+                        if ui
+                            .add(
+                                Button::new(tr(lang, "Сбросить", "Reset"))
+                                    .small()
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.provider_q.clear();
+                            self.provider_filter = ProviderFilter::All;
+                        }
                     }
                 });
-                ui.add_space(4.0);
-                provider_table(ui, &p, lang, &snap.providers, &mut open_provider);
+                ui.add_space(8.0);
+                if filtered.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Под этот фильтр провайдеров нет",
+                                "No providers match this filter",
+                            ))
+                            .size(12.0)
+                            .color(p.dim),
+                        );
+                        ui.add_space(6.0);
+                        if ui
+                            .button(tr(lang, "+ Провайдер", "+ Provider"))
+                            .clicked()
+                        {
+                            open_add = true;
+                        }
+                    });
+                    ui.add_space(18.0);
+                } else {
+                    let cols = filtered.len().min(if ui.available_width() >= 980.0 {
+                        3
+                    } else if ui.available_width() >= 620.0 {
+                        2
+                    } else {
+                        1
+                    });
+                    let gap = 8.0;
+                    let width = ((ui.available_width() - gap * (cols - 1) as f32)
+                        / cols as f32)
+                        .max(240.0);
+                    for chunk in filtered.chunks(cols) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for provider in chunk {
+                                provider_card(
+                                    ui,
+                                    &p,
+                                    lang,
+                                    provider,
+                                    width,
+                                    &mut open_provider,
+                                );
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                }
             });
         }
         if open_add && self.provider_add.is_none() {
@@ -9072,9 +9522,9 @@ enum NavIcon {
     Home,
     Providers,
     Key,
-    Pool,
+    Proxies,
     Journal,
-    Sliders,
+    Settings,
     Network,
     Usage,
     Combos,
@@ -9086,9 +9536,9 @@ fn nav_icon(screen: Screen) -> NavIcon {
         Screen::Home => NavIcon::Home,
         Screen::Providers | Screen::ProviderDetail => NavIcon::Providers,
         Screen::Keys => NavIcon::Key,
-        Screen::Pool => NavIcon::Pool,
+        Screen::Pool => NavIcon::Proxies,
         Screen::Logs => NavIcon::Journal,
-        Screen::Settings => NavIcon::Sliders,
+        Screen::Settings => NavIcon::Settings,
         Screen::Network => NavIcon::Network,
         Screen::Usage => NavIcon::Usage,
         Screen::Combos => NavIcon::Combos,
@@ -9096,49 +9546,98 @@ fn nav_icon(screen: Screen) -> NavIcon {
     }
 }
 
+/// Daemon versions already carry their product name (`arouter 0.1.0`), while
+/// the demo version is a bare semver. Prefix only the bare form so the live
+/// footer never reads `varouter`.
+fn version_label(app_version: &str) -> String {
+    let version = app_version.trim_end_matches("-demo");
+    if version.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("v{version}")
+    } else {
+        version.to_owned()
+    }
+}
+
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        ch(a.r(), b.r()),
+        ch(a.g(), b.g()),
+        ch(a.b(), b.b()),
+        ch(a.a(), b.a()),
+    )
+}
+
 /// A full-width sidebar row with a hand-drawn line icon.  The previous
 /// implementation stacked bordered buttons, which read as a form rather than
 /// navigation; the Go panel uses plain rows with a red active block.
 fn nav_row(ui: &mut Ui, p: &Palette, label: &str, icon: NavIcon, selected: bool) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(
+        egui::Id::new(("nav-hover", label)),
+        response.hovered() && !selected,
+        0.15,
+    );
+    let rail = ui.ctx().animate_bool_with_time(
+        egui::Id::new(("nav-rail", label)),
+        selected || response.hovered(),
+        0.18,
+    );
+    let shift = egui::vec2(4.0 * hover, -1.0 * hover);
     let painter = ui.painter();
-    let fill = if selected {
-        p.accent.gamma_multiply(0.14)
-    } else if response.hovered() {
-        p.panel_alt
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-    }
     if selected {
         painter.rect_filled(
-            egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(1.0, 7.0),
-                egui::vec2(2.0, (rect.height() - 14.0).max(4.0)),
+            rect,
+            CornerRadius::same(12),
+            Color32::from_rgb(0x33, 0x0d, 0x10),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0, Color32::from_rgb(0x43, 0x43, 0x4b)),
+            StrokeKind::Inside,
+        );
+    } else if hover > 0.0 {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(12),
+            p.panel_alt.gamma_multiply(hover),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0, p.stroke.gamma_multiply(hover)),
+            StrokeKind::Inside,
+        );
+    }
+    if rail > 0.0 {
+        let h = rect.height() * 0.6 * rail;
+        painter.rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 5.5 + shift.x, rect.center().y),
+                egui::vec2(3.0, h),
             ),
-            CornerRadius::same(1),
+            CornerRadius::same(2),
             p.accent,
         );
     }
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 20.0, rect.center().y),
-        egui::vec2(16.0, 16.0),
+        egui::pos2(
+            rect.left() + 25.0 + shift.x,
+            rect.center().y + shift.y,
+        ),
+        egui::vec2(17.0, 17.0),
     );
-    draw_nav_icon(
-        painter,
-        icon_rect,
-        icon,
-        if selected { p.text } else { p.dim },
-    );
+    let ink = mix_color(p.dim, p.text, if selected { 1.0 } else { hover });
+    draw_nav_icon(painter, icon_rect, icon, ink);
     painter.text(
-        egui::pos2(rect.left() + 38.0, rect.center().y),
+        egui::pos2(rect.left() + 46.0 + shift.x, rect.center().y + shift.y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(12.5),
-        if selected { p.text } else { p.dim },
+        crate::theme::semibold(13.0),
+        ink,
     );
     name_widget(&response, egui::accesskit::Role::Button, label);
     response
@@ -9179,16 +9678,29 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
             );
         }
         NavIcon::Providers => {
-            for index in 0..3 {
-                let y = t + 3.0 + index as f32 * 5.0;
+            for index in 0..2 {
+                let y = t + 2.0 + index as f32 * 7.0;
+                let row = egui::Rect::from_min_max(
+                    egui::pos2(l + 2.0, y),
+                    egui::pos2(r - 2.0, y + 5.0),
+                );
                 painter.rect_stroke(
-                    egui::Rect::from_min_max(
-                        egui::pos2(l + 2.0, y),
-                        egui::pos2(r - 2.0, y + 3.0),
-                    ),
+                    row,
                     CornerRadius::same(1),
                     s,
                     egui::StrokeKind::Inside,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(row.left() + 2.0, row.center().y),
+                        egui::pos2(row.left() + 5.0, row.center().y),
+                    ],
+                    Stroke::new(1.0, color),
+                );
+                painter.circle_filled(
+                    egui::pos2(row.right() - 2.5, row.center().y),
+                    0.9,
+                    color,
                 );
             }
         }
@@ -9204,16 +9716,6 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 s,
             );
         }
-        NavIcon::Pool => {
-            for index in 0..3 {
-                let y = t + 3.0 + index as f32 * 5.0;
-                painter.line_segment(
-                    [egui::pos2(l + 3.0, y), egui::pos2(r - 5.0, y)],
-                    s,
-                );
-                painter.circle_filled(egui::pos2(r - 3.0, y), 1.4, color);
-            }
-        }
         NavIcon::Journal => {
             painter.rect_stroke(
                 egui::Rect::from_min_max(egui::pos2(l + 3.0, t + 2.0), egui::pos2(r - 3.0, b - 2.0)),
@@ -9227,17 +9729,6 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                     [egui::pos2(l + 5.5, y), egui::pos2(r - 5.5, y)],
                     Stroke::new(1.0, color),
                 );
-            }
-        }
-        NavIcon::Sliders => {
-            for (index, y) in [t + 4.0, c.y, b - 4.0].into_iter().enumerate() {
-                painter.line_segment([egui::pos2(l + 2.0, y), egui::pos2(r - 2.0, y)], s);
-                let x = match index {
-                    0 => l + 6.0,
-                    1 => r - 6.0,
-                    _ => c.x,
-                };
-                painter.circle_filled(egui::pos2(x, y), 2.0, color);
             }
         }
         NavIcon::Network => {
@@ -9259,6 +9750,10 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
         }
         NavIcon::Usage => {
             let base = b - 2.0;
+            painter.line_segment(
+                [egui::pos2(l + 2.0, base), egui::pos2(r - 2.0, base)],
+                Stroke::new(1.0, color),
+            );
             for (index, height) in [6.0, 10.0, 8.0].into_iter().enumerate() {
                 let x = l + 3.5 + index as f32 * 4.2;
                 painter.rect_filled(
@@ -9272,18 +9767,61 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
             }
         }
         NavIcon::Combos => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(egui::pos2(l + 3.0, t + 3.0), egui::pos2(c.x + 2.0, b - 3.0)),
-                CornerRadius::same(2),
+            for index in 0..3 {
+                let y = t + 4.0 + index as f32 * 3.5;
+                painter.add(egui::Shape::closed_line(
+                    vec![
+                        egui::pos2(c.x, y - 2.2),
+                        egui::pos2(r - 3.0, y + 0.8),
+                        egui::pos2(c.x, y + 3.8),
+                        egui::pos2(l + 3.0, y + 0.8),
+                    ],
+                    Stroke::new(1.0, color),
+                ));
+            }
+        }
+        NavIcon::Proxies => {
+            let top = c.y - 3.0;
+            painter.line_segment(
+                [egui::pos2(r - 2.0, top), egui::pos2(l + 2.0, top)],
                 s,
-                egui::StrokeKind::Inside,
             );
-            painter.rect_stroke(
-                egui::Rect::from_min_max(egui::pos2(c.x - 1.0, t + 3.0), egui::pos2(r - 3.0, b - 3.0)),
-                CornerRadius::same(2),
+            painter.line_segment(
+                [egui::pos2(l + 2.0, top), egui::pos2(l + 5.0, top - 2.6)],
                 s,
-                egui::StrokeKind::Inside,
             );
+            painter.line_segment(
+                [egui::pos2(l + 2.0, top), egui::pos2(l + 5.0, top + 2.6)],
+                s,
+            );
+            let bottom = c.y + 3.0;
+            painter.line_segment(
+                [egui::pos2(l + 2.0, bottom), egui::pos2(r - 2.0, bottom)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 2.0, bottom), egui::pos2(r - 5.0, bottom - 2.6)],
+                s,
+            );
+            painter.line_segment(
+                [egui::pos2(r - 2.0, bottom), egui::pos2(r - 5.0, bottom + 2.6)],
+                s,
+            );
+        }
+        NavIcon::Settings => {
+            painter.circle_stroke(c, 4.4, s);
+            painter.circle_stroke(c, 1.4, Stroke::new(1.0, color));
+            for tooth in 0..8 {
+                let angle = tooth as f32 / 8.0 * std::f32::consts::TAU;
+                let (sin, cos) = angle.sin_cos();
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x + cos * 6.0, c.y + sin * 6.0),
+                        egui::pos2(c.x + cos * 7.6, c.y + sin * 7.6),
+                    ],
+                    Stroke::new(1.3, color),
+                );
+            }
         }
         NavIcon::Config => {
             painter.line_segment(
@@ -9307,6 +9845,48 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 Stroke::new(1.0, color),
             );
         }
+    }
+}
+
+/// Graphite instrument backdrop shared by every non-home screen: a vertical
+/// gradient, a very sparse diagonal grain and a restrained red bloom at the
+/// top right. It is painted before the page content, so cards stay opaque.
+fn graphite_backdrop(ui: &mut Ui, p: &Palette) {
+    let rect = ui.max_rect();
+    let mut mesh = egui::Mesh::default();
+    let top = p.paper;
+    let bottom = p.bg;
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    ui.painter().add(egui::Shape::mesh(mesh));
+    let glow = egui::pos2(rect.right() - 160.0, rect.top() + 10.0);
+    for step in (1..=18).rev() {
+        let radius = step as f32 * 14.0;
+        let alpha = (2.0 + (18 - step) as f32 * 0.35) as u8;
+        ui.painter().circle_filled(
+            glow,
+            radius,
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
+        );
+    }
+    let grain = Color32::from_rgba_unmultiplied(255, 255, 255, 4);
+    let mut x = rect.left() - rect.height();
+    let mut i = 0;
+    while x < rect.right() {
+        let offset = (i * 37 % 23) as f32;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x + offset, rect.bottom()),
+                egui::pos2(x + offset + rect.height(), rect.top()),
+            ],
+            Stroke::new(0.5, grain),
+        );
+        x += 44.0;
+        i += 1;
     }
 }
 
@@ -9345,86 +9925,287 @@ fn table_head(ui: &mut Ui, p: &Palette, cols: &[&str]) {
     ui.end_row();
 }
 
-fn provider_table(
+/// One compact provider card: icon + name + tier, model pills, four meta
+/// chips, a health bar and the uptime line. Modelled on the Go `prov-card`
+/// markup, but painted with egui so hover and the click target stay crisp.
+fn provider_card(
     ui: &mut Ui,
     p: &Palette,
     lang: Lang,
-    providers: &[ProviderView],
+    provider: &ProviderView,
+    width: f32,
     clicked: &mut Option<String>,
 ) {
-    ScrollArea::horizontal()
-        .id_salt("providers-scroll")
-        .auto_shrink([false, true])
+    let height = 128.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered { p.raised } else { p.panel_alt };
+    let stroke = if hovered {
+        Stroke::new(1.0, p.accent.gamma_multiply(0.75))
+    } else {
+        Stroke::new(1.0, p.stroke)
+    };
+    ui.painter().rect_filled(rect, CORNER, fill);
+    ui.painter()
+        .rect_stroke(rect, CORNER, stroke, egui::StrokeKind::Inside);
+    if response.clicked() {
+        *clicked = Some(provider.name.clone());
+    }
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{}\n{}{}",
+            provider.base_url,
+            if provider.last_err.is_empty() {
+                String::new()
+            } else {
+                format!("last error: {}", truncate_text(&provider.last_err, 160))
+            },
+            if provider.keys_total == 0 {
+                "\nno keys configured"
+            } else {
+                ""
+            }
+        ));
+    let _ = response;
+
+    let inner = rect.shrink2(egui::vec2(10.0, 8.0));
+    let icon = egui::Rect::from_min_size(inner.left_top(), egui::vec2(28.0, 28.0));
+    ui.painter().rect_filled(icon, CornerRadius::same(8), p.accent.gamma_multiply(0.16));
+    ui.painter()
+        .rect_stroke(icon, CornerRadius::same(8), Stroke::new(1.0, p.stroke), egui::StrokeKind::Inside);
+    let initial = provider
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    ui.painter().text(
+        icon.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        crate::theme::bold_sans(13.0),
+        p.text,
+    );
+    let text_left = inner.left() + 36.0;
+    ui.painter().text(
+        egui::pos2(text_left, inner.top() + 1.0),
+        egui::Align2::LEFT_TOP,
+        &provider.name,
+        crate::theme::semibold(13.0),
+        p.text,
+    );
+    let tier = if provider.tier.trim().is_empty() {
+        provider.egress.as_str()
+    } else {
+        provider.tier.as_str()
+    };
+    ui.painter().text(
+        egui::pos2(text_left, inner.top() + 18.0),
+        egui::Align2::LEFT_TOP,
+        format!("{} · {}", provider.kind, tier),
+        egui::FontId::new(9.5, egui::FontFamily::Monospace),
+        p.faint,
+    );
+    let (status, status_color) = if provider.breaker == "open" {
+        (tr(lang, "Брейкер", "Breaker"), p.err)
+    } else if provider.breaker == "half_open" {
+        (tr(lang, "Проба", "Probe"), p.warn)
+    } else if provider.state == ProviderState::Disabled {
+        (tr(lang, "Выкл", "Off"), p.faint)
+    } else if provider.keys_total > 0 && provider.keys_healthy == 0 {
+        (tr(lang, "Пауза", "Paused"), p.warn)
+    } else {
+        (tr(lang, "В сети", "Online"), p.ok)
+    };
+    let galley = ui.painter().layout_no_wrap(
+        status.to_owned(),
+        egui::FontId::new(9.5, egui::FontFamily::Monospace),
+        status_color,
+    );
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(
+            inner.right() - galley.size().x - 22.0,
+            inner.top() + 6.0,
+        ),
+        egui::vec2(galley.size().x + 14.0, 17.0),
+    );
+    ui.painter()
+        .rect_filled(pill, CornerRadius::same(9), status_color.gamma_multiply(0.13));
+    ui.painter().circle_filled(
+        egui::pos2(pill.left() + 7.0, pill.center().y),
+        2.0,
+        status_color,
+    );
+    ui.painter().galley(
+        egui::pos2(pill.left() + 12.0, pill.center().y - galley.size().y * 0.5),
+        galley,
+        status_color,
+    );
+
+    let body = egui::Rect::from_min_max(
+        egui::pos2(inner.left(), inner.top() + 38.0),
+        inner.right_bottom(),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    child.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+    child.set_width(body.width());
+    child.horizontal(|ui| {
+        if provider.models.is_empty() {
+            provider_pill(
+                ui,
+                p,
+                tr(lang, "wildcard", "wildcard"),
+                p.faint,
+            );
+        } else {
+            for model in provider.models.iter().take(3) {
+                let disabled = provider.disabled_models.contains(model);
+                provider_pill(ui, p, model, if disabled { p.faint } else { p.dim });
+            }
+            if provider.models.len() > 3 {
+                provider_pill(
+                    ui,
+                    p,
+                    &format!("+{}", provider.models.len() - 3),
+                    p.faint,
+                );
+            }
+        }
+    });
+    child.horizontal(|ui| {
+        meta_chip(
+            ui,
+            p,
+            &format!(
+                "{} {}",
+                provider.keys_total,
+                tr(lang, "ключей", "keys")
+            ),
+            p.dim,
+        );
+        meta_chip(
+            ui,
+            p,
+            &format!("{} {}", provider.keys_healthy, tr(lang, "живых", "live")),
+            if provider.keys_healthy > 0 { p.ok } else { p.faint },
+        );
+        meta_chip(
+            ui,
+            p,
+            &if provider.latency_ms > 0 {
+                format!("{} ms", provider.latency_ms)
+            } else {
+                "—".to_owned()
+            },
+            if provider.latency_ms > 1000 {
+                p.warn
+            } else {
+                p.dim
+            },
+        );
+        meta_chip(
+            ui,
+            p,
+            &format!("{} req", compact_int(provider.requests)),
+            p.dim,
+        );
+    });
+    child.add_space(3.0);
+    let frac = if provider.keys_total == 0 {
+        0.0
+    } else {
+        provider.keys_healthy as f32 / provider.keys_total as f32
+    };
+    let hw = child.available_width();
+    let (bar_rect, bar_resp) =
+        child.allocate_exact_size(egui::vec2(hw, 4.0), Sense::hover());
+    child
+        .painter()
+        .rect_filled(bar_rect, CornerRadius::same(2), p.bg);
+    if frac > 0.0 {
+        child.painter().rect_filled(
+            egui::Rect::from_min_size(
+                bar_rect.min,
+                egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+            ),
+            CornerRadius::same(2),
+            if frac >= 0.7 {
+                p.ok
+            } else if frac >= 0.35 {
+                p.warn
+            } else {
+                p.err
+            },
+        );
+    }
+    let _ = bar_resp.on_hover_text(format!(
+        "{} {} / {}",
+        tr(lang, "живых ключей", "live keys"),
+        provider.keys_healthy,
+        provider.keys_total
+    ));
+    child.horizontal(|ui| {
+        let pct = if provider.keys_total == 0 {
+            "—".to_owned()
+        } else {
+            format!("{:.0}%", frac * 100.0)
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} {} · {} {}",
+                compact_int(provider.requests),
+                tr(lang, "запросов", "requests"),
+                provider.errors,
+                tr(lang, "ошибок", "errors")
+            ))
+            .size(9.5)
+            .monospace()
+            .color(p.faint),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(pct)
+                    .size(9.5)
+                    .monospace()
+                    .color(if frac >= 0.7 { p.ok } else { p.warn }),
+            );
+        });
+    });
+}
+
+fn provider_pill(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
+    Frame::new()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0, p.stroke))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            egui::Grid::new("providers-grid")
-                .num_columns(7)
-                .spacing([14.0, 7.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    table_head(
-                        ui,
-                        p,
-                        &[
-                            tr(lang, "Провайдер", "Provider"),
-                            tr(lang, "Тип", "Kind"),
-                            tr(lang, "Статус", "State"),
-                            tr(lang, "Модели", "Models"),
-                            tr(lang, "Ключи", "Keys"),
-                            "Req / Err",
-                            "p95",
-                        ],
-                    );
-                    for provider in providers {
-                        if ui
-                            .link(RichText::new(&provider.name).size(12.0).strong())
-                            .clicked()
-                        {
-                            *clicked = Some(provider.name.clone());
-                        }
-                        ui.label(mono(&provider.kind, 10.5, p.dim));
-                        provider_state_chip(ui, p, lang, provider.state);
-                        ui.label(
-                            RichText::new(provider.models.len().to_string())
-                                .size(11.0)
-                                .monospace()
-                                .color(p.dim),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}/{}",
-                                provider.keys_healthy, provider.keys_total
-                            ))
-                            .size(11.0)
-                            .monospace()
-                            .color(if provider.keys_healthy == 0 {
-                                p.err
-                            } else {
-                                p.ok
-                            }),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} / {}",
-                                compact_int(provider.requests),
-                                compact_int(provider.errors)
-                            ))
-                            .size(10.5)
-                            .monospace()
-                            .color(if provider.error_rate() < 0.05 {
-                                p.dim
-                            } else {
-                                p.warn
-                            }),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} ms", provider.latency_ms))
-                                .size(10.5)
-                                .monospace()
-                                .color(p.dim),
-                        );
-                        ui.end_row();
-                    }
-                });
+            let text = truncate_text(text, 22);
+            ui.add(
+                Label::new(RichText::new(text.clone()).size(9.5).monospace().color(color))
+                    .truncate(),
+            )
+            .on_hover_text(text);
+        });
+}
+
+fn meta_chip(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, p.stroke))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                dot(ui, color, 2.0);
+                ui.label(
+                    RichText::new(text)
+                        .size(9.5)
+                        .monospace()
+                        .color(p.dim),
+                );
+            });
         });
 }
 
