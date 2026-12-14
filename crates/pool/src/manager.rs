@@ -206,6 +206,12 @@ struct Inner {
     /// Rolling start index for `rotate(n)`; Go keeps a shared rotate cursor so
     /// repeated calls walk the fleet instead of hammering the first slots.
     rotate_cursor: usize,
+    /// Lane ids with a redraw in flight. Per-lane: redrawing one burned lane
+    /// must not block every other lane's recovery behind one global lock
+    /// (measured 2026-12-14: gate recovery emitted 61 HTTP 409 "pool busy"
+    /// for lane-8 while the first redraw was still handshaking, then gave up;
+    /// only restarting the daemon recovered the pool).
+    redrawing: HashSet<String>,
 }
 
 /// Non-exclusive v2 lease. `lease_id` is the v2 handle; `backend_id` is the
@@ -432,6 +438,20 @@ impl Drop for RotateGuard<'_> {
     }
 }
 
+/// RAII guard for one lane's redraw. Only that lane is busy; other lanes
+/// redraw concurrently.
+struct RedrawGuard<'a> {
+    manager: &'a PoolManager,
+    id: String,
+}
+
+impl Drop for RedrawGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.manager.inner);
+        inner.redrawing.remove(&self.id);
+    }
+}
+
 pub struct PoolManager {
     inner: Mutex<Inner>,
     driver: Arc<dyn LaneDriver>,
@@ -582,6 +602,7 @@ impl PoolManager {
             last_acquire_err: None,
             last_rotate_at_ms: None,
             rotate_cursor: 0,
+            redrawing: HashSet::new(),
         };
         let manager = Arc::new(Self {
             inner: Mutex::new(inner),
@@ -1699,12 +1720,17 @@ impl PoolManager {
     /// identity is restored with the Go bind retry instead of losing a
     /// serving lane.
     pub fn redraw(&self, selector: RedrawSelector) -> Result<RedrawResult, PoolError> {
-        let _guard = self.begin_rotate()?;
         let now = now_ms();
-        let (slot, lease_holders) = {
+        let (slot, lease_holders, lane_id) = {
             let mut inner = lock(&self.inner);
             if !inner.enabled {
                 return Err(PoolError::disabled());
+            }
+            if self.rotate_busy.load(Ordering::Acquire) {
+                return Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    "pool busy: a rotate or pool-wide operation is already running",
+                ));
             }
             let slot = match selector.slot {
                 Some(slot) => slot,
@@ -1746,12 +1772,21 @@ impl PoolManager {
                     ),
                 ));
             }
-            let leases = live_lease_count_locked(&inner, &old.id, now);
+            let lane_id = old.id.clone();
+            if inner.redrawing.contains(&lane_id) {
+                return Err(PoolError::new(
+                    PoolErrorKind::Busy,
+                    format!("lane {lane_id} is already redrawing"),
+                ));
+            }
+            let leases = live_lease_count_locked(&inner, &lane_id, now);
             inner.epoch += 1;
             inner.last_rotate_at_ms = Some(now);
             inner.restarts = inner.restarts.saturating_add(1);
-            (slot, leases)
+            inner.redrawing.insert(lane_id.clone());
+            (slot, leases, lane_id)
         };
+        let _guard = RedrawGuard { manager: self, id: lane_id };
         if lease_holders > 0 {
             return self.redraw_with_replacement(slot, now);
         }
@@ -2335,6 +2370,13 @@ impl PoolManager {
             return Err(PoolError::new(
                 PoolErrorKind::Busy,
                 "pool busy: a rotate or redraw is already running",
+            ));
+        }
+        if !lock(&self.inner).redrawing.is_empty() {
+            self.rotate_busy.store(false, Ordering::Release);
+            return Err(PoolError::new(
+                PoolErrorKind::Busy,
+                "pool busy: a lane redraw is already running",
             ));
         }
         Ok(RotateGuard {
@@ -3256,6 +3298,31 @@ mod tests {
         assert_eq!(after.lanes[2].public_ip, before.lanes[2].public_ip);
         assert_ne!(after.lanes[1].public_ip, before.lanes[1].public_ip);
         assert!(manager.epoch() > after.epoch - 1);
+    }
+
+    #[test]
+    fn redraw_of_two_lanes_runs_concurrently() {
+        let driver = Arc::new(SlowDriver::new(Duration::from_millis(250)));
+        let manager = PoolManager::new(pool_options(2), driver);
+        manager.start();
+        let a = Arc::clone(&manager);
+        let b = Arc::clone(&manager);
+        let ta = std::thread::spawn(move || {
+            a.redraw(RedrawSelector {
+                slot: Some(0),
+                ..Default::default()
+            })
+        });
+        let tb = std::thread::spawn(move || {
+            b.redraw(RedrawSelector {
+                slot: Some(1),
+                ..Default::default()
+            })
+        });
+        let ra = ta.join().unwrap();
+        let rb = tb.join().unwrap();
+        assert!(ra.is_ok(), "lane 0 redraw failed: {ra:?}");
+        assert!(rb.is_ok(), "lane 1 redraw failed: {rb:?}");
     }
 
     #[test]
