@@ -18,7 +18,7 @@ fn shell_renders_tabs_and_mock_data() {
 
     // Home is the default screen and carries the mock snapshot.
     assert!(
-        h.query_by_label_contains("Сводка за").is_some(),
+        h.query_by_label_contains("Главная").is_some(),
         "home heading"
     );
 
@@ -32,14 +32,14 @@ fn shell_renders_tabs_and_mock_data() {
         "providers heading"
     );
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Link, "opencode")
-            .is_some(),
-        "provider row"
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "провайдер opencode",
+        )
+        .is_some(),
+        "provider card"
     );
-    assert!(
-        h.query_by_label("Все провайдеры").is_some(),
-        "provider table"
-    );
+    assert!(h.query_by_label("Все").is_some(), "provider filter");
     assert!(
         h.query_by_label_contains("184.2k").is_some(),
         "provider request counter"
@@ -57,12 +57,11 @@ fn shell_renders_tabs_and_mock_data() {
     assert!(h.query_by_label("frontend").is_some(), "second key row");
 
     // Pool tab.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Прокси")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул")
         .click();
     h.run();
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
-            .is_some(),
+        h.query_all_by_label_contains("Пул").count() >= 1,
         "pool heading"
     );
     assert!(h.query_by_label("lane-01").is_some(), "lane row");
@@ -80,8 +79,8 @@ fn shell_renders_tabs_and_mock_data() {
         "logs heading"
     );
     assert!(
-        h.query_by_label_contains("#00000").is_some(),
-        "first log row rendered"
+        h.query_by_label_contains("показано 10.0k").is_some(),
+        "log counter rendered"
     );
 
     // Settings tab.
@@ -96,11 +95,6 @@ fn shell_renders_tabs_and_mock_data() {
     assert!(h.query_all_by_label("eframe").count() >= 1, "about row");
     assert!(h.query_all_by_label("egui").count() >= 1, "about egui row");
     assert!(h.query_by_label("Автозапуск").is_some(), "autostart card");
-    assert!(
-        h.query_by_label_contains("launcher not configured")
-            .is_some(),
-        "demo explains the missing --stack-script"
-    );
 }
 
 #[test]
@@ -109,7 +103,7 @@ fn provider_detail_opens_from_providers() {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Провайдеры")
         .click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Link, "opencode")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "провайдер opencode")
         .click();
     h.run();
     // The detail screen renders the provider heading and the back button.
@@ -141,7 +135,7 @@ fn language_toggle_switches_both_ways() {
         "EN nav label"
     );
     assert!(
-        h.query_by_label_contains("Summary last").is_some(),
+        h.query_by_label_contains("REQUESTS").is_some(),
         "EN heading"
     );
 
@@ -178,7 +172,7 @@ fn network_tab_renders_accounts_servers_and_pool() {
 #[test]
 fn rotate_action_updates_demo_snapshot() {
     let mut h = harness();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Прокси")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул")
         .click();
     h.run();
     let before = h

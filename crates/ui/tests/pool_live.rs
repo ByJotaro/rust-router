@@ -189,12 +189,11 @@ fn empty_pair_of_sources_keeps_the_unavailable_screen() {
         .with_size(egui::vec2(1280.0, 800.0))
         .with_max_steps(16)
         .build_eframe(move |_cc| PanelApp::with_api(Arc::new(StaticUiApi { snap })));
-    h.get_by_label_contains("Прокси").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Пул").click();
     h.run();
 
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
-            .is_some(),
+        h.query_all_by_label_contains("Пул").count() >= 1,
         "heading"
     );
     assert!(

@@ -168,17 +168,20 @@ pub fn apply_with(ctx: &Context, p: Palette) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.stroke);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
 
-    visuals.widgets.inactive.bg_fill = p.panel_alt;
+    // Scroll handles use `inactive.bg_fill`; panel_alt (#24252b) on the
+    // graphite canvas was a 1.2:1 ghost. The neutral raised greys keep the
+    // bar visible without turning it into a white pillar.
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x3a, 0x3b, 0x44);
     visuals.widgets.inactive.weak_bg_fill = p.panel_alt;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.stroke);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
 
-    visuals.widgets.hovered.bg_fill = p.raised;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x4a, 0x4b, 0x55);
     visuals.widgets.hovered.weak_bg_fill = p.raised;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.7));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
 
-    visuals.widgets.active.bg_fill = p.raised;
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x56, 0x57, 0x62);
     visuals.widgets.active.weak_bg_fill = p.raised;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
@@ -194,6 +197,16 @@ pub fn apply_with(ctx: &Context, p: Palette) {
         style.spacing.button_padding = eframe::egui::vec2(10.0, 5.0);
         style.spacing.menu_margin = eframe::egui::Margin::same(6);
         style.spacing.indent = 16.0;
+        // The default floating bar is invisible at rest, which made every
+        // clipped table look like a dead end. Solid bars make the page
+        // affordance explicit; the pages reserve the same 24 px for them.
+        style.spacing.scroll = eframe::egui::style::ScrollStyle::solid();
+        style.spacing.scroll.bar_width = 6.0;
+        style.spacing.scroll.bar_inner_margin = 2.0;
+        // `foreground_color` paints the handle with the text colour, which on
+        // this palette is near-white: a bright pillar over the graphite. Use
+        // the widget fill instead (panel_alt -> raised on hover).
+        style.spacing.scroll.foreground_color = false;
 
         style.text_styles.insert(
             TextStyle::Heading,

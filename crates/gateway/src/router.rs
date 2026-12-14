@@ -925,6 +925,8 @@ struct KeyRuntime {
 #[derive(Clone, Debug)]
 pub struct ProviderSnapshot {
     pub name: String,
+    /// Routing tier (`free`, `cheap`, …) shown under the provider name.
+    pub tier: String,
     pub base_url: String,
     pub models: Vec<String>,
     pub requests: u64,
@@ -1900,6 +1902,7 @@ impl Router {
                     .unwrap_or_default();
                 ProviderSnapshot {
                     name: p.name.clone(),
+                    tier: p.tier.clone(),
                     base_url: p.base_url.clone(),
                     models: p.models.clone(),
                     requests: runtime
@@ -2872,8 +2875,16 @@ impl Router {
                                 let refusal = classified.as_ref().map(|verdict| verdict.refusal);
                                 let short_window =
                                     matches!(refusal, Some(rr_gate::Refusal::ShortWindow));
-                                let shape_gate =
-                                    matches!(refusal, Some(rr_gate::Refusal::ShapeGate));
+                                // A 403 shape verdict is a verdict on the body
+                                // and must not be replayed. A 400 from the free
+                                // gate is not: it is per lane (measured
+                                // 2026-12-14, the same 1.5 MB body answered 200
+                                // on the next lane), so walk on instead of
+                                // returning it as a request error.
+                                let shape_gate = matches!(
+                                    refusal,
+                                    Some(rr_gate::Refusal::ShapeGate)
+                                ) && status != 400;
                                 let short_wait = classified
                                     .as_ref()
                                     .and_then(|verdict| verdict.retry_after_s)
@@ -3023,7 +3034,13 @@ impl Router {
                                     self.record_lockout_failure(&plan_model, last_err.as_ref());
                                     return Err(last_err.unwrap());
                                 }
-                                let retryable = matches!(status, 401 | 408 | 425 | 429 | 500..=599);
+                                // 400 is per lane on the free gate (measured
+                                // 2026-12-14: the same 1.5 MB body answered 200
+                                // 6 of 10 times and 400 "Model is unavailable"
+                                // on the rest), so walk on instead of returning
+                                // it to the client.
+                                let retryable =
+                                    matches!(status, 400 | 401 | 408 | 425 | 429 | 500..=599);
                                 if !retryable {
                                     break;
                                 }

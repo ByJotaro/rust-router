@@ -67,6 +67,10 @@ pub struct PanelSnapshot {
     pub egress: Vec<EgressEventView>,
     /// Durable usage totals: 90 days + today.
     pub usage: UsageSnapshot,
+    /// Durable daily rows (oldest first) for the home chart and heatmap.
+    pub usage_days: Vec<UsageDayView>,
+    /// Top models over the same 90-day window for the home section.
+    pub usage_models: Vec<UsageModelView>,
     /// Manual-bypass identity/sweep state in the panel's wire shape.
     pub bypass: serde_json::Value,
     /// Cached on-demand healthcheck rows; empty until a `healthcheck` action
@@ -150,6 +154,8 @@ pub enum ProviderState {
 pub struct ProviderView {
     pub name: String,
     pub kind: String,
+    /// Routing tier (`free`, `cheap`, …) shown under the provider name.
+    pub tier: String,
     pub base_url: String,
     pub state: ProviderState,
     pub egress: String,
@@ -371,6 +377,73 @@ pub struct DailyUsagePoint {
 }
 
 /// Go `DailyUsageView` wire shape for the `daily_usage` action.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageDayView {
+    pub day: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+impl UsageDayView {
+    fn from_row(row: &rr_store::UsageDayRow) -> Self {
+        Self {
+            day: row.day.clone(),
+            requests: row.requests,
+            errors: row.errors,
+            prompt: row.prompt_tokens,
+            completion: row.completion_tokens,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            reasoning: row.reasoning,
+            cost_cents: row.cost_cents,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageModelView {
+    pub model: String,
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    /// The panel's wire name for `UsageModelRow::total_tokens`.
+    pub total: i64,
+    pub last_used: String,
+    pub cost_cents: i64,
+}
+
+impl UsageModelView {
+    fn from_row(row: rr_store::UsageModelRow) -> Self {
+        Self {
+            model: row.model,
+            provider: row.provider,
+            requests: row.requests,
+            errors: row.errors,
+            prompt: row.prompt_tokens,
+            completion: row.completion_tokens,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            reasoning: row.reasoning,
+            total: row.total_tokens,
+            last_used: row.last_used,
+            cost_cents: row.cost_cents,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailyUsageView {
@@ -2694,6 +2767,28 @@ impl Gateway {
                 usage.today = UsageTotals::from_day(today);
             }
         }
+        // The panel's home screen draws its chart, heatmap and top-model
+        // sparks from these two blocks. Without them a live panel falls back
+        // to "no daily data" even when the ledger has a full rollup.
+        let usage_days: Vec<UsageDayView> = self
+            .store
+            .as_ref()
+            .map(|store| {
+                store
+                    .usage_days(90)
+                    .iter()
+                    .map(UsageDayView::from_row)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let usage_models: Vec<UsageModelView> = self
+            .store
+            .as_ref()
+            .and_then(|store| store.usage_by_model(90).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(UsageModelView::from_row)
+            .collect();
         let (health, health_checked_at_ms) = self.cached_health_rows();
         let providers = self
             .router
@@ -2811,6 +2906,7 @@ impl Gateway {
                 ProviderView {
                     name: p.name,
                     kind: "openai".into(),
+                    tier: p.tier.clone(),
                     base_url: p.base_url,
                     state,
                     egress: egress.into(),
@@ -2959,6 +3055,8 @@ impl Gateway {
             series,
             egress,
             usage,
+            usage_days,
+            usage_models,
             bypass: self.bypass_ui_state(),
             health,
             health_checked_at_ms,
@@ -5224,6 +5322,12 @@ mod tests {
         assert!(snapshot.usage.available);
         assert_eq!(snapshot.usage.totals_90d.requests, 2);
         assert_eq!(snapshot.usage.today.requests, 2);
+        assert_eq!(snapshot.usage_days.len(), 1);
+        assert_eq!(snapshot.usage_days[0].requests, 2);
+        assert_eq!(snapshot.usage_days[0].prompt, 10);
+        assert_eq!(snapshot.usage_models.len(), 1);
+        assert_eq!(snapshot.usage_models[0].model, "m1");
+        assert_eq!(snapshot.usage_models[0].total, 15);
         assert_eq!(snapshot.egress.len(), 1);
         assert_eq!(snapshot.egress[0].proxy, "http://127.0.0.1:8118");
         let request = &snapshot.requests[0];

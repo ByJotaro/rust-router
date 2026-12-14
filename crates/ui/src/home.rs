@@ -11,6 +11,8 @@ use eframe::egui::{
 };
 use egui::text::LayoutJob;
 
+use crate::api::ApiMode;
+use crate::app::headline;
 use crate::i18n::{Lang, tr};
 use crate::model::{UsageDay, UsageModel, compact_int, money};
 use crate::theme::{Palette, bold_sans, italic_font, semibold};
@@ -46,8 +48,22 @@ pub fn draw(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) -> bool {
     // 2.4 s halo and keeps the idle panel far below a browser compositor.
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(80));
-    paint_shell_background(ui, p);
-    header(ui, p, v);
+    headline(
+        ui,
+        p,
+        tr(v.lang, "Сводка", "Summary"),
+        &format!(
+            "{} · {}",
+            tr(v.lang, "за 30 дней", "last 30 days"),
+            tr(
+                v.lang,
+                "снимок состояния роутера и пула",
+                "router and pool state at a glance"
+            )
+        ),
+        if v.live { ApiMode::Live } else { ApiMode::Mock },
+        v.lang,
+    );
     // Screenshot evidence must show the settled layout, not frame 6 of the
     // entry animation; the live app keeps both transitions.
     let still = std::env::var_os("RR_PANEL_SHOT").is_some();
@@ -75,40 +91,47 @@ pub fn draw(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) -> bool {
     ui.add_space((1.0 - enter) * 6.0);
 
     let mut open_usage = false;
-    ScrollArea::vertical()
-        .id_salt("home-scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            Frame::new()
-                .inner_margin(Margin {
-                    left: 20,
-                    right: 19,
-                    top: 7,
-                    bottom: 14,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if !has_data {
-                        ui.label(
-                            RichText::new(tr(
-                                v.lang,
-                                "нет дневных данных — они появятся после первого запроса",
-                                "no daily data yet — it appears after the first request",
-                            ))
-                            .size(11.0)
-                            .color(p.faint),
-                        );
-                        return;
-                    }
-                    kpis(ui, p, v);
-                    ui.add_space(6.0);
-                    chart(ui, p, v, chart_progress);
-                    ui.add_space(34.0);
-                    bottom(ui, p, v, &mut open_usage);
-                });
-        });
+    ui.set_width(ui.available_width());
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if !has_data {
+        ui.label(
+            RichText::new(tr(
+                v.lang,
+                "нет дневных данных — они появятся после первого запроса",
+                "no daily data yet — it appears after the first request",
+            ))
+            .size(11.0)
+            .color(p.faint),
+        );
+        return false;
+    }
+    kpis(ui, p, v);
+    ui.add_space(6.0);
+    chart(ui, p, v, chart_progress);
+    ui.add_space(34.0);
+    bottom(ui, p, v, &mut open_usage);
     open_usage
+}
+
+fn nice_axis_max(value: f64) -> f64 {
+    if !value.is_finite() || value <= 1.0 {
+        return 1.0;
+    }
+    let raw = value * 0.5;
+    let base = 10f64.powf(raw.log10().floor());
+    let n = raw / base;
+    let step = if n <= 1.0 {
+        1.0
+    } else if n <= 2.0 {
+        2.0
+    } else if n <= 2.5 {
+        2.5
+    } else if n <= 5.0 {
+        5.0
+    } else {
+        10.0
+    } * base;
+    (value / step).ceil() * step
 }
 
 fn paint_shell_background(ui: &Ui, p: &Palette) {
@@ -195,7 +218,7 @@ fn header(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
     let meta = if v.live {
         format!("{} · {}", shorten(&v.endpoint, 42), v.version)
     } else {
-        "…".to_owned()
+        String::new()
     };
     painter.text(
         Pos2::new(rect.left() + 269.0, rect.top() + 22.6),
@@ -208,18 +231,17 @@ fn header(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
         Pos2::new(rect.right() - 20.0 - 80.5, rect.top() + 17.6),
         Vec2::new(80.5, 24.0),
     );
-    draw_live_pill(ui, live, p, if v.live { "LIVE" } else { "MOCK" });
-    let db = Rect::from_min_size(
-        Pos2::new(live.left() - 8.0 - 26.0, live.top()),
-        Vec2::new(26.0, 24.0),
-    );
-    painter.rect_filled(db, CornerRadius::same(20), p.accent);
-    painter.text(
-        db.center(),
-        egui::Align2::CENTER_CENTER,
-        tr(v.lang, "БД", "DB"),
-        FontId::monospace(11.0),
-        Color32::WHITE,
+    draw_live_pill(
+        ui,
+        live,
+        p,
+        if v.live {
+            "LIVE"
+        } else if v.lang == crate::i18n::Lang::Ru {
+            "ДЕМО"
+        } else {
+            "MOCK"
+        },
     );
     painter.hline(
         egui::Rangef::new(rect.left(), rect.right()),
@@ -273,7 +295,13 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
         )
         .to_owned()
     } else {
-        format!("{} open · {} down", v.open_breakers, v.providers_down)
+        format!(
+            "{} {} · {} {}",
+            v.open_breakers,
+            tr(v.lang, "брейк", "breakers"),
+            v.providers_down,
+            tr(v.lang, "выкл", "off")
+        )
     };
     let requests_sub = format!(
         "30 дн: {} · {}",
@@ -281,11 +309,12 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
         money(v.spend_cents)
     );
     let tokens_sub = format!(
-        "in {} · out {}",
+        "{} {} · {} {}",
+        tr(v.lang, "вход", "in"),
         compact_int(v.tokens_in_30.max(0) as u64),
+        tr(v.lang, "выход", "out"),
         compact_int(v.tokens_out_30.max(0) as u64)
     );
-    let errors_sub = tr(v.lang, "брейкеры и журнал", "breakers and journal");
     let cards = [
         (
             tr(v.lang, "Провайдеры живы", "Providers healthy"),
@@ -303,13 +332,17 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
             tokens_sub,
         ),
         (
-            tr(v.lang, "Паузы / ошибки", "Breakers / errors"),
-            format!("{} / {}", v.open_breakers, v.error_logs),
-            errors_sub.to_owned(),
+            tr(v.lang, "Паузы", "Breakers"),
+            v.open_breakers.to_string(),
+            format!(
+                "{} {}",
+                v.error_logs,
+                tr(v.lang, "ошибок в журнале", "errors in the journal")
+            ),
         ),
     ];
     let (row_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 87.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 102.0), Sense::hover());
     let mut row = ui.new_child(
         UiBuilder::new()
             .max_rect(row_rect)
@@ -322,12 +355,12 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
 }
 
 fn kpi_card(ui: &mut Ui, p: &Palette, width: f32, label: &str, value: &str, sub: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 87.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 102.0), Sense::hover());
     let painter = ui.painter();
     paint_gradient_card(painter, rect, p.panel_alt, p.panel, 10.0, p.stroke);
     let inner = Rect::from_min_max(
-        rect.min + Vec2::new(14.0, 11.0),
-        rect.max - Vec2::new(12.0, 4.0),
+        rect.min + Vec2::new(14.0, 12.0),
+        rect.max - Vec2::new(12.0, 7.0),
     );
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -338,12 +371,12 @@ fn kpi_card(ui: &mut Ui, p: &Palette, width: f32, label: &str, value: &str, sub:
     child.spacing_mut().item_spacing.y = 1.0;
     child.add(Label::new(spaced_job(
         &label.to_uppercase(),
-        10.5,
+        10.0,
         p.dim,
         1.5,
     )));
     child.add_space(2.0);
-    child.label(RichText::new(value).font(bold_sans(27.0)).color(p.text));
+    child.label(RichText::new(value).font(FontId::monospace(28.0)).color(p.text));
     if !sub.is_empty() {
         child.add_space(0.0);
         child.label(
@@ -521,7 +554,7 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
     });
     ui.add_space(14.0);
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 264.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 250.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(12), p.canvas);
     painter.rect_stroke(
@@ -544,16 +577,20 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
         .iter()
         .map(|day| day.prompt.saturating_add(day.completion).max(0) as f64)
         .collect();
-    let max = values
+    let raw_max = values
         .iter()
         .fold(0.0_f64, |acc, value| acc.max(*value))
         .max(1.0);
+    // A quarter/third split of an arbitrary maximum produced ticks such as
+    // 546.2k and made a 1.6M peak look like a full-scale 1.6M ceiling. Round
+    // the ceiling to a 1/2/2.5/5 × 10^n step and label 0 / half / max only.
+    let max = nice_axis_max(raw_max);
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + 46.0, rect.top() + 46.0),
-        Pos2::new(rect.right() - 8.0, rect.top() + 246.0),
+        Pos2::new(rect.right() - 8.0, rect.top() + 220.0),
     );
-    for tick in 0..=3 {
-        let frac = tick as f32 / 3.0;
+    for tick in 0..=2 {
+        let frac = tick as f32 / 2.0;
         let y = plot.bottom() - plot.height() * frac;
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
@@ -782,8 +819,24 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_secs() / 86_400) as i64)
         .unwrap_or(last_data_idx);
-    let last_idx = today_idx.max(last_data_idx);
-    let start_idx = last_idx - 364;
+    // Live follows the wall clock so today's empty cells stay visible. Demo
+    // data ends on a fixed day; anchoring to today would show two stale weeks
+    // and cut the 30-day rate roughly in half.
+    let last_idx = if v.live {
+        today_idx.max(last_data_idx)
+    } else {
+        last_data_idx
+    };
+    // Start at the first day of the month eleven months back: that keeps the
+    // strip a true 12-month calendar (дек…ноя, not a partial first month whose
+    // label is suppressed next to the following month).
+    let (last_year, last_month, _) = civil_from_days(last_idx);
+    let first_month_index = last_year as i64 * 12 + (last_month as i64 - 1) - 11;
+    let start_idx = days_from_civil(
+        first_month_index.div_euclid(12) as i32,
+        first_month_index.rem_euclid(12) as u32 + 1,
+        1,
+    );
     let mut by_day: HashMap<&str, &UsageDay> = HashMap::new();
     for day in v.days {
         if let Some(index) = parse_iso_day(&day.day) {
@@ -823,7 +876,8 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
     }
     let max_tokens = max_tokens.max(1);
     let per_day = requests_30 / 30;
-    let active_pct = (active_year * 100 / 365).clamp(0, 100);
+    let span_days = (last_idx - start_idx + 1).max(1);
+    let active_pct = (active_year * 100 / span_days).clamp(0, 100);
     let peak_date = iso_day(peak_idx);
 
     if section_head(
@@ -880,13 +934,16 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
     ui.add_space(2.0);
 
     let pad = weekday_mon0(start_idx);
-    let total_weeks = (pad + 365).div_ceil(7) as i64;
-    let step = 18.0;
-    let cell = 13.0;
+    let total_weeks = (pad as i64 + span_days + 6) / 7;
     let available = ui.available_width().max(100.0);
-    let max_cols = (((available + 3.0) / step).floor() as i64).max(1);
-    let start_col = (total_weeks - max_cols).max(0);
-    let first_visible_day = start_idx + start_col * 7 - pad as i64;
+    // Show the full year instead of clipping the oldest months to whatever
+    // fits at the old 18 px step: 365 days must agree with the "12 MONTHS"
+    // caption above the strip.
+    let step = (available / total_weeks as f32).clamp(8.0, 18.0);
+    let cell = (step - 3.0).clamp(6.0, 13.0);
+    let max_cols = total_weeks.max(1);
+    let start_col = 0;
+    let first_visible_day = start_idx - pad as i64;
     let (area, _) = ui.allocate_exact_size(
         Vec2::new(available, 16.0 + 7.0 * step - 3.0),
         Sense::hover(),
@@ -895,7 +952,6 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
     let painter = ui.painter_at(area);
     let mut last_label_x = f32::NEG_INFINITY;
     let (mut year, mut month, _) = civil_from_days(start_idx);
-    let (last_year, last_month, _) = civil_from_days(last_idx);
     let (first_vis_year, first_vis_month, _) = civil_from_days(first_visible_day.max(start_idx));
     loop {
         let month_start = days_from_civil(year, month, 1);
@@ -953,12 +1009,7 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
             (((tokens as f32 / max_tokens as f32) * 5.0).ceil() as u8).clamp(1, 5)
         };
         if level == 0 {
-            painter.rect_stroke(
-                cell_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.0, p.stroke.gamma_multiply(0.38)),
-                StrokeKind::Inside,
-            );
+            painter.rect_filled(cell_rect, CornerRadius::same(2), p.cell0);
         } else {
             painter.rect_filled(
                 cell_rect,
@@ -1088,7 +1139,7 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         ui,
         p,
         tr(v.lang, "ТОП-3 МОДЕЛИ", "TOP-3 MODELS"),
-        tr(v.lang, "90 ДН · КЛИК — ФИЛЬТР", "90D · CLICK — FILTER"),
+        tr(v.lang, "90 ДН · КЛИК - ИСПОЛЬЗОВАНИЕ", "90D · CLICK - USAGE"),
         &format!("{} →", tr(v.lang, "все", "all")),
     ) {
         *open_usage = true;
@@ -1107,11 +1158,13 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         );
         return;
     }
-    let series = [
-        [4.0, 7.0, 5.0, 9.0, 8.0, 12.0, 15.0],
-        [12.0, 10.0, 11.0, 8.0, 9.0, 7.0, 8.0],
-        [6.0, 8.0, 7.0, 10.0, 9.0, 11.0, 10.0],
-    ];
+    let top_total = ranked
+        .iter()
+        .take(3)
+        .map(|row| row.total.max(0))
+        .max()
+        .unwrap_or(1)
+        .max(1);
     for (index, row) in ranked.into_iter().take(3).enumerate() {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 69.0), Sense::click());
@@ -1119,14 +1172,16 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         if response.hovered() {
             painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(p.panel_alt, 0.32));
         }
-        draw_spark(
-            &painter,
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 8.0, rect.top() + 41.0),
-                Pos2::new(rect.right() - 8.0, rect.bottom() - 2.0),
-            ),
-            &series[index],
-            p.accent,
+        let share = (row.total.max(0) as f32 / top_total as f32).clamp(0.0, 1.0);
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, rect.top() + 52.0),
+            Pos2::new(rect.right() - 8.0, rect.top() + 56.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), p.bg);
+        painter.rect_filled(
+            Rect::from_min_size(bar.min, Vec2::new(bar.width() * share, bar.height())),
+            CornerRadius::same(2),
+            p.accent.gamma_multiply(0.72),
         );
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -1160,14 +1215,16 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
             ui.label(
                 RichText::new(shorten(
                     &format!(
-                        "{} · {} req · {} err",
+                        "{} · {} {} · {} {}",
                         if row.provider.is_empty() {
                             "—"
                         } else {
                             row.provider.as_str()
                         },
-                        row.requests.max(0),
-                        row.errors.max(0)
+                        compact_int(row.requests.max(0) as u64),
+                        tr(v.lang, "запр", "req"),
+                        compact_int(row.errors.max(0) as u64),
+                        tr(v.lang, "ош", "err")
                     ),
                     46,
                 ))
@@ -1183,42 +1240,6 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
     }
 }
 
-fn draw_spark(painter: &egui::Painter, rect: Rect, values: &[f32], color: Color32) {
-    if values.len() < 2 || rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let max = values.iter().copied().fold(0.0_f32, f32::max).max(1.0);
-    let min = values.iter().copied().fold(max, f32::min);
-    let span = (max - min).max(1e-3);
-    let points: Vec<Pos2> = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let x = rect.left() + rect.width() * index as f32 / (values.len() - 1) as f32;
-            let y = rect.bottom() - (value - min) / span * (rect.height() - 4.0) - 2.0;
-            Pos2::new(x, y)
-        })
-        .collect();
-    let smooth = catmull(&points, 6);
-    if smooth.len() < 2 {
-        return;
-    }
-    let mut mesh = egui::Mesh::default();
-    for point in &smooth {
-        mesh.colored_vertex(*point, with_alpha(color, 0.12));
-        mesh.colored_vertex(Pos2::new(point.x, rect.bottom()), with_alpha(color, 0.01));
-    }
-    for index in 0..smooth.len().saturating_sub(1) {
-        let base = (index * 2) as u32;
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base + 1, base + 3, base + 2);
-    }
-    painter.add(egui::Shape::mesh(mesh));
-    painter.add(egui::Shape::line(smooth.clone(), Stroke::new(1.5, color)));
-    if let Some(last) = smooth.last() {
-        painter.circle_filled(*last, 2.4, color);
-    }
-}
 
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = y as i64;
@@ -1280,34 +1301,3 @@ fn month_short(lang: Lang, month: u32) -> &'static str {
     }
 }
 
-fn catmull(points: &[Pos2], samples: usize) -> Vec<Pos2> {
-    if points.len() < 2 {
-        return points.to_vec();
-    }
-    let mut out = Vec::with_capacity(points.len() * samples);
-    for i in 0..points.len() - 1 {
-        let p0 = points[i.saturating_sub(1)];
-        let p1 = points[i];
-        let p2 = points[i + 1];
-        let p3 = points[(i + 2).min(points.len() - 1)];
-        for step in 0..samples {
-            let t = step as f32 / samples as f32;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            out.push(Pos2::new(
-                0.5 * ((2.0 * p1.x)
-                    + (-p0.x + p2.x) * t
-                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3),
-                0.5 * ((2.0 * p1.y)
-                    + (-p0.y + p2.y) * t
-                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3),
-            ));
-        }
-    }
-    if let Some(last) = points.last() {
-        out.push(*last);
-    }
-    out
-}

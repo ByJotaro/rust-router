@@ -15,6 +15,9 @@ pub struct BypassUi {
     pub all_params: bool,
     pub apply_id: String,
     pub notice: Option<String>,
+    /// The manual sweep is an emergency tool, not the page's primary content.
+    /// Keep it collapsed so the pool KPIs and tables are visible on arrival.
+    pub open: bool,
     /// Last gateway error for a Bypass action. Rendered in the panel card so a
     /// refused sweep or apply is visible next to the controls, not only in the
     /// window-wide status strip.

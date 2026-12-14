@@ -270,12 +270,13 @@ pub fn run(app: &mut PanelApp) -> Report {
         }
         Err(err) => report.fail("provider_add", err),
     }
-    app.set_screen(rr_ui::app::Screen::Home);
-    let (shapes, home) = render_text(app);
+    // The provider list is its own screen; Home only carries the KPI summary.
+    app.set_screen(rr_ui::app::Screen::Providers);
+    let (shapes, providers_text) = render_text(app);
     report.check(
         "provider_add_render",
-        shapes > 0 && contains(&home, "accept-panel"),
-        "Home renders the new provider row",
+        shapes > 0 && contains(&providers_text, "accept-panel"),
+        "Providers renders the new provider card",
     );
 
     // 2. Provider detail: reasoning, sync, enable toggles, preservation.
@@ -662,7 +663,7 @@ pub fn run(app: &mut PanelApp) -> Report {
     }
 
     // 5. Config: load, edit (valid comment), save, and keep an error visible.
-    match act(
+    let config_loaded = match act(
         app,
         Step {
             action: UiAction::ConfigGet,
@@ -670,9 +671,15 @@ pub fn run(app: &mut PanelApp) -> Report {
         },
         "config load",
     ) {
-        Ok((_, message)) => report.pass("config_load", message),
-        Err(err) => report.fail("config_load", err),
-    }
+        Ok((_, message)) => {
+            report.pass("config_load", message);
+            true
+        }
+        Err(err) => {
+            report.fail("config_load", err);
+            false
+        }
+    };
     let loaded = app
         .last_result()
         .and_then(|(_, result)| result.data.as_ref())
@@ -681,16 +688,22 @@ pub fn run(app: &mut PanelApp) -> Report {
         .unwrap_or_default()
         .to_owned();
     let edited = format!("{loaded}\n# panel acceptance edit\n");
-    match act(
-        app,
-        Step {
-            action: UiAction::SaveConfig { config: edited },
-            allow_refusal: false,
-        },
-        "config save",
-    ) {
-        Ok((_, message)) => report.pass("config_save", message),
-        Err(err) => report.fail("config_save", err),
+    if config_loaded {
+        match act(
+            app,
+            Step {
+                action: UiAction::SaveConfig { config: edited },
+                allow_refusal: false,
+            },
+            "config save",
+        ) {
+            Ok((_, message)) => report.pass("config_save", message),
+            Err(err) => report.fail("config_save", err),
+        }
+    } else {
+        // Never write a fallback edit after a failed load: the loaded text is
+        // empty, and saving it would replace the config root with null.
+        report.fail("config_save", "skipped: config load failed");
     }
     match act(
         app,
@@ -997,8 +1010,8 @@ pub fn run(app: &mut PanelApp) -> Report {
         "Логи wrouter",
         "Активность",
         "Соединения",
-        "Egress",
-        "Через шлюз",
+        "Пул",
+        "Шлюз",
     ];
     let network_controls_en = [
         "Swap IP",
@@ -1006,23 +1019,27 @@ pub fn run(app: &mut PanelApp) -> Report {
         "wrouter logs",
         "Activity",
         "Connections",
-        "Egress",
-        "Via gateway",
+        "Pool",
+        "Gateway",
     ];
-    let all_controls = network_controls
+    let missing: Vec<&str> = network_controls
         .iter()
         .zip(network_controls_en.iter())
-        .all(|(ru, en)| contains(&network_text, ru) || contains(&network_text, en));
+        .filter(|(ru, en)| !(contains(&network_text, ru) || contains(&network_text, en)))
+        .map(|(_, en)| *en)
+        .collect();
+    let all_controls = missing.is_empty();
     report.check(
         "network_render",
         shapes > 0 && pool_ready && all_controls,
         format!(
-            "pool lanes={} latency={}ms; swap/deep-scan/logs/activity/connections controls present",
+            "pool lanes={} latency={}ms; missing controls: {:?}",
             app.pool_snapshot()
                 .and_then(|snapshot| snapshot.pool.as_ref())
                 .map(|pool| pool.backends.len())
                 .unwrap_or(0),
-            lane_latency
+            lane_latency,
+            missing
         ),
     );
     for (label, action) in [

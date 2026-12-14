@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use rr_ui::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Label, Layout, Margin,
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
     RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
 use rr_ui::model::{PoolAccount, PoolBackend, PoolEndpoint, PoolSnapshot};
@@ -25,14 +25,16 @@ const CORNER: u8 = 7;
 /// panel, but not its red clone. Red is reserved for failures here.
 pub fn warp_palette() -> Palette {
     let mut p = PALETTE;
-    p.bg = Color32::from_rgb(0x12, 0x13, 0x16);
-    p.paper = Color32::from_rgb(0x16, 0x18, 0x1c);
-    p.canvas = Color32::from_rgb(0x10, 0x11, 0x14);
-    p.panel = Color32::from_rgb(0x19, 0x1b, 0x1f);
-    p.panel_alt = Color32::from_rgb(0x1f, 0x22, 0x27);
-    p.raised = Color32::from_rgb(0x26, 0x2a, 0x31);
-    p.stroke = Color32::from_rgb(0x2b, 0x30, 0x37);
-    p.cell0 = Color32::from_rgb(0x22, 0x25, 0x2a);
+    // Same graphite base as the gateway panel: the two products must read as
+    // one instrument family. Only the accent stays cold/steel on this side.
+    p.bg = Color32::from_rgb(0x17, 0x18, 0x1c);
+    p.paper = Color32::from_rgb(0x1b, 0x1c, 0x21);
+    p.canvas = Color32::from_rgb(0x14, 0x15, 0x19);
+    p.panel = Color32::from_rgb(0x1e, 0x1f, 0x24);
+    p.panel_alt = Color32::from_rgb(0x24, 0x25, 0x2b);
+    p.raised = Color32::from_rgb(0x2c, 0x2d, 0x34);
+    p.stroke = Color32::from_rgb(0x35, 0x36, 0x3d);
+    p.cell0 = Color32::from_rgb(0x25, 0x26, 0x2c);
     p.heat = [
         Color32::from_rgb(0x14, 0x2a, 0x31),
         Color32::from_rgb(0x1a, 0x3a, 0x44),
@@ -241,7 +243,7 @@ impl WarpApp {
     fn act(&mut self, action: PoolAction) {
         let Some(session) = &self.session else {
             self.notice = Some(Notice {
-                text: format!("{}: demo mode", action.name()),
+                text: format!("{}: демо-режим", action.name()),
                 error: false,
                 at: Instant::now(),
             });
@@ -446,13 +448,80 @@ impl WarpApp {
                     }
                     ui.add_space(1.0);
                 }
-                ui.add_space(16.0);
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("СОСТОЯНИЕ ПУЛА")
+                        .size(8.0)
+                        .monospace()
+                        .color(p.accent),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} / {}", self.up(), self.total()))
+                            .size(18.0)
+                            .monospace()
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("линий")
+                            .size(8.5)
+                            .monospace()
+                            .color(p.faint),
+                    );
+                });
+                let (meter, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 4.0),
+                    Sense::hover(),
+                );
+                ui.painter().rect_filled(meter, 2.0, p.stroke);
+                let total = self.total().max(1);
+                let alive = self.up().min(total);
+                if alive > 0 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            meter.min,
+                            Vec2::new(meter.width() * alive as f32 / total as f32, 4.0),
+                        ),
+                        2.0,
+                        p.accent,
+                    );
+                }
+                ui.add_space(4.0);
+                let status = self.status().cloned();
+                ui.label(
+                    RichText::new(format!(
+                        "{} /64 · {} ms",
+                        self.unique_prefixes(),
+                        status
+                            .as_ref()
+                            .map(|s| s.latency_ms.to_string())
+                            .unwrap_or_else(|| "—".to_owned())
+                    ))
+                    .size(8.5)
+                    .monospace()
+                    .color(p.faint),
+                );
+                ui.add_space(4.0);
+                if let Some(status) = status.as_ref() {
+                    ui.label(
+                        RichText::new(format!(
+                            "ротация {} · {} с",
+                            rotation_text(&status.pool_rotation),
+                            status.rotate_interval_s
+                        ))
+                        .size(8.5)
+                        .monospace()
+                        .color(p.faint),
+                    );
+                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
                             "v0.1.0 · {}",
-                            if self.demo { "demo" } else { "live" }
+                            if self.demo { "демо" } else { "живой" }
                         ))
                         .size(9.0)
                         .monospace()
@@ -473,7 +542,7 @@ impl WarpApp {
                         ui.label(
                             RichText::new(format!(
                                 "{} {} / {}",
-                                self.conn.label(),
+                                conn_label(self.conn),
                                 self.up(),
                                 self.total()
                             ))
@@ -534,7 +603,7 @@ impl WarpApp {
                             .color(p.accent),
                     );
                     ui.label(
-                        RichText::new(format!("· {}", dash(&status.mode)))
+                        RichText::new(format!("· {}", mode_text(&status.mode)))
                             .size(8.5)
                             .monospace()
                             .color(p.faint),
@@ -573,7 +642,15 @@ impl WarpApp {
                     .status()
                     .map(|status| status.mode.as_str())
                     .unwrap_or("proxy");
-                pill(ui, &mode.to_uppercase(), p.info);
+                pill(
+                    ui,
+                    if mode.eq_ignore_ascii_case("vpn") {
+                        "VPN"
+                    } else {
+                        "ПРОКСИ"
+                    },
+                    p.info,
+                );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
@@ -613,14 +690,14 @@ impl WarpApp {
     fn conn_badge(&self) -> (&'static str, Color32) {
         let p = warp_palette();
         if self.demo {
-            return ("DEMO", p.warn);
+            return ("ДЕМО", p.warn);
         }
         match self.conn {
-            PoolConnectionState::Connected => ("LIVE", p.ok),
-            PoolConnectionState::Partial => ("PARTIAL", p.warn),
-            PoolConnectionState::Connecting => ("SYNC", p.info),
-            PoolConnectionState::Unavailable => ("DOWN", p.err),
-            PoolConnectionState::Stopped => ("STOPPED", p.faint),
+            PoolConnectionState::Connected => ("ЖИВОЙ", p.ok),
+            PoolConnectionState::Partial => ("ЧАСТИЧНО", p.warn),
+            PoolConnectionState::Connecting => ("СИНХ", p.info),
+            PoolConnectionState::Unavailable => ("НЕТ", p.err),
+            PoolConnectionState::Stopped => ("СТОП", p.faint),
         }
     }
 
@@ -645,11 +722,11 @@ impl WarpApp {
             let width = ui.available_width();
             let left_w = ((width - 22.0) * 0.58).max(320.0);
             ui.allocate_ui_with_layout(
-                Vec2::new(width, 272.0),
+                Vec2::new(width, 288.0),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 272.0),
+                        Vec2::new(left_w, 288.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             section_row(
@@ -674,44 +751,47 @@ impl WarpApp {
                     );
                     let sep_x = ui.cursor().left() + 6.0;
                     ui.add_space(12.0);
+                    let right_w = ui.available_width();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 272.0),
+                        Vec2::new(right_w, 288.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             section_row(ui, p, "ТЕКУЩИЙ ВЫХОД", "активный WARP");
                             let status = self.status().cloned().unwrap_or_default();
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(truncate(&status.public_ip, 30))
-                                    .size(12.0)
-                                    .monospace()
-                                    .color(p.text),
-                            );
-                            ui.add_space(1.0);
                             ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(truncate(&status.public_ip, 30))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.text),
+                                );
+                                ui.add_space(6.0);
                                 dot(ui, if status.warp_on { p.ok } else { p.warn }, 2.8);
                                 ui.label(
                                     RichText::new(if status.warp_on {
                                         "WARP активен"
                                     } else {
-                                        "WARP idle"
+                                        "WARP неактивен"
                                     })
-                                    .size(9.5)
+                                    .size(9.2)
                                     .monospace()
                                     .color(if status.warp_on { p.ok } else { p.warn }),
                                 );
                             });
-                            ui.add_space(9.0);
+                            ui.add_space(8.0);
+                            let gap = 14.0;
+                            let col_w = ((ui.available_width() - gap) * 0.5).max(160.0);
                             ui.horizontal_top(|ui| {
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(224.0, 178.0),
+                                    Vec2::new(col_w, 100.0),
                                     Layout::top_down(Align::Min),
                                     |ui| {
-                                        kv(ui, p, "COLO", dash(&status.colo));
-                                        kv(ui, p, "Сервер", dash(&status.server));
-                                        kv(ui, p, "SOCKS", dash(&status.socks_addr));
-                                        kv(ui, p, "HTTP", dash(&status.http_addr));
-                                        kv(
+                                        kvw(ui, p, "COLO", dash(&status.colo), 62.0);
+                                        kvw(ui, p, "Сервер", dash(&status.server), 62.0);
+                                        kvw(ui, p, "SOCKS", dash(&status.socks_addr), 62.0);
+                                        kvw(ui, p, "HTTP", dash(&status.http_addr), 62.0);
+                                        kvw(
                                             ui,
                                             p,
                                             "Задержка",
@@ -720,31 +800,122 @@ impl WarpApp {
                                             } else {
                                                 "—".to_owned()
                                             },
+                                            62.0,
                                         );
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            if text_button(ui, p, "↻ Ротация") {
-                                                self.act(PoolAction::RotatePool);
-                                            }
-                                            if text_button(ui, p, "⇄ Ретуннель") {
-                                                self.act(PoolAction::RetunnelPool);
-                                            }
-                                        });
                                     },
                                 );
-                                ui.add_space(10.0);
+                                ui.add_space(gap);
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), 178.0),
+                                    Vec2::new(ui.available_width(), 100.0),
                                     Layout::top_down(Align::Min),
                                     |ui| {
-                                        section_row(ui, p, "ПУЛ", "состояние");
-                                        kv(ui, p, "Пул", &format!("{} / {}", self.serving(), self.spares() + self.serving()));
-                                        kv(ui, p, "Префиксы", &format!("{}", self.unique_prefixes()));
-                                        kv(ui, p, "Аккаунты", &format!("{} / {}", self.active_accounts(), self.accounts().len()));
-                                        kv(ui, p, "Стратегия", short_rotation(&status.pool_rotation));
-                                        kv(ui, p, "Аптайм", &format!("{} мин", self.started.elapsed().as_secs() / 60));
+                                        kvw(
+                                            ui,
+                                            p,
+                                            "Пул",
+                                            &format!(
+                                                "{} / {}",
+                                                self.serving(),
+                                                self.spares() + self.serving()
+                                            ),
+                                            62.0,
+                                        );
+                                        kvw(
+                                            ui,
+                                            p,
+                                            "Префиксы",
+                                            &format!("{}", self.unique_prefixes()),
+                                            62.0,
+                                        );
+                                        kvw(
+                                            ui,
+                                            p,
+                                            "Аккаунты",
+                                            &format!(
+                                                "{} / {}",
+                                                self.active_accounts(),
+                                                self.accounts().len()
+                                            ),
+                                            62.0,
+                                        );
+                                        kvw(
+                                            ui,
+                                            p,
+                                            "Стратегия",
+                                            rotation_text(&status.pool_rotation),
+                                            62.0,
+                                        );
+                                        kvw(
+                                            ui,
+                                            p,
+                                            "Аптайм",
+                                            &format!(
+                                                "{} мин",
+                                                self.started.elapsed().as_secs() / 60
+                                            ),
+                                            62.0,
+                                        );
                                     },
                                 );
+                            });
+                            ui.add_space(8.0);
+                            section_row(
+                                ui,
+                                p,
+                                "КАНАЛ",
+                                &format!(
+                                    "identity · обновлено {:.0} с",
+                                    self.last_refresh.elapsed().as_secs_f64()
+                                ),
+                            );
+                            let active_account = self
+                                .snap
+                                .as_ref()
+                                .map(|snap| snap.active_account.clone())
+                                .unwrap_or_default();
+                            kvw(
+                                ui,
+                                p,
+                                "Протокол",
+                                "MASQUE · WARP",
+                                62.0,
+                            );
+                            kvw(
+                                ui,
+                                p,
+                                "Аккаунт",
+                                &if active_account.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    truncate(&active_account, 24)
+                                },
+                                62.0,
+                            );
+                            // Pin the actions to the bottom with an explicit
+                            // pad: the old 300 px fixed column had the last KV
+                            // row and the footer painting over each other.
+                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "аккаунтов: {} · {} /64 · {}",
+                                        self.accounts().len(),
+                                        self.unique_prefixes(),
+                                        dash(&status.version)
+                                    ))
+                                    .size(8.4)
+                                    .monospace()
+                                    .color(p.faint),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if text_button(ui, p, "↻ Ротация") {
+                                        self.act(PoolAction::RotatePool);
+                                    }
+                                    if text_button(ui, p, "+ Новый туннель") {
+                                        self.act(PoolAction::RetunnelPool);
+                                    }
+                                });
                             });
                         },
                     );
@@ -765,14 +936,14 @@ impl WarpApp {
             let mut go_lanes = false;
             let mut go_journal = false;
             ui.allocate_ui_with_layout(
-                Vec2::new(width, 200.0),
+                Vec2::new(width, 226.0),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 200.0),
+                        Vec2::new(left_w, 226.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            let shown = 6;
+                            let shown = 8;
                             let visible = self.up().min(shown);
                             section_row(
                                 ui,
@@ -786,19 +957,28 @@ impl WarpApp {
                             if lanes.is_empty() {
                                 empty_line(ui, p, "живых линий нет");
                             }
-                            for lane in lanes.iter().take(shown) {
-                                mini_lane(ui, p, lane);
-                            }
-                            ui.add_space(3.0);
-                            if text_button(ui, p, "все линии →") {
-                                go_lanes = true;
-                            }
+                            // Eight 18 px rows at the default 4 px gap plus the
+                            // section and the "all lanes" button overflow the
+                            // 226 px card by 10 px, which painted the button on
+                            // top of the eighth row. Two px keeps the row airy
+                            // and leaves the button its own line.
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for lane in lanes.iter().take(shown) {
+                                    mini_lane(ui, p, lane);
+                                }
+                            });
+                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                if text_button(ui, p, "все линии →") {
+                                    go_lanes = true;
+                                }
+                            });
                         },
                     );
-                    let sep_x = ui.cursor().left() + 9.0;
-                    ui.add_space(18.0);
+                    let sep_x = ui.cursor().left() + 6.0;
+                    ui.add_space(12.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 200.0),
+                        Vec2::new(ui.available_width(), 226.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             let errors = self
@@ -815,7 +995,7 @@ impl WarpApp {
                             let rows: Vec<_> = self
                                 .snap
                                 .as_ref()
-                                .map(|snap| snap.activity.iter().rev().take(5).collect())
+                                .map(|snap| snap.activity.iter().rev().take(7).collect())
                                 .unwrap_or_default();
                             if rows.is_empty() {
                                 empty_line(ui, p, "активности пока нет");
@@ -858,10 +1038,11 @@ impl WarpApp {
                                     );
                                 }
                             }
-                            ui.add_space(3.0);
-                            if text_button(ui, p, "журнал →") {
-                                go_journal = true;
-                            }
+                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                if text_button(ui, p, "журнал →") {
+                                    go_journal = true;
+                                }
+                            });
                         },
                     );
                     ui.painter().vline(
@@ -886,7 +1067,7 @@ impl WarpApp {
             p,
             "02",
             "Линии и префиксы",
-            "каждая линия — отдельный туннель; слабый префикс уходит в redraw",
+            "каждая линия — отдельный туннель; слабый префикс уходит в перерисовку",
         );
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("ФИЛЬТР").size(8.5).color(p.faint));
@@ -997,8 +1178,11 @@ impl WarpApp {
             ui.add_space(8.0);
             surface(ui, p, |ui| {
                 let dupes: usize = groups.iter().map(|group| group.1.saturating_sub(1)).sum();
+                // Three columns of four rows fit 12 prefixes in the same
+                // 139 px card; two columns of six clipped the last two.
+                let columns = 3;
                 let per_column = 4;
-                let shown = groups.len().min(per_column * 3);
+                let shown = groups.len().min(per_column * columns);
                 section_row(
                     ui,
                     p,
@@ -1008,12 +1192,13 @@ impl WarpApp {
                 let divider_top = ui.cursor().top();
                 let divider_left = ui.cursor().left();
                 let divider_width = ui.available_width();
-                let col_w = divider_width / 3.0;
+                let col_w = divider_width / columns as f32;
                 let (header, _) = ui.allocate_exact_size(
                     Vec2::new(divider_width, 14.0),
                     Sense::hover(),
                 );
-                for left in [0.0, col_w, 2.0 * col_w] {
+                for column in 0..columns {
+                    let left = column as f32 * col_w;
                     ui.painter().text(
                         egui::pos2(header.left() + left + 2.0, header.center().y),
                         Align2::LEFT_CENTER,
@@ -1034,33 +1219,29 @@ impl WarpApp {
                         Vec2::new(divider_width, 17.0),
                         Sense::hover(),
                     );
-                    for (index, left) in [0.0, col_w, 2.0 * col_w].iter().enumerate() {
+                    for index in 0..columns {
+                        let left = index as f32 * col_w;
                         let group = index * per_column + row;
                         let Some((prefix, total, up, best)) = groups.get(group) else {
                             continue;
                         };
                         draw_text(ui, rect, left + 2.0, prefix, 8.6, p.text);
-                        let tail = format!(
-                            "{}× · живых {}{}",
-                            total,
-                            up,
-                            if *best > 0 {
-                                format!(" · {} ms", best)
-                            } else {
-                                String::new()
-                            }
-                        );
+                        let tail = if *best > 0 {
+                            format!("{}× · {} · {} ms", total, up, best)
+                        } else {
+                            format!("{}× · {} · —", total, up)
+                        };
                         ui.painter().text(
                             egui::pos2(rect.left() + left + col_w - 8.0, rect.center().y),
                             Align2::RIGHT_CENTER,
                             tail,
-                            FontId::new(8.2, FontFamily::Monospace),
-                            p.faint,
+                            FontId::new(8.5, FontFamily::Monospace),
+                            if *up == 0 { p.err } else { p.faint },
                         );
                     }
                 }
-                for step in 1..3 {
-                    let x = divider_left + divider_width * step as f32 / 3.0;
+                for column in 1..columns {
+                    let x = divider_left + divider_width * column as f32 / columns as f32;
                     ui.painter().vline(
                         x,
                         egui::Rangef::new(divider_top, ui.cursor().top() - 2.0),
@@ -1078,7 +1259,7 @@ impl WarpApp {
             p,
             "03",
             "Аккаунты WARP",
-            "активный аккаунт задаёт identity; смена аккаунта — новые /64",
+            "активный аккаунт задаёт туннель; смена аккаунта — новый /64",
         );
         let accounts = self.accounts().to_vec();
         let active = self
@@ -1090,25 +1271,40 @@ impl WarpApp {
             .status()
             .map(|status| prefix64(&status.public_ip))
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            if text_button(ui, p, "+1 аккаунт") {
-                self.act(PoolAction::CreateAccounts { count: 1, delay_s: 0 });
-            }
-            ui.label(RichText::new("кол-во").size(9.0).color(p.faint));
-            ui.add(
-                egui::DragValue::new(&mut self.account_count)
-                    .range(1..=20)
-                    .prefix("N "),
-            );
-            if text_button(ui, p, "создать") {
+        ui.horizontal(|ui| {
+            let create = egui::Button::new(
+                RichText::new("Создать")
+                    .size(9.5)
+                    .monospace()
+                    .color(p.bg)
+                    .strong(),
+            )
+            .fill(p.accent)
+            .stroke(Stroke::new(1.0, p.accent));
+            if ui.add(create).clicked() {
                 self.act(PoolAction::CreateAccounts {
                     count: self.account_count,
                     delay_s: 1,
                 });
             }
-            if text_button(ui, p, "⇄ сменить IP") {
+            ui.add_space(4.0);
+            ui.label(RichText::new("КОЛИЧЕСТВО").size(8.5).monospace().color(p.faint));
+            ui.add(
+                egui::DragValue::new(&mut self.account_count)
+                    .range(1..=20)
+                    .speed(1.0)
+                    .suffix(" шт"),
+            );
+            ui.add_space(4.0);
+            if text_button(ui, p, "Сменить IP") {
                 self.act(PoolAction::SwapIp);
             }
+            ui.label(
+                RichText::new("смена аккаунта = новый /64")
+                    .size(8.5)
+                    .monospace()
+                    .color(p.faint),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -1125,7 +1321,7 @@ impl WarpApp {
         ui.add_space(6.0);
         surface(ui, p, |ui| {
             account_header(ui, p);
-            let height = (accounts.len() as f32 * 34.0 + 16.0).clamp(80.0, 520.0);
+            let height = (accounts.len() as f32 * 34.0 + 6.0).clamp(80.0, 520.0);
             egui::ScrollArea::vertical()
                 .id_salt("account-table")
                 .max_height(height)
@@ -1165,24 +1361,29 @@ impl WarpApp {
         if let Some(status) = self.status() {
             ui.add_space(8.0);
             surface(ui, p, |ui| {
-                section_row(ui, p, "АКТИВНАЯ ИДЕНТИЧНОСТЬ", "1 аккаунт = 1 WARP identity");
+                section_row(ui, p, "АКТИВНАЯ ИДЕНТИЧНОСТЬ", "текущая identity");
                 ui.columns(2, |columns| {
                     let active_account = accounts.iter().find(|account| account.active);
                     kv(
                         &mut columns[0],
                         p,
-                        "Account",
+                        "Аккаунт",
                         active_account.map(|account| account.id.as_str()).unwrap_or(active.as_str()),
                     );
                     kv(
                         &mut columns[0],
                         p,
-                        "Virtual IP",
+                        "Виртуальный IP",
                         active_account.map(|account| account.virtual_ip.as_str()).unwrap_or("—"),
                     );
-                    kv(&mut columns[0], p, "State", "ACTIVE");
-                    kv(&mut columns[1], p, "WARP IP", &status.public_ip);
-                    kv(&mut columns[1], p, "/64", &prefix64(&status.public_ip));
+                    kv_atom(&mut columns[0], p, "Состояние", "АКТИВЕН", p.ok);
+                    kv(&mut columns[1], p, "IP WARP", &status.public_ip);
+                    kv(
+                        &mut columns[1],
+                        p,
+                        "Сеть /64",
+                        &prefix64(&status.public_ip),
+                    );
                     kv(
                         &mut columns[1],
                         p,
@@ -1192,11 +1393,9 @@ impl WarpApp {
                 });
                 ui.add_space(5.0);
                 ui.label(
-                    RichText::new(
-                        "смена IP пересоздаёт туннель на активном аккаунте; пул подхватывает новый /64 автоматически",
-                    )
-                    .size(9.0)
-                    .color(p.faint),
+                    RichText::new("пул подхватывает новый /64 автоматически")
+                        .size(9.0)
+                        .color(p.faint),
                 );
                 ui.add_space(8.0);
                 ui.painter().hline(
@@ -1205,7 +1404,7 @@ impl WarpApp {
                     Stroke::new(1.0, p.stroke.gamma_multiply(0.7)),
                 );
                 ui.add_space(6.0);
-                section_row(ui, p, "ПОСЛЕДНИЕ", "accounts + pool");
+                section_row(ui, p, "ПОСЛЕДНИЕ", "аккаунты + пул");
                 let rows: Vec<_> = self
                     .snap
                     .as_ref()
@@ -1214,7 +1413,7 @@ impl WarpApp {
                             .iter()
                             .rev()
                             .filter(|entry| entry.action.starts_with("accounts."))
-                            .take(4)
+                            .take(6)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -1234,9 +1433,17 @@ impl WarpApp {
                         ui,
                         rect,
                         300.0,
-                        &truncate(&entry.detail, 60),
+                        &truncate(&entry.detail, 96),
                         8.6,
                         p.dim,
+                    );
+                    draw_text_right(
+                        ui,
+                        rect,
+                        4.0,
+                        if entry.ok { "ok" } else { "err" },
+                        8.6,
+                        if entry.ok { p.ok } else { p.err },
                     );
                 }
                 ui.add_space(8.0);
@@ -1246,11 +1453,17 @@ impl WarpApp {
                     Stroke::new(1.0, p.stroke.gamma_multiply(0.7)),
                 );
                 ui.add_space(6.0);
-                section_row(ui, p, "ПРАВИЛА", "identity contract");
+                section_row(ui, p, "ПРАВИЛА", "контракт identity");
                 for (color, text) in [
                     (p.ok, "1 аккаунт = 1 WARP identity и отдельный /64"),
-                    (p.info, "смена IP пересоздаёт туннель, старый /64 уходит из пула"),
-                    (p.warn, "удаление аккаунта возвращает его линии в общий пул"),
+                    (
+                        p.info,
+                        "смена IP пересоздаёт туннель, старый /64 уходит из пула",
+                    ),
+                    (
+                        p.warn,
+                        "удаление аккаунта возвращает его линии в общий пул",
+                    ),
                 ] {
                     ui.horizontal(|ui| {
                         dot(ui, color, 2.4);
@@ -1268,7 +1481,7 @@ impl WarpApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "удаление {}: нажмите «удалить» ещё раз",
+                    "удаление {}: нажмите «Удалить» ещё раз",
                     truncate(id, 18)
                 ))
                 .size(9.5)
@@ -1321,11 +1534,14 @@ impl WarpApp {
         ui.add_space(6.0);
         surface(ui, p, |ui| {
             server_header(ui, p);
-            let height = (servers.len() as f32 * 30.0 + 40.0).clamp(80.0, 600.0);
+            let height = (servers.len() as f32 * 30.0 + 6.0).clamp(80.0, 600.0);
             egui::ScrollArea::vertical()
                 .id_salt("server-table")
                 .max_height(height)
-                .auto_shrink([false, false])
+                // A short cache must not reserve the 600 px ceiling: that
+                // blank strip pushed the endpoint passport a third of a
+                // screen down and read as a broken card.
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if servers.is_empty() {
@@ -1388,7 +1604,7 @@ impl WarpApp {
                             format!("{} ms", server.rtt_ms)
                         },
                     );
-                    kv(&mut columns[1], p, "Состояние", if server.dead { "DEAD" } else { "UP" });
+                    kv(&mut columns[1], p, "Состояние", if server.dead { "МЁРТВ" } else { "ОК" });
                     kv(&mut columns[1], p, "Ошибки", &server.fail_count.to_string());
                     let probe_at = if !server.last_probe.is_empty() {
                         server.last_probe.as_str()
@@ -1432,7 +1648,7 @@ impl WarpApp {
             p,
             "05",
             "События и демон",
-            "activity пула и stdout wrouter без догадок",
+            "активность пула и stdout wrouter без догадок",
         );
         ui.horizontal(|ui| {
             for (tab, label) in [
@@ -1449,19 +1665,34 @@ impl WarpApp {
                 .map(|s| s.activity.iter().filter(|row| !row.ok).count())
                 .unwrap_or(0);
             ui.add_space(8.0);
-            if chip(ui, p, "все", !self.journal_errors_only) {
+            ui.separator();
+            ui.label(
+                RichText::new("ФИЛЬТР")
+                    .size(8.4)
+                    .monospace()
+                    .color(p.faint),
+            );
+            if chip(ui, p, "Все", !self.journal_errors_only) {
                 self.journal_errors_only = false;
             }
             if chip(
                 ui,
                 p,
-                &format!("ошибки {errors}"),
+                &format!("Ошибки {errors}"),
                 self.journal_errors_only,
             ) {
                 self.journal_errors_only = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if text_button(ui, p, "обновить") {
+                let refresh = egui::Button::new(
+                    RichText::new("Обновить")
+                        .size(9.0)
+                        .monospace()
+                        .color(p.text),
+                )
+                .fill(p.panel_alt)
+                .stroke(Stroke::new(1.0, p.stroke));
+                if ui.add(refresh).clicked() {
                     if let Some(session) = &self.session {
                         session.request_refresh();
                     }
@@ -1484,6 +1715,7 @@ impl WarpApp {
         surface(ui, p, |ui| {
             match self.journal_tab {
                 JournalTab::Activity => {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     journal_header(ui, p);
                     let rows: Vec<_> = self
                         .snap
@@ -1500,11 +1732,21 @@ impl WarpApp {
                         ui.add_space(8.0);
                         empty_line(ui, p, "activity пуст");
                     }
-                    for entry in rows {
+                    for (row_index, entry) in rows.into_iter().enumerate() {
                         let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 22.0),
+                            Vec2::new(ui.available_width(), 28.0),
                             Sense::hover(),
                         );
+                        // Zebra rows span the full card, so the wide gap
+                        // between detail and the right-hand error column reads
+                        // as part of the table rather than an empty strip.
+                        if row_index % 2 == 1 {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                p.panel_alt.gamma_multiply(0.32),
+                            );
+                        }
                         draw_text(ui, rect, 8.0, &clock_time(&entry.time), 9.0, p.dim);
                         ui.painter().circle_filled(
                             egui::pos2(rect.left() + 154.0, rect.center().y),
@@ -1521,11 +1763,11 @@ impl WarpApp {
                             p.dim,
                         );
                         if !entry.err.is_empty() {
-                            draw_text_right(
+                            draw_text(
                                 ui,
                                 rect,
-                                4.0,
-                                &truncate(&entry.err, 44),
+                                780.0,
+                                &truncate(&entry.err, 72),
                                 8.8,
                                 p.err,
                             );
@@ -1543,28 +1785,41 @@ impl WarpApp {
                             Stroke::new(1.0, p.stroke.gamma_multiply(0.7)),
                         );
                         ui.add_space(6.0);
-                        section_row(ui, p, "ПОСЛЕДНЕЕ СОБЫТИЕ", "detail + timestamp");
-                        ui.columns(2, |columns| {
-                            kv(&mut columns[0], p, "Time", &entry.time);
-                            kv(&mut columns[0], p, "Action", &entry.action);
-                            kv(
-                                &mut columns[0],
-                                p,
-                                "Status",
-                                if entry.ok { "ok" } else { "error" },
-                            );
-                            kv(
-                                &mut columns[1],
-                                p,
-                                "Detail",
-                                &truncate(&entry.detail, 52),
-                            );
+                        section_row(ui, p, "ПОСЛЕДНЕЕ СОБЫТИЕ", "live");
+                        ui.columns(5, |columns| {
                             let error_text = if entry.err.is_empty() {
                                 "—".to_owned()
                             } else {
-                                truncate(&entry.err, 52)
+                                truncate(&entry.err, 28)
                             };
-                            kv(&mut columns[1], p, "Error", &error_text);
+                            for (index, (label, value, color)) in [
+                                ("ВРЕМЯ", clock_time(&entry.time), p.dim),
+                                ("ДЕЙСТВИЕ", entry.action.clone(), p.text),
+                                (
+                                    "СОСТОЯНИЕ",
+                                    if entry.ok { "ок".to_owned() } else { "ошибка".to_owned() },
+                                    if entry.ok { p.ok } else { p.err },
+                                ),
+                                ("ДЕТАЛИ", truncate(&entry.detail, 28), p.dim),
+                                ("ОШИБКА", error_text, p.faint),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let column = &mut columns[index];
+                                column.label(
+                                    RichText::new(label)
+                                        .size(8.2)
+                                        .monospace()
+                                        .color(p.faint),
+                                );
+                                column.label(
+                                    RichText::new(value)
+                                        .size(9.4)
+                                        .monospace()
+                                        .color(color),
+                                );
+                            }
                         });
                     }
                 }
@@ -1611,52 +1866,57 @@ impl WarpApp {
             let width = ui.available_width();
             let left_w = (width - 24.0) * 0.5;
             ui.allocate_ui_with_layout(
-                Vec2::new(width, 560.0),
+                Vec2::new(width, 0.0),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 560.0),
+                        Vec2::new(left_w, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             section_row(ui, p, "ПОДКЛЮЧЕНИЕ", "control API");
-                            kv(ui, p, "Endpoint", &self.endpoint);
+                            kv(ui, p, "Адрес API", &self.endpoint);
                             kv(
                                 ui,
                                 p,
                                 "Токен",
                                 if self.demo {
-                                    "demo mode"
+                                    "демо-режим"
                                 } else if self.token_configured {
                                     "задан"
                                 } else {
                                     "не задан"
                                 },
                             );
-                            kv(ui, p, "Соединение", self.conn.label());
+                            kv(ui, p, "Соединение", conn_label(self.conn));
                             if let Some(status) = self.status() {
                                 kv(ui, p, "Версия", dash(&status.version));
                                 kv(ui, p, "Публичный IP", dash(&status.public_ip));
                                 kv(ui, p, "COLO", dash(&status.colo));
-                                kv(ui, p, "Режим", dash(&status.mode));
-                                kv(ui, p, "Ротация", dash(&status.rotate_mode));
+                                kv(ui, p, "Режим", mode_text(&status.mode));
+                                kv(ui, p, "Ротация", rotation_text(&status.rotate_mode));
                                 kv(
                                     ui,
                                     p,
-                                    "Интервал (s)",
-                                    &format!("{} s", status.rotate_interval_s),
+                                    "Интервал, с",
+                                    &format!("{} с", status.rotate_interval_s),
                                 );
                             }
-                            ui.add_space(10.0);
-                            section_row(ui, p, "RUNTIME", "живой снимок");
-                            kv(ui, p, "Аптайм", &format!("{} min", self.started.elapsed().as_secs() / 60));
+                            ui.add_space(6.0);
+                            section_row(ui, p, "РАБОТА", "живой снимок");
+                            kv(
+                                ui,
+                                p,
+                                "Аптайм",
+                                &format!("{} мин", self.started.elapsed().as_secs() / 60),
+                            );
                             kv(
                                 ui,
                                 p,
                                 "Обновление",
-                                &format!("{:.0} s ago", self.last_refresh.elapsed().as_secs_f64()),
+                                &format!("{:.0} с назад", self.last_refresh.elapsed().as_secs_f64()),
                             );
                             if let Some(status) = self.status() {
-                                kv(ui, p, "API", &format!("{} ms", status.latency_ms));
+                                kv(ui, p, "API", &format!("{} мс", status.latency_ms));
                                 kv(ui, p, "Линии", &format!("{} / {}", self.up(), self.total()));
                                 kv(ui, p, "Префиксы", &self.unique_prefixes().to_string());
                             }
@@ -1666,24 +1926,16 @@ impl WarpApp {
                                 "Аккаунты",
                                 &format!("{} / {}", self.active_accounts(), self.accounts().len()),
                             );
-                            ui.add_space(12.0);
-                            section_row(ui, p, "ДИАГНОСТИКА", "секции ответа");
                             let errors = self
                                 .snap
                                 .as_ref()
                                 .map(|snap| snap.section_errors())
                                 .unwrap_or_default();
                             if errors.is_empty() {
-                                ui.horizontal(|ui| {
-                                    dot(ui, p.ok, 2.6);
-                                    ui.label(
-                                        RichText::new("все секции ответили")
-                                            .size(9.5)
-                                            .monospace()
-                                            .color(p.ok),
-                                    );
-                                });
+                                kv(ui, p, "Секции", "все ответили");
                             } else {
+                                ui.add_space(6.0);
+                                section_row(ui, p, "ДИАГНОСТИКА", "секции ответа");
                                 for (name, err) in errors {
                                     ui.horizontal(|ui| {
                                         dot(
@@ -1710,7 +1962,7 @@ impl WarpApp {
                                     });
                                 }
                             }
-                            ui.add_space(7.0);
+                            ui.add_space(5.0);
                             ui.label(
                                 RichText::new(
                                     "Изменения уходят в wrouter сразу; GUI не перезапускает линии сам.",
@@ -1718,32 +1970,81 @@ impl WarpApp {
                                 .size(9.0)
                                 .color(p.faint),
                             );
+                            ui.add_space(8.0);
+                            section_row(ui, p, "КОНТРАКТ", "control API");
+                            // Two columns keep the five routes at three rows:
+                            // a stacked list added 30 px to the tall left card
+                            // while the right one stayed half empty.
+                            ui.columns(2, |cols| {
+                                for (index, (method, path)) in [
+                                    ("GET", "/api/v1/pool"),
+                                    ("POST", "/api/v1/pool/rotate"),
+                                    ("POST", "/api/v1/pool/tunnels"),
+                                    ("GET", "/api/v1/servers"),
+                                    ("GET", "/api/v1/activity"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let col = &mut cols[index % 2];
+                                    col.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(method)
+                                                .size(8.4)
+                                                .monospace()
+                                                .color(p.info),
+                                        );
+                                        ui.label(
+                                            RichText::new(path)
+                                                .size(8.4)
+                                                .monospace()
+                                                .color(p.dim),
+                                        );
+                                    });
+                                }
+                            });
                         },
                     );
                     let sep_x = ui.cursor().left() + 8.0;
                     ui.add_space(16.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 560.0),
+                        Vec2::new(ui.available_width(), 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             section_row(ui, p, "ПУЛ", "конфиг");
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("слотов").size(10.0).color(p.dim));
-                                ui.add(egui::DragValue::new(&mut self.pool_size).range(1..=512));
-                                if text_button(ui, p, "применить") {
-                                    apply_pool = Some(self.pool_size);
-                                }
+                                ui.add_sized(
+                                    [62.0, 21.0],
+                                    egui::DragValue::new(&mut self.pool_size).range(1..=512),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let apply = egui::Button::new(
+                                        RichText::new("применить")
+                                            .size(9.0)
+                                            .monospace()
+                                            .color(p.bg),
+                                    )
+                                    .fill(p.accent)
+                                    .stroke(Stroke::new(1.0, p.accent))
+                                    .min_size(Vec2::new(72.0, 21.0));
+                                    if ui.add(apply).clicked() {
+                                        apply_pool = Some(self.pool_size);
+                                    }
+                                });
                             });
                             ui.add_space(6.0);
-                            if text_button(ui, p, "ротация пула") {
-                                self.act(PoolAction::RotatePool);
-                            }
-                            if text_button(ui, p, "retunnel") {
-                                self.act(PoolAction::RetunnelPool);
-                            }
-                            if text_button(ui, p, "открыть каталог") {
-                                self.act(PoolAction::OpenConfigDir);
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if text_button(ui, p, "Ротация пула") {
+                                    self.act(PoolAction::RotatePool);
+                                }
+                                if text_button(ui, p, "Новые туннели") {
+                                    self.act(PoolAction::RetunnelPool);
+                                }
+                                if text_button(ui, p, "Открыть каталог") {
+                                    self.act(PoolAction::OpenConfigDir);
+                                }
+                            });
                             ui.add_space(10.0);
                             section_row(ui, p, "СОСТОЯНИЕ", "пул и аккаунты");
                             if let Some(status) = self.status() {
@@ -1755,7 +2056,7 @@ impl WarpApp {
                                 );
                                 kv(ui, p, "Префиксы", &status.pool_unique.to_string());
                                 kv(ui, p, "Anycast", &status.pool_anycast.to_string());
-                                kv(ui, p, "Стратегия", short_rotation(&status.pool_rotation));
+                                kv(ui, p, "Стратегия", rotation_text(&status.pool_rotation));
                             }
                             kv(
                                 ui,
@@ -1768,8 +2069,62 @@ impl WarpApp {
                                     kv(ui, p, "Активный", &truncate(&snap.active_account, 30));
                                 }
                             }
+                            ui.add_space(8.0);
+                            if let Some(status) = self.status() {
+                                let total = status.pool_size.max(1) as f32;
+                                let up = status.pool_active.clamp(0, status.pool_size) as f32;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 5.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 2, p.stroke);
+                                if up > 0.0 {
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            rect.min,
+                                            Vec2::new(rect.width() * up / total, rect.height()),
+                                        ),
+                                        2,
+                                        p.ok,
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    dot(ui, p.ok, 2.4);
+                                    ui.label(
+                                        RichText::new(format!("{} живых", status.pool_active))
+                                            .size(8.8)
+                                            .monospace()
+                                            .color(p.dim),
+                                    );
+                                    ui.add_space(6.0);
+                                    dot(ui, p.warn, 2.4);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} вне пула",
+                                            (status.pool_size - status.pool_active).max(0)
+                                        ))
+                                        .size(8.8)
+                                        .monospace()
+                                        .color(p.dim),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {}",
+                                                status.pool_active, status.pool_size
+                                            ))
+                                            .size(8.8)
+                                            .monospace()
+                                            .color(p.faint),
+                                        );
+                                    });
+                                });
+                            }
                             ui.add_space(12.0);
                             section_row(ui, p, "ПОСЛЕДНИЕ", "активность");
+                            // Eight rows fill the fixed column without crossing
+                            // its bottom edge; the full tail lives on Journal.
                             let recent: Vec<_> = self
                                 .snap
                                 .as_ref()
@@ -1778,7 +2133,7 @@ impl WarpApp {
                                         .iter()
                                         .rev()
                                         .filter(|entry| !entry.action.is_empty())
-                                        .take(4)
+                                        .take(8)
                                         .collect()
                                 })
                                 .unwrap_or_default();
@@ -1808,11 +2163,32 @@ impl WarpApp {
                                     ui,
                                     rect,
                                     260.0,
-                                    &truncate(&entry.detail, 36),
+                                    &truncate(&entry.detail, 76),
                                     8.8,
                                     p.dim,
                                 );
+                                draw_text_right(
+                                    ui,
+                                    rect,
+                                    4.0,
+                                    if entry.ok { "ok" } else { "err" },
+                                    8.6,
+                                    if entry.ok { p.ok } else { p.err },
+                                );
                             }
+                            // Fixed 560 px columns left a 100+ px dead floor
+                            // under the shorter right column. The surface is
+                            // now sized by its content; the note follows the
+                            // last row instead of being pinned into the void.
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(
+                                    "Изменения применяются к пулу без перезапуска линий.",
+                                )
+                                .size(8.8)
+                                .monospace()
+                                .color(p.faint),
+                            );
                         },
                     );
                     ui.painter().vline(
@@ -1935,7 +2311,7 @@ fn page_footer(ui: &mut Ui, p: &Palette, app: &WarpApp) {
     ui.add_space(7.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("wrouter · control API · ui 3s")
+            RichText::new("wrouter · control API · интерфейс 3 с")
                 .size(8.5)
                 .monospace()
                 .color(p.faint),
@@ -1949,7 +2325,7 @@ fn page_footer(ui: &mut Ui, p: &Palette, app: &WarpApp) {
                     app.unique_prefixes(),
                     plural(app.unique_prefixes(), "префикс", "префикса", "префиксов"),
                     app.status()
-                        .map(|status| status.pool_rotation.as_str())
+                        .map(|status| rotation_text(&status.pool_rotation))
                         .unwrap_or("—")
                 ))
                 .size(8.5)
@@ -1972,7 +2348,9 @@ fn stat_strip(app: &WarpApp, ui: &mut Ui, p: &Palette) {
     };
     surface(ui, p, |ui| {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::hover());
+        // 46 px put the 9 px caption on the bottom border (measured y153–161
+        // against a rule at 160). The strip needs 54 px of content height.
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::hover());
         let cell = width / 4.0;
         for (index, (label, value, sub, color)) in [
             (
@@ -2291,6 +2669,7 @@ fn journal_header(ui: &mut Ui, p: &Palette) {
         ("ВРЕМЯ", 8.0),
         ("СОБЫТИЕ", 168.0),
         ("ДЕТАЛИ", 350.0),
+        ("ОШИБКА", 780.0),
     ] {
         ui.painter().text(
             egui::pos2(rect.left() + x, rect.center().y),
@@ -2300,47 +2679,48 @@ fn journal_header(ui: &mut Ui, p: &Palette) {
             p.dim,
         );
     }
-    ui.painter().text(
-        egui::pos2(rect.right() - 4.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "ОШИБКА",
-        FontId::new(8.8, FontFamily::Monospace),
-        p.dim,
-    );
+}
+
+/// One column grid for the lanes table: the header and every row read the
+/// same x positions, so an endpoint's `:port` can never be clipped by a
+/// header that was laid out from a different formula.
+fn lane_columns(w: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let x_endpoint = (w - 330.0).max(610.0);
+    let x_route = (w - 110.0).max(x_endpoint + 180.0);
+    (74.0, 250.0, 392.0, 500.0, 518.0, x_endpoint, x_route)
 }
 
 fn lane_header(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-    for (text, x) in [
-        ("STATE", 8.0),
-        ("PUBLIC IP", 88.0),
-        ("/64", 330.0),
-        ("COLO", 500.0),
-        ("MS", 585.0),
-        ("FRONT", 645.0),
-        ("ENDPOINT", 800.0),
-        ("ROUTE", 950.0),
+    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) =
+        lane_columns(rect.width());
+    for (text, x, right) in [
+        ("СТАТУС", 8.0, false),
+        ("ПУБЛИЧНЫЙ IP", x_ip, false),
+        ("/64", x_prefix, false),
+        ("COLO", x_colo, false),
+        ("MS", x_ms, true),
+        ("ФРОНТ", x_front, false),
+        ("ENDPOINT", x_endpoint, false),
+        ("МАРШРУТ", x_route, false),
     ] {
         ui.painter().text(
             egui::pos2(rect.left() + x, rect.center().y),
-            Align2::LEFT_CENTER,
+            if right {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            },
             text,
             FontId::new(8.8, FontFamily::Monospace),
             p.dim,
         );
     }
     ui.painter().text(
-        egui::pos2(rect.right() - 42.0, rect.center().y),
-        Align2::RIGHT_CENTER,
+        egui::pos2(rect.right() - 22.0, rect.center().y),
+        Align2::CENTER_CENTER,
         "ДЕЙСТВИЕ",
         FontId::new(8.5, FontFamily::Monospace),
-        p.dim,
-    );
-    ui.painter().text(
-        egui::pos2(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "↻",
-        FontId::new(10.0, FontFamily::Monospace),
         p.dim,
     );
 }
@@ -2363,12 +2743,21 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     };
     ui.painter()
         .circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 2.6, state_color);
-    draw_text(ui, rect, 22.0, &lane.state.to_uppercase(), 9.0, state_color);
-    draw_text(ui, rect, 88.0, &lane.public_ip, 9.5, p.text);
-    draw_text(ui, rect, 330.0, &prefix64(&lane.public_ip), 9.0, p.faint);
-    draw_text(ui, rect, 500.0, dash(&lane.colo), 9.0, p.dim);
+    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) =
+        lane_columns(rect.width());
+    let state_label = if lane.up() {
+        "ОК"
+    } else if lane.state.eq_ignore_ascii_case("starting") {
+        "СТАРТ"
+    } else {
+        "МЁРТВ"
+    };
+    draw_text(ui, rect, 22.0, state_label, 9.0, state_color);
+    draw_text(ui, rect, x_ip, &truncate(&lane.public_ip, 30), 9.0, p.text);
+    draw_text(ui, rect, x_prefix, &truncate(&prefix64(&lane.public_ip), 24), 8.6, p.faint);
+    draw_text(ui, rect, x_colo, dash(&lane.colo), 9.0, p.dim);
     ui.painter().text(
-        egui::pos2(rect.left() + 630.0, rect.center().y),
+        egui::pos2(rect.left() + x_ms, rect.center().y),
         Align2::RIGHT_CENTER,
         if lane.latency_ms > 0 {
             lane.latency_ms.to_string()
@@ -2378,11 +2767,11 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
         FontId::new(9.0, FontFamily::Monospace),
         if lane.latency_ms > 1000 { p.warn } else { p.dim },
     );
-    draw_text(ui, rect, 645.0, dash(&lane.http_addr), 8.5, p.faint);
+    draw_text(ui, rect, x_front, &truncate(&lane.http_addr, 15), 8.5, p.faint);
     draw_text(
         ui,
         rect,
-        800.0,
+        x_endpoint,
         &truncate(&lane.endpoint, 30),
         8.5,
         p.faint,
@@ -2390,14 +2779,14 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     draw_text(
         ui,
         rect,
-        950.0,
+        x_route,
         if lane.anycast { "anycast" } else { "direct" },
         8.5,
         if lane.anycast { p.dim } else { p.faint },
     );
     let action = egui::Rect::from_center_size(
         egui::pos2(rect.right() - 22.0, rect.center().y),
-        Vec2::new(22.0, 18.0),
+        Vec2::new(32.0, 20.0),
     );
     let response = ui
         .interact(
@@ -2405,7 +2794,7 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
             ui.scope_id().with(("redraw", &lane.id)),
             Sense::click(),
         )
-        .on_hover_text("redraw: свежий WARP handshake на этой линии")
+        .on_hover_text("перерисовать: свежий WARP handshake на этой линии")
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter()
         .rect_filled(action, CornerRadius::same(4), p.bg);
@@ -2440,10 +2829,10 @@ fn account_header(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
     for (text, x) in [
         ("ID", 8.0),
-        ("VIRTUAL IP", 200.0),
-        ("CREATED", 360.0),
-        ("STATE", 500.0),
-        ("PUBLIC /64", 620.0),
+        ("ВИРТ. IP", 200.0),
+        ("СОЗДАН", 360.0),
+        ("СОСТОЯНИЕ", 500.0),
+        ("ПУБЛИЧНЫЙ /64", 600.0),
     ] {
         ui.painter().text(
             egui::pos2(rect.left() + x, rect.center().y),
@@ -2454,8 +2843,8 @@ fn account_header(ui: &mut Ui, p: &Palette) {
         );
     }
     ui.painter().text(
-        egui::pos2(rect.right() - 24.0, rect.center().y),
-        Align2::RIGHT_CENTER,
+        egui::pos2(rect.right() - 92.0, rect.center().y),
+        Align2::CENTER_CENTER,
         "ДЕЙСТВИЯ",
         FontId::new(8.8, FontFamily::Monospace),
         p.dim,
@@ -2500,45 +2889,24 @@ fn account_row(
         ui,
         rect,
         500.0,
-        if active { "ACTIVE" } else { "IDLE" },
+        if active { "АКТИВЕН" } else { "СВОБОДЕН" },
         9.0,
         color,
     );
-    draw_text(
-        ui,
-        rect,
-        620.0,
-        if public_prefix.is_empty() {
-            "—"
-        } else {
-            public_prefix
-        },
-        8.8,
-        p.dim,
-    );
+    let public = if public_prefix.is_empty() {
+        "—".to_owned()
+    } else {
+        truncate(public_prefix, 24)
+    };
+    draw_text(ui, rect, 600.0, &public, 8.8, p.dim);
     let mut result = AccountAction::None;
-    if active {
-        let chip = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 186.0, rect.center().y - 8.5),
-            Vec2::new(70.0, 17.0),
-        );
-        ui.painter().rect_stroke(
-            chip,
-            CornerRadius::same(4),
-            Stroke::new(1.0, p.stroke),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            chip.center(),
-            Align2::CENTER_CENTER,
-            "активен",
-            FontId::new(8.2, FontFamily::Monospace),
-            p.ok,
-        );
-    } else if small_button(ui, rect, rect.right() - 116.0, "активировать") {
+    // The ACTIVE state already lives in its own column; a second floating
+    // "активен" chip over PUBLIC /64 only created a header gap and a 5 px
+    // collision at 1180.
+    if !active && small_button(ui, rect, rect.right() - 116.0, "Активировать") {
         result = AccountAction::Activate(account.id.clone());
     }
-    if small_button(ui, rect, rect.right() - 24.0, "удалить") {
+    if small_button(ui, rect, rect.right() - 24.0, "Удалить") {
         result = AccountAction::Delete(account.id.clone());
     }
     result
@@ -2546,15 +2914,17 @@ fn account_row(
 
 fn server_header(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    let w = rect.width();
+    let x_lines = (w - 360.0).clamp(600.0, 660.0);
     for (text, x) in [
-        ("ADDR", 8.0),
-        ("COLO", 300.0),
-        ("COUNTRY", 380.0),
-        ("RTT", 500.0),
-        ("STATE", 590.0),
-        ("FAILS", 690.0),
-        ("SCANNED", 780.0),
-        ("LINES", 880.0),
+        ("АДРЕС", 8.0),
+        ("COLO", 190.0),
+        ("СТРАНА", 260.0),
+        ("RTT", 380.0),
+        ("СТАТУС", 430.0),
+        ("СБОИ", 490.0),
+        ("ПРОС", 540.0),
+        ("ЛИНИИ", x_lines),
     ] {
         ui.painter().text(
             egui::pos2(rect.left() + x, rect.center().y),
@@ -2565,8 +2935,8 @@ fn server_header(ui: &mut Ui, p: &Palette) {
         );
     }
     ui.painter().text(
-        egui::pos2(rect.right() - 24.0, rect.center().y),
-        Align2::RIGHT_CENTER,
+        egui::pos2(rect.right() - 44.0, rect.center().y),
+        Align2::CENTER_CENTER,
         "ДЕЙСТВИЕ",
         FontId::new(8.8, FontFamily::Monospace),
         p.dim,
@@ -2585,13 +2955,24 @@ fn server_row(
     if response.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), p.panel_alt);
     }
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.accent.gamma_multiply(0.06));
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.left_top(), Vec2::new(2.0, rect.height())),
+            CornerRadius::ZERO,
+            p.accent,
+        );
+    }
+    let w = rect.width();
+    let x_lines = (w - 360.0).clamp(600.0, 660.0);
     draw_text(ui, rect, 8.0, &server.addr, 9.0, p.text);
-    draw_text(ui, rect, 300.0, dash(&server.colo), 9.0, p.dim);
-    draw_text(ui, rect, 380.0, dash(&server.country), 9.0, p.dim);
+    draw_text(ui, rect, 190.0, dash(&server.colo), 9.0, p.dim);
+    draw_text(ui, rect, 260.0, dash(&server.country), 9.0, p.dim);
     draw_text(
         ui,
         rect,
-        500.0,
+        380.0,
         &if server.dead || server.rtt_ms <= 0 {
             "—".to_owned()
         } else {
@@ -2600,12 +2981,17 @@ fn server_row(
         9.0,
         p.dim,
     );
-    let (state, color) = if server.dead { ("DEAD", p.err) } else { ("UP", p.ok) };
-    draw_text(ui, rect, 590.0, state, 9.0, color);
+    let (state, color) = if server.dead { ("МЁРТВ", p.err) } else { ("ОК", p.ok) };
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 421.0, rect.center().y),
+        2.3,
+        color,
+    );
+    draw_text(ui, rect, 430.0, state, 9.0, color);
     draw_text(
         ui,
         rect,
-        690.0,
+        490.0,
         &server.fail_count.to_string(),
         9.0,
         if server.fail_count > 0 { p.warn } else { p.faint },
@@ -2613,23 +2999,32 @@ fn server_row(
     draw_text(
         ui,
         rect,
-        780.0,
+        540.0,
         &clock_time(&server.scanned_at),
         8.8,
         p.faint,
     );
-    draw_text(ui, rect, 880.0, &lines.to_string(), 9.0, p.dim);
+    draw_text(ui, rect, x_lines, &lines.to_string(), 9.0, p.dim);
     if selected {
         ui.painter().text(
-            egui::pos2(rect.right() - 24.0, rect.center().y),
-            Align2::RIGHT_CENTER,
+            egui::pos2(rect.right() - 44.0, rect.center().y),
+            Align2::CENTER_CENTER,
             "ТЕКУЩИЙ",
             FontId::new(8.2, FontFamily::Monospace),
             p.ok,
         );
         false
+    } else if server.dead {
+        ui.painter().text(
+            egui::pos2(rect.right() - 44.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "—",
+            FontId::new(9.0, FontFamily::Monospace),
+            p.faint,
+        );
+        false
     } else {
-        small_button(ui, rect, rect.right() - 24.0, "выбрать")
+        small_button(ui, rect, rect.right() - 9.0, "выбрать")
     }
 }
 
@@ -2644,11 +3039,16 @@ fn small_button(ui: &mut Ui, row: egui::Rect, right: f32, text: &str) -> bool {
         Sense::click(),
     );
     let p = warp_palette();
+    let danger = text == "Удалить";
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(4),
         if response.hovered() {
-            p.raised
+            if danger {
+                p.err.gamma_multiply(0.18)
+            } else {
+                p.raised
+            }
         } else {
             Color32::TRANSPARENT
         },
@@ -2656,7 +3056,14 @@ fn small_button(ui: &mut Ui, row: egui::Rect, right: f32, text: &str) -> bool {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, p.stroke),
+        Stroke::new(
+            1.0,
+            if danger {
+                p.err.gamma_multiply(0.55)
+            } else {
+                p.stroke
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
@@ -2664,7 +3071,9 @@ fn small_button(ui: &mut Ui, row: egui::Rect, right: f32, text: &str) -> bool {
         Align2::CENTER_CENTER,
         text,
         FontId::new(8.0, FontFamily::Monospace),
-        if response.hovered() {
+        if danger {
+            p.err
+        } else if response.hovered() {
             p.text
         } else {
             p.dim
@@ -2714,26 +3123,81 @@ fn error_word(count: usize) -> &'static str {
 }
 
 fn kv(ui: &mut Ui, p: &Palette, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [100.0, 15.0],
-            Label::new(RichText::new(key).size(9.2).color(p.faint)),
-        );
-        let color = if value == "не задан" || value == "—" {
-            p.warn
-        } else {
-            p.text
-        };
-        ui.add(
-            Label::new(
-                RichText::new(truncate(value, 48))
-                    .size(9.6)
-                    .monospace()
-                    .color(color),
-            )
-            .truncate(),
-        );
-    });
+    kvw(ui, p, key, value, 100.0);
+}
+
+/// Key/value row with a state dot before a coloured value. Used where the
+/// same state also appears as a dot in a table, so the two readings match.
+fn kv_atom(ui: &mut Ui, p: &Palette, key: &str, value: &str, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 15.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        key,
+        FontId::new(9.2, FontFamily::Monospace),
+        p.faint,
+    );
+    let galley = ui.painter().layout_no_wrap(
+        truncate(value, 48),
+        FontId::new(9.6, FontFamily::Monospace),
+        color,
+    );
+    let value_x = (rect.right() - galley.size().x).max(rect.left() + 108.0);
+    ui.painter()
+        .circle_filled(egui::pos2(value_x - 10.0, rect.center().y), 2.2, color);
+    ui.painter().galley(
+        egui::pos2(value_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    let mut x = rect.left() + 106.0;
+    let end = (value_x - 16.0).max(x);
+    while x < end {
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 0.55, p.stroke);
+        x += 4.0;
+    }
+}
+
+fn kvw(ui: &mut Ui, p: &Palette, key: &str, value: &str, key_w: f32) {
+    kvr(ui, p, key, value, key_w);
+}
+
+/// Full-width key/value row: the value is pinned to the column edge and a
+/// faint leader fills the gap. Without this every spec block stopped after its
+/// longest string and left a 100-600 px dead band inside the card.
+fn kvr(ui: &mut Ui, p: &Palette, key: &str, value: &str, key_w: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 15.0), Sense::hover());
+    let color = if value == "не задан" || value == "—" {
+        p.warn
+    } else {
+        p.text
+    };
+    let galley = ui.painter().layout_no_wrap(
+        truncate(value, 48).to_owned(),
+        FontId::new(9.6, FontFamily::Monospace),
+        color,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        key,
+        FontId::new(9.2, FontFamily::Monospace),
+        p.faint,
+    );
+    let value_x = (rect.right() - galley.size().x).max(rect.left() + key_w + 8.0);
+    ui.painter().galley(
+        egui::pos2(value_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    let mut x = rect.left() + key_w + 6.0;
+    let end = (value_x - 6.0).max(x);
+    while x < end {
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 0.55, p.stroke);
+        x += 4.0;
+    }
 }
 
 fn empty_line(ui: &mut Ui, p: &Palette, text: &str) {
@@ -2937,8 +3401,37 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
         ui.painter()
             .circle_filled(pos, 5.2, color.gamma_multiply(0.07 * pulse));
         ui.painter().circle_filled(pos, 2.1, color);
+        if lane.up() && !lane.colo.is_empty() {
+            ui.painter().text(
+                pos + Vec2::new(4.5, -4.0),
+                Align2::LEFT_BOTTOM,
+                &lane.colo,
+                FontId::new(7.0, FontFamily::Monospace),
+                p.faint,
+            );
+        }
     }
     ui.painter().circle_filled(center, 1.8, p.accent);
+    let mut legend_x = rect.right() - 6.0;
+    for (label, color) in [("мёртвые", p.err), ("запуск", p.info), ("живые", p.ok)] {
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::new(7.5, FontFamily::Monospace),
+            p.faint,
+        );
+        legend_x -= galley.size().x + 7.0;
+        ui.painter().circle_filled(
+            egui::pos2(legend_x, rect.bottom() - 9.0),
+            2.0,
+            color,
+        );
+        ui.painter().galley(
+            egui::pos2(legend_x + 4.0, rect.bottom() - 13.0),
+            galley,
+            p.faint,
+        );
+        legend_x -= 4.0;
+    }
     ui.painter().text(
         egui::pos2(rect.left() + 2.0, rect.bottom() - 9.0),
         Align2::LEFT_CENTER,
@@ -2954,9 +3447,31 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
     );
 }
 
-fn short_rotation(value: &str) -> &str {
-    match value {
-        "sticky_destination" => "sticky",
+fn conn_label(state: PoolConnectionState) -> &'static str {
+    match state {
+        PoolConnectionState::Connected => "ПОДКЛЮЧЕН",
+        PoolConnectionState::Connecting => "ПОДКЛЮЧЕНИЕ",
+        PoolConnectionState::Partial => "ЧАСТИЧНО",
+        PoolConnectionState::Unavailable => "НЕДОСТУПЕН",
+        PoolConnectionState::Stopped => "ОСТАНОВЛЕН",
+    }
+}
+
+fn mode_text(mode: &str) -> &str {
+    match mode {
+        "" => "—",
+        "vpn" => "VPN",
+        "proxy" => "прокси",
+        other => other,
+    }
+}
+
+fn rotation_text(mode: &str) -> &str {
+    match mode {
+        "" => "—",
+        "manual" => "вручную",
+        "round_robin" | "roundrobin" => "по кругу",
+        "sticky_destination" => "липкая",
         other => other,
     }
 }

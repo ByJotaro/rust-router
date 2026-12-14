@@ -2001,48 +2001,90 @@ fn build_usage(
         },
     };
 
-    let models = [
+    // Shares are integer percentages, so allocate every row except the last
+    // and give the remainder to the last one. Rounding each row by itself made
+    // the table disagree with the KPI card by up to a dollar and a few errors.
+    let model_specs = [
         ("muse-spark", "opencode", 42i64),
         ("deepseek-v4.1-flash-free", "opencode", 31),
         ("glm-5.2", "opencode", 14),
         ("qwen3.8-27b-uncensored", "inferway", 8),
         ("deepai-code-1", "deepai", 5),
-    ]
-    .iter()
-    .map(|(model, provider, share)| UsageModel {
-        model: (*model).to_owned(),
-        provider: (*provider).to_owned(),
-        requests: totals.requests * share / 100,
-        prompt: totals.prompt * share / 100,
-        completion: totals.completion * share / 100,
-        total: totals.total_tokens() as i64 * share / 100,
-        errors: totals.errors * share / 100,
-        last_used: "2026-12-11T08:00:00Z".to_owned(),
-        cost_cents: totals.cost_cents * share / 100,
-        ..UsageModel::default()
-    })
-    .collect();
+    ];
+    let mut models = Vec::with_capacity(model_specs.len());
+    let mut used_requests = 0i64;
+    let mut used_prompt = 0i64;
+    let mut used_completion = 0i64;
+    let mut used_errors = 0i64;
+    let mut used_cost = 0i64;
+    for (index, (model, provider, share)) in model_specs.iter().enumerate() {
+        let last = index + 1 == model_specs.len();
+        let requests = if last {
+            totals.requests - used_requests
+        } else {
+            totals.requests * share / 100
+        };
+        let prompt = if last {
+            totals.prompt - used_prompt
+        } else {
+            totals.prompt * share / 100
+        };
+        let completion = if last {
+            totals.completion - used_completion
+        } else {
+            totals.completion * share / 100
+        };
+        let errors = if last {
+            totals.errors - used_errors
+        } else {
+            totals.errors * share / 100
+        };
+        let cost_cents = if last {
+            totals.cost_cents - used_cost
+        } else {
+            totals.cost_cents * share / 100
+        };
+        used_requests += requests;
+        used_prompt += prompt;
+        used_completion += completion;
+        used_errors += errors;
+        used_cost += cost_cents;
+        models.push(UsageModel {
+            model: (*model).to_owned(),
+            provider: (*provider).to_owned(),
+            requests,
+            prompt,
+            completion,
+            total: prompt + completion,
+            errors,
+            last_used: "2026-12-11T08:00:00Z".to_owned(),
+            cost_cents,
+            ..UsageModel::default()
+        });
+    }
 
-    let providers = [
-        ("opencode", 64i64),
-        ("inferway", 14),
-        ("deepai", 13),
-        ("ovh", 6),
-        ("local-mock", 3),
-    ]
-    .iter()
-    .map(|(provider, share)| UsageProvider {
-        provider: (*provider).to_owned(),
-        requests: totals.requests * share / 100,
-        prompt: totals.prompt * share / 100,
-        completion: totals.completion * share / 100,
-        total: totals.total_tokens() as i64 * share / 100,
-        errors: totals.errors * share / 100,
-        last_used: "2026-12-11T08:00:00Z".to_owned(),
-        cost_cents: totals.cost_cents * share / 100,
-        ..UsageProvider::default()
-    })
-    .collect();
+    // Provider rows are the sum of the model rows above, not a second
+    // independent bet: opencode owns three of the five models.
+    let mut providers: Vec<UsageProvider> = Vec::new();
+    for provider in ["opencode", "inferway", "deepai"] {
+        let mut row = UsageProvider {
+            provider: provider.to_owned(),
+            last_used: "2026-12-11T08:00:00Z".to_owned(),
+            ..UsageProvider::default()
+        };
+        for model in models.iter().filter(|model| model.provider == provider) {
+            row.requests += model.requests;
+            row.errors += model.errors;
+            row.prompt += model.prompt;
+            row.completion += model.completion;
+            row.cache_read += model.cache_read;
+            row.cache_write += model.cache_write;
+            row.reasoning += model.reasoning;
+            row.total += model.total;
+            row.cost_cents += model.cost_cents;
+        }
+        providers.push(row);
+    }
 
     (snapshot, usage_days, models, providers)
 }
@@ -2355,7 +2397,7 @@ fn build_logs() -> Vec<LogEntry> {
             ts_ms: start + i as i64 * LOG_STEP_MS,
             level,
             target: target.to_owned(),
-            message: format!("{msg}  #{i:05}"),
+            message: msg.to_owned(),
         });
     }
     out
@@ -2373,6 +2415,35 @@ mod tests {
         assert_eq!(a.snapshot().unwrap(), b.snapshot().unwrap());
         assert_eq!(a.snapshot().unwrap().logs.len(), LOG_COUNT);
         assert_eq!(a.snapshot().unwrap().pool.lanes.len(), 12);
+    }
+
+    #[test]
+    fn usage_rows_agree_with_totals() {
+        let (snapshot, _, models, providers) = build_usage(7);
+        let totals = &snapshot.totals_90d;
+        let requests: i64 = models.iter().map(|row| row.requests).sum();
+        let errors: i64 = models.iter().map(|row| row.errors).sum();
+        let cost: i64 = models.iter().map(|row| row.cost_cents).sum();
+        let prompt: i64 = models.iter().map(|row| row.prompt).sum();
+        let completion: i64 = models.iter().map(|row| row.completion).sum();
+        assert_eq!(requests, totals.requests);
+        assert_eq!(errors, totals.errors);
+        assert_eq!(cost, totals.cost_cents);
+        assert_eq!(prompt, totals.prompt);
+        assert_eq!(completion, totals.completion);
+        let provider_requests: i64 = providers.iter().map(|row| row.requests).sum();
+        assert_eq!(provider_requests, totals.requests);
+        for provider in &providers {
+            let requests: i64 = models
+                .iter()
+                .filter(|model| model.provider == provider.provider)
+                .map(|model| model.requests)
+                .sum();
+            assert_eq!(provider.requests, requests, "{}", provider.provider);
+        }
+        for model in &models {
+            assert_eq!(model.total, model.prompt + model.completion);
+        }
     }
 
     #[test]

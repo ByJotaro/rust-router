@@ -220,6 +220,9 @@ pub struct ComboTestResult {
 #[derive(Clone, Debug, Default)]
 pub struct CombosState {
     pub items: Vec<ComboView>,
+    /// Preset picked on the list page; the route card, its "Тест" button and
+    /// the test-result panel all read this one selection.
+    pub selected: Option<String>,
     pub loaded: bool,
     pub loading: bool,
     pub error: Option<String>,

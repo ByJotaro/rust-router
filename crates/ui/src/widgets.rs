@@ -12,7 +12,13 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> egui
         .stroke(Stroke::new(1.0, p.stroke))
         .corner_radius(CORNER)
         .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, add)
+        .show(ui, |ui| {
+            // A card is an instrument surface, not a label: it owns the full
+            // column/page width. Without this one line every Settings card
+            // shrank to its longest row and left ragged 260-425 px boxes.
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
 }
 
 pub fn badge(ui: &mut Ui, _p: &Palette, text: &str, fg: Color32) -> Response {
@@ -22,7 +28,12 @@ pub fn badge(ui: &mut Ui, _p: &Palette, text: &str, fg: Color32) -> Response {
         .corner_radius(CORNER_SM)
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.0).monospace().color(fg));
+            // A status chip is short by construction ("ПАУЗА", "MOCK"). The
+            // old truncate flag let a narrow Grid column cut it to "ПАУ…"
+            // even when the card had hundreds of pixels of spare width.
+            ui.add(egui::Label::new(
+                RichText::new(text).size(10.0).monospace().color(fg),
+            ));
         })
         .response
         .on_hover_text(text)
@@ -34,9 +45,13 @@ pub fn dot(ui: &mut Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
-pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, _accent: Color32) {
+pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, accent: Color32) {
     card(ui, p, |ui| {
-        ui.set_min_height(60.0);
+        // Match Home's KPI rhythm: 10 px eyebrow, 26 px number, 10 px
+        // caption, 62 px content floor (86 px outer card at 12/14 padding).
+        // The accent is load-bearing: a failing counter must read as a
+        // failure, not as the same white number as a healthy one.
+        ui.set_min_height(62.0);
         ui.label(
             RichText::new(label.to_uppercase())
                 .size(10.0)
@@ -46,9 +61,9 @@ pub fn kpi(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, _accen
         ui.add_space(3.0);
         ui.label(
             RichText::new(value)
-                .size(20.0)
+                .size(26.0)
                 .monospace()
-                .color(p.text)
+                .color(accent)
                 .strong(),
         );
         ui.add_space(1.0);
@@ -104,10 +119,17 @@ pub fn section(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
 
 pub fn kv(ui: &mut Ui, p: &Palette, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [150.0, 18.0],
-            egui::Label::new(RichText::new(key).size(11.5).color(p.dim)),
+        // Labels own a fixed gutter and start at the card padding: a
+        // right-aligned label column made the whole API block look like it
+        // floated into the middle of the card.
+        ui.allocate_ui_with_layout(
+            egui::vec2(150.0, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(RichText::new(key).size(11.5).color(p.dim));
+            },
         );
+        ui.add_space(8.0);
         ui.label(RichText::new(value).size(12.5).monospace().color(p.text));
     });
 }

@@ -16,7 +16,6 @@ data_root: .run/docs-arouter
 providers:
 - name: mock
   base_url: http://127.0.0.1:19100/v1
-  api_keys: []
   models:
   - mock
   - mock-tools
@@ -26,17 +25,32 @@ providers:
   - mock-reasoning
   - mock-empty
   - mock-redirect
+  api_keys: []
 - name: smoke
   base_url: http://127.0.0.1:19100/v1
   models:
   - mock-text
-  api_keys: []
+  model_reasoning: {}
   transport: direct
   auth_mode: public
   responses_api: false
   responses_models: []
   disabled_models: []
-  model_reasoning: {}
+  api_keys: []
+- name: accept-panel
+  base_url: http://127.0.0.1:19100/v1
+  models:
+  - mock-text
+  model_reasoning:
+    mock-text: max
+  transport: direct
+  auth_mode: public
+  responses_api: false
+  responses_models: []
+  disabled_models: []
+  timeout_s: 30
+  api_keys:
+  - sk-accept-panel
 prices:
   mock:
     cost_per_1m_in: 0.15
