@@ -6,6 +6,8 @@
 //! Snapshot reads feed the panel; when no pool is configured the caller keeps
 //! its direct/mock path.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +56,12 @@ pub struct SnapshotOutcome {
 pub struct PoolClient {
     base: String,
     token: Option<String>,
+    /// A pool that only publishes `/api/v1/pool` (the Go warp-router stand)
+    /// has no lease endpoint. In that mode the gateway picks a listed `up`
+    /// backend round-robin itself; leases are synthetic and release/mark are
+    /// local no-ops.
+    listing: AtomicBool,
+    listing_cursor: AtomicUsize,
     /// `v1` (legacy per-request lease) or `v2` (TTL lease table). The live
     /// Go config names it `pool_api`; v2 is additive and leaves every other
     /// control-plane call on v1.
@@ -84,6 +92,8 @@ impl PoolClient {
         Arc::new(Self {
             base: base.into().trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.trim().is_empty()),
+            listing: AtomicBool::new(false),
+            listing_cursor: AtomicUsize::new(0),
             api: if api.trim().eq_ignore_ascii_case("v2") {
                 "v2".into()
             } else {
@@ -108,7 +118,10 @@ impl PoolClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<(u16, Bytes), String> {
-        self.call_with_timeout(method, path, body, Duration::from_secs(10))
+        // Pool redraws run under the manager lock; during a WARP restart an
+        // acquire/mark can wait ~15 s. The old 10 s budget turned that into
+        // 503 "pool acquire failed: timed out".
+        self.call_with_timeout(method, path, body, Duration::from_secs(45))
             .await
     }
 
@@ -257,7 +270,14 @@ impl PoolClient {
         if self.api == "v2" {
             return self.acquire_v2().await;
         }
+        if self.listing.load(Ordering::Relaxed) {
+            return self.acquire_listed().await;
+        }
         let (status, body) = self.call("POST", "/api/v1/pool/acquire", None).await?;
+        if status == 404 || status == 405 {
+            self.listing.store(true, Ordering::Relaxed);
+            return self.acquire_listed().await;
+        }
         if !(200..300).contains(&status) {
             return Err(format!(
                 "acquire HTTP {status}: {}",
@@ -278,6 +298,100 @@ impl PoolClient {
             country: lease.country,
             anycast: matches!(lease.anycast.as_str(), "true" | "1"),
             account: lease.account,
+        })
+    }
+
+    /// Lease a lane for a client turn, preferring a lane that recently
+    /// answered 200. Go's `pick` gives a recency bonus; the listing mode has
+    /// no server-side score, so the router passes its own known-good set.
+    pub async fn acquire_preferring(
+        &self,
+        preferred: &HashSet<String>,
+        excluded: &HashSet<String>,
+    ) -> Result<PoolLane, String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return self.acquire_listed_pick(preferred, excluded).await;
+        }
+        self.acquire().await
+    }
+
+    /// Lease from a pool that only exposes the Go-compatible backend list.
+    /// A round-robin cursor spreads concurrent turns across serving lanes;
+    /// without it every acquire would pin the first backend and burn it.
+    async fn acquire_listed(&self) -> Result<PoolLane, String> {
+        self.acquire_listed_pick(&HashSet::new(), &HashSet::new())
+            .await
+    }
+
+    async fn acquire_listed_pick(
+        &self,
+        preferred: &HashSet<String>,
+        excluded: &HashSet<String>,
+    ) -> Result<PoolLane, String> {
+        let (status, body) = self.call("GET", "/api/v1/pool", None).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "pool list HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(default)]
+            backends: Vec<ListedBackend>,
+        }
+        #[derive(Deserialize)]
+        struct ListedBackend {
+            #[serde(default)]
+            id: i64,
+            #[serde(default)]
+            http_addr: String,
+            #[serde(default)]
+            socks_addr: String,
+            #[serde(default)]
+            public_ip: String,
+            #[serde(default)]
+            state: String,
+        }
+        let list: Listing = serde_json::from_slice(&body)
+            .map_err(|e| format!("pool list is not JSON: {e}"))?;
+        let up: Vec<ListedBackend> = list
+            .backends
+            .into_iter()
+            .filter(|backend| backend.state == "up")
+            .filter(|backend| {
+                !backend.http_addr.trim().is_empty() || !backend.socks_addr.trim().is_empty()
+            })
+            .filter(|backend| !excluded.contains(&backend.id.to_string()))
+            .collect();
+        if up.is_empty() {
+            return Err("pool list has no up backends".into());
+        }
+        let backend = preferred
+            .iter()
+            .find_map(|id| up.iter().find(|backend| backend.id.to_string() == *id))
+            .unwrap_or_else(|| {
+                let n = self.listing_cursor.fetch_add(1, Ordering::Relaxed);
+                &up[n % up.len()]
+            });
+        let proxy_url = if backend.http_addr.trim().is_empty() {
+            format!("socks5://{}", backend.socks_addr)
+        } else if backend.http_addr.starts_with("http://")
+            || backend.http_addr.starts_with("https://")
+        {
+            backend.http_addr.clone()
+        } else {
+            format!("http://{}", backend.http_addr)
+        };
+        Ok(PoolLane {
+            id: backend.id.to_string(),
+            lease_id: format!("listing:{}", backend.id),
+            proxy_url,
+            group64: crate::router::ipv6_group64(&backend.public_ip),
+            public_ip: backend.public_ip.clone(),
+            country: String::new(),
+            anycast: false,
+            account: None,
         })
     }
 
@@ -345,6 +459,9 @@ impl PoolClient {
     }
 
     pub async fn release(&self, lease_id: &str) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) || lease_id.starts_with("listing:") {
+            return Ok(());
+        }
         if self.api == "v2" {
             let body = Bytes::from(json!({"lease_ids": [lease_id]}).to_string());
             let (status, resp) = self
@@ -398,6 +515,33 @@ impl PoolClient {
     /// window; the caller probes the gate and rotates again instead of
     /// releasing the lane into the serving set.
     pub async fn redraw_outcome(&self, id: Option<&str>) -> Result<RedrawOutcome, String> {
+        // The Go pool stand redraws by listener port and returns only
+        // `{rotated, port}`; the Rust pool takes a lane id. Speak whichever
+        // shape the live control plane understands instead of turning every
+        // repair into a 404.
+        if self.listing.load(Ordering::Relaxed) {
+            let port = id.and_then(|id| id.parse::<i64>().ok()).unwrap_or(0);
+            let body = Bytes::from(json!({"port": port}).to_string());
+            let (status, resp) = self
+                .call_with_timeout(
+                    "POST",
+                    "/api/v1/pool/redraw",
+                    Some(body),
+                    Duration::from_secs(90),
+                )
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "redraw HTTP {status}: {}",
+                    String::from_utf8_lossy(&resp)
+                ));
+            }
+            return Ok(RedrawOutcome {
+                lane_id: id.unwrap_or_default().to_string(),
+                state: String::new(),
+                public_ip: String::new(),
+            });
+        }
         let body = Bytes::from(match id {
             Some(id) => json!({"id": id}).to_string(),
             None => "{}".to_string(),
@@ -437,6 +581,9 @@ impl PoolClient {
     /// is what the redraw bound; an empty value keeps the lane's cached
     /// address (the pool only rejects a lane with no address at all).
     pub async fn mark_ok(&self, lane_id: &str, public_ip: &str) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let body = Bytes::from(
             json!({"lane_id": lane_id, "mark": "ok", "public_ip": public_ip}).to_string(),
         );
@@ -454,6 +601,9 @@ impl PoolClient {
     /// Record a lane refusal so the pool stops handing it out before the
     /// redraw lands. Best effort: the upstream verdict is already known.
     pub async fn mark_429(&self, lane_id: &str, retry_after_s: u64) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let body = Bytes::from(
             json!({"lane_id": lane_id, "mark": "429", "retry_after_s": retry_after_s}).to_string(),
         );
@@ -470,6 +620,9 @@ impl PoolClient {
 
     /// Record a transport/probe failure (no gate response) on a lane.
     pub async fn mark_failure(&self, lane_id: &str, message: &str) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let body = Bytes::from(
             json!({"lane_id": lane_id, "mark": "error", "message": message}).to_string(),
         );
@@ -500,6 +653,9 @@ impl PoolClient {
     }
 
     pub async fn snapshot(&self) -> Result<SnapshotOutcome, String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return self.listed_snapshot().await;
+        }
         let (status, body) = self.call("GET", "/api/v2/pool/snapshot", None).await?;
         if !(200..300).contains(&status) {
             return Err(format!(
@@ -557,6 +713,93 @@ impl PoolClient {
                 lanes,
             },
             warning,
+        })
+    }
+
+    /// Snapshot for the Go-compatible listing: the list is the only truth,
+    /// so the lane set is what the pool published in this poll.
+    async fn listed_snapshot(&self) -> Result<SnapshotOutcome, String> {
+        let (status, body) = self.call("GET", "/api/v1/pool", None).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "pool list HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(default)]
+            backends: Vec<ListedBackend>,
+        }
+        #[derive(Deserialize)]
+        struct ListedBackend {
+            #[serde(default)]
+            id: i64,
+            #[serde(default)]
+            http_addr: String,
+            #[serde(default)]
+            socks_addr: String,
+            #[serde(default)]
+            public_ip: String,
+            #[serde(default)]
+            state: String,
+        }
+        let list: Listing = serde_json::from_slice(&body)
+            .map_err(|e| format!("pool list is not JSON: {e}"))?;
+        let mut up = 0usize;
+        let mut groups = HashSet::new();
+        let lanes: Vec<LaneView> = list
+            .backends
+            .into_iter()
+            .map(|backend| {
+                let state = match backend.state.as_str() {
+                    "up" => rr_common::LaneState::Up,
+                    "failed" | "down" | "dead" => rr_common::LaneState::Dead,
+                    _ => rr_common::LaneState::Starting,
+                };
+                if state == rr_common::LaneState::Up {
+                    up += 1;
+                }
+                let group64 =
+                    crate::router::ipv6_group64(&backend.public_ip).unwrap_or_default();
+                if !group64.is_empty() {
+                    groups.insert(group64.clone());
+                }
+                LaneView {
+                    id: backend.id.to_string(),
+                    proxy: if !backend.http_addr.trim().is_empty() {
+                        if backend.http_addr.starts_with("http://")
+                            || backend.http_addr.starts_with("https://")
+                        {
+                            backend.http_addr.clone()
+                        } else {
+                            format!("http://{}", backend.http_addr)
+                        }
+                    } else {
+                        format!("socks5://{}", backend.socks_addr)
+                    },
+                    public_ip: backend.public_ip,
+                    group64,
+                    state,
+                    score: 1.0,
+                    last_ok_ms: None,
+                    last_error: String::new(),
+                    requests: 0,
+                }
+            })
+            .collect();
+        let total = lanes.len();
+        Ok(SnapshotOutcome {
+            view: PoolView {
+                up,
+                total,
+                unique_groups: groups.len(),
+                acquire_ok: 0,
+                acquire_fail: 0,
+                rotate_total: 0,
+                lanes,
+            },
+            warning: None,
         })
     }
 
@@ -660,5 +903,42 @@ mod tests {
         assert_eq!(out.view.up, 0, "no probe => no claimed live lane");
         assert_eq!(out.view.lanes.len(), 1);
         assert!(out.warning.unwrap().contains("not probed"));
+    }
+
+    #[tokio::test]
+    async fn listed_acquire_prefers_recent_200_and_honors_exclusions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"backends":[
+            {"id":1,"http_addr":"127.0.0.1:28001","public_ip":"2a09:bac5::1","state":"up"},
+            {"id":2,"http_addr":"127.0.0.1:28002","public_ip":"2a09:bac5:1::2","state":"up"}
+        ]}"#;
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, resp.as_bytes()).await;
+            }
+        });
+        let pool = PoolClient::with_timeout(base, None, Duration::from_secs(2), "v1");
+        pool.listing.store(true, Ordering::Relaxed);
+        let preferred = HashSet::from(["2".to_string()]);
+        let lane = pool
+            .acquire_preferring(&preferred, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(lane.id, "2");
+        let excluded = HashSet::from(["2".to_string()]);
+        let lane = pool
+            .acquire_preferring(&preferred, &excluded)
+            .await
+            .unwrap();
+        assert_eq!(lane.id, "1");
     }
 }
