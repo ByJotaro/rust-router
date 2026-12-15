@@ -64,9 +64,9 @@ impl LockoutConfig {
         if self.lockout.is_zero() {
             self.lockout = DEFAULT_LOCKOUT;
         }
-        if self.probe_interval.is_zero() {
-            self.probe_interval = DEFAULT_PROBE_INTERVAL;
-        }
+        // A zero probe interval is meaningful: it means "no probe wait"
+        // (every locked request is let through instead of queued), so keep
+        // it. Only the struct default supplies the 5 s fallback.
         self
     }
 }

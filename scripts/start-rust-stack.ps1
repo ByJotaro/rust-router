@@ -21,15 +21,22 @@ if ($Restart -and -not $PreflightOnly) {
     Start-Sleep -Seconds 1
 }
 $repo = Split-Path $PSScriptRoot -Parent
-$release = if ($env:RR_RELEASE_DIR) { $env:RR_RELEASE_DIR } else { Join-Path $repo 'target\release' }
-if (-not (Test-Path (Join-Path $release 'wrouter.exe'))) {
-    $candidate = 'D:\OMP_TMP\rr-target-main\release'
-    if (Test-Path (Join-Path $candidate 'wrouter.exe')) { $release = $candidate }
+$dist = Join-Path $repo 'dist'
+$release = if ($env:RR_RELEASE_DIR) {
+    $env:RR_RELEASE_DIR
+} elseif (Test-Path (Join-Path $dist 'wrouter.exe')) {
+    $dist
+} elseif (Test-Path (Join-Path $repo 'target\release\wrouter.exe')) {
+    Join-Path $repo 'target\release'
+} else {
+    $dist
 }
 $wrouter = Join-Path $release 'wrouter.exe'
 $arouter = Join-Path $release 'arouter.exe'
 $panel = Join-Path $release 'panel.exe'
-$warpConfig = Join-Path $env:LOCALAPPDATA 'warp-router\config.yaml'
+$wpanel = Join-Path $release 'wpanel.exe'
+$liveWarpConfig = if ($env:RR_HOME) { Join-Path $env:RR_HOME 'warp-router\config.yaml' } else { 'D:\rust-router\warp-router\config.yaml' }
+$warpConfig = if (Test-Path -LiteralPath $liveWarpConfig) { $liveWarpConfig } else { Join-Path $env:LOCALAPPDATA 'warp-router\config.yaml' }
 $aiConfig = Join-Path $env:LOCALAPPDATA 'ai-router\config.yaml'
 $guardTasks = @(
     'ai-router-9001-watchdog',
@@ -517,11 +524,16 @@ New-Item -ItemType Directory -Force -Path $warpState, $aiState, $logs | Out-Null
 # daemon never writes account files.
 $accounts = Join-Path $env:LOCALAPPDATA 'warp-router\data\accounts'
 $runtimeWarp = Join-Path $warpRoot 'config.yaml'
-Copy-Item -Force $warpConfig $runtimeWarp
-Add-Content -Path $runtimeWarp -Value @(
-    "driver: warp"
-    "accounts_dir: '$($accounts -replace '\\', '/')'"
-)
+if ([IO.Path]::GetFullPath($warpConfig) -ne [IO.Path]::GetFullPath($runtimeWarp)) {
+    Copy-Item -Force $warpConfig $runtimeWarp
+}
+$warpText = Get-Content -LiteralPath $runtimeWarp -Raw
+if ($warpText -notmatch '(?m)^driver:') {
+    Add-Content -Path $runtimeWarp -Value 'driver: warp'
+}
+if ($warpText -notmatch '(?m)^accounts_dir:') {
+    Add-Content -Path $runtimeWarp -Value "accounts_dir: '$($accounts -replace '\\', '/')'"
+}
 
 function Get-Token([string]$path, [string]$pattern) {
     $m = Select-String -Path $path -Pattern $pattern | Select-Object -First 1
@@ -745,6 +757,12 @@ if (-not $NoPanel -and (Test-Path $panel)) {
         '--pool-api', 'http://127.0.0.1:8787',
         '--pool-token', $poolToken,
         '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1')
+    )
+}
+if (-not $NoPanel -and (Test-Path $wpanel)) {
+    Start-Process -FilePath $wpanel -ArgumentList @(
+        '--api', 'http://127.0.0.1:8787',
+        '--token', $poolToken
     )
 }
 

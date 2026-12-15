@@ -3536,6 +3536,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "rr-ui",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -67,11 +67,18 @@ const GATE_ATTEMPT_MAX: Duration = Duration::from_secs(60);
 /// answers 200. The value is only a safety net for a lost recovery task and
 /// copies the Go recovery park's 10 min ceiling; the probe clears it long
 /// before that.
-/// The live CLI transport never derives this path from `base_url`: the gate
-/// admits only `/inference/openai/v1/chat/completions`. A Go config whose
-/// base is `https://opencode.ai/inference/v1` must not turn into
-/// `/inference/v1/chat/completions`.
+/// Legacy 1.x gate path; the 2.x CLI (and the live `opencode` provider whose
+/// base_url is `https://opencode.ai/inference/v1`) uses `/inference/v1/...`.
 const GATE_CHAT_PATH: &str = "/inference/openai/v1/chat/completions";
+const GATE_CHAT_PATH_2X: &str = "/inference/v1/chat/completions";
+
+/// MITM capture of the official opencode 2.5.1 CLI (2026-12-15) shows it uses
+/// `POST https://opencode.ai/inference/openai/v1/chat/completions` — the legacy
+/// path, not `/inference/v1`. Keep normal traffic and the recovery probe on
+/// that path; changing the path to /inference/v1 made both return 429.
+fn gate_chat_path(_provider: &ProviderConfig) -> &'static str {
+    GATE_CHAT_PATH
+}
 const MAX_REDIRECTS: u32 = 3;
 /// Fallback chains are operator data, so keep a hard depth and a seen set:
 /// two models that fall back to each other must terminate instead of
@@ -325,7 +332,7 @@ pub struct BreakerPolicy {
 impl Default for BreakerPolicy {
     fn default() -> Self {
         Self {
-            max_failures: 5,
+            max_failures: -1,
             recovery_seconds: 30,
             half_open_successes: 2,
         }
@@ -360,7 +367,7 @@ pub struct LockoutPolicy {
 impl Default for LockoutPolicy {
     fn default() -> Self {
         Self {
-            max_failures: 10,
+            max_failures: -1,
             window_seconds: 300,
             lockout_seconds: 900,
             probe_interval_seconds: 5,
@@ -1010,6 +1017,7 @@ fn breaker_worthy(err: Option<&GatewayError>) -> bool {
                 if lower.contains("no usable egress")
                     || lower.contains("pool exhausted")
                     || lower.contains("no ready egress")
+                    || lower.contains("circuit open")
                 {
                     return false;
                 }
@@ -1325,6 +1333,18 @@ impl Router {
             GatewayError::Upstream { .. } | GatewayError::Transport(_) | GatewayError::Redirect(_)
         ) {
             return;
+        }
+        if let GatewayError::Upstream { status, message, .. } = err {
+            let lower = message.to_lowercase();
+            if message.starts_with("circuit open for provider")
+                || lower.contains("no usable egress")
+                || lower.contains("pool acquire failed")
+                || lower.contains("no ready egress")
+                || lower.contains("pool exhausted")
+                || matches!(*status, 400 | 401 | 403 | 404 | 422)
+            {
+                return;
+            }
         }
         if let Some(transition) = self.lockout.record_failure(model, err.message(), unix_ms()) {
             tracing::warn!(
@@ -2366,7 +2386,7 @@ impl Router {
                         });
                         let force_gate_path = provider.uses_gate() && !responses_lane;
                         let path = if force_gate_path {
-                            GATE_CHAT_PATH.to_string()
+                            gate_chat_path(&provider).to_string()
                         } else {
                             uri.path_and_query()
                                 .map(|p| p.as_str())
@@ -2885,11 +2905,6 @@ impl Router {
                                     refusal,
                                     Some(rr_gate::Refusal::ShapeGate)
                                 ) && status != 400;
-                                let short_wait = classified
-                                    .as_ref()
-                                    .and_then(|verdict| verdict.retry_after_s)
-                                    .unwrap_or(1)
-                                    .clamp(1, 10);
                                 let message = go_upstream_message(&provider.name, status, &raw);
                                 Self::record_key_health(
                                     &provider.name,
@@ -2926,17 +2941,18 @@ impl Router {
                                 // the SAME lane/lease/session (Go `i--; continue`).
                                 // No release, no acquire, no mark, no redraw.
                                 if short_window {
-                                    sticky_gate_lease = lease.take();
-                                    sticky_gate_proxy = proxy.clone();
-                                    sticky_gate_guard = lane_use.take();
-                                    sticky_gate_ip = public_ip.clone();
+                                    if let Some(lane) = lease.take() {
+                                        if let Some(state) = gate_state.as_mut() {
+                                            state.refused_lanes.insert(lane.id.clone());
+                                        }
+                                        self.release_lane(lane).await;
+                                    }
+                                    drop(lane_use.take());
                                     tracing::info!(
                                         status,
                                         attempt,
-                                        wait_s = short_wait,
-                                        "gate short-window refusal: retrying the same lane after the named delay"
+                                        "gate short-window refusal: walking to the next lane immediately"
                                     );
-                                    tokio::time::sleep(Duration::from_secs(short_wait)).await;
                                     continue;
                                 }
                                 // Any 429 retires the pinned conversation
@@ -3012,7 +3028,7 @@ impl Router {
                                         just_admitted,
                                         "gate 429: session retired, lane to recovery"
                                     );
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    // immediate retry: no paced sleep
                                     continue;
                                 }
                                 if let Some(lane) = lease.take() {
@@ -3045,10 +3061,7 @@ impl Router {
                                     break;
                                 }
                                 if attempt + 1 < max_attempts {
-                                    tokio::time::sleep(Duration::from_millis(
-                                        25 * u64::from(attempt + 1),
-                                    ))
-                                    .await;
+                                    // immediate retry: no paced sleep
                                 }
                             }
                             Err(e) => {
@@ -3074,10 +3087,7 @@ impl Router {
                                 drop(lane_use.take());
                                 last_err = Some(GatewayError::Transport(e.to_string()));
                                 if attempt + 1 < max_attempts {
-                                    tokio::time::sleep(Duration::from_millis(
-                                        25 * u64::from(attempt + 1),
-                                    ))
-                                    .await;
+                                    // immediate retry: no paced sleep
                                 }
                             }
                         }
@@ -3292,10 +3302,7 @@ impl Router {
                             if attempt + 1 < max_attempts {
                                 // Short paced retry; a day-scale Retry-After is
                                 // the client contract's business, not a sleep.
-                                tokio::time::sleep(Duration::from_millis(
-                                    25 * u64::from(attempt + 1),
-                                ))
-                                .await;
+                                // immediate retry: no paced sleep
                             }
                         }
                         Err(e) => {
@@ -3307,10 +3314,7 @@ impl Router {
                             );
                             last_err = Some(GatewayError::Transport(e));
                             if attempt + 1 < max_attempts {
-                                tokio::time::sleep(Duration::from_millis(
-                                    25 * u64::from(attempt + 1),
-                                ))
-                                .await;
+                                // immediate retry: no paced sleep
                             }
                         }
                     }
@@ -4443,7 +4447,8 @@ fn lane_busy_in(tracker: &LaneTracker, lane_id: &str) -> bool {
 }
 
 fn gate_target(provider: &ProviderConfig) -> Result<(String, u16, String), String> {
-    let url = endpoint_url(&provider.base_url, GATE_CHAT_PATH);
+    let path = gate_chat_path(provider);
+    let url = endpoint_url(&provider.base_url, path);
     let uri: Uri = url
         .parse()
         .map_err(|e| format!("invalid upstream url {url}: {e}"))?;
@@ -4455,7 +4460,7 @@ fn gate_target(provider: &ProviderConfig) -> Result<(String, u16, String), Strin
         Some("http") => 80,
         _ => 443,
     });
-    Ok((host, port, GATE_CHAT_PATH.to_string()))
+    Ok((host, port, path.to_string()))
 }
 
 /// Everything one recovery task needs. Kept as one owned value so the
@@ -4511,11 +4516,20 @@ impl GateRecoveryJob {
     /// /64 can still be day-walled), so the probe is authoritative; a
     /// same-/64 redraw or a failed handshake only slows the next round down.
     async fn run(self) {
-        let mut pause = 3u64;
         let mut fail_rot = 0u32;
         let mut dup_redraws = 0u32;
+        let mut attempts = 0u32;
         let mut spare: Option<RecoverySpare> = None;
         loop {
+            attempts = attempts.saturating_add(1);
+            if attempts > 60 {
+                tracing::warn!(lane = %self.lane_id, attempts, "gate recovery: giving up; lane returns to the pool marked failed");
+                let _ = self
+                    .pool
+                    .mark_failure(&self.lane_id, "gate recovery attempts exhausted")
+                    .await;
+                return;
+            }
             // A lane with a live stream cannot be redrawn without cutting the
             // answer. Keep the serving set whole while it drains: the Go
             // transport spawns a replacement lane here (`spawnWideLane` on a
@@ -4528,7 +4542,7 @@ impl GateRecoveryJob {
                 }
             }
             while lane_busy_in(&self.tracker, &self.lane_id) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let mut public_ip = String::new();
             match self.pool.redraw_outcome(Some(&self.lane_id)).await {
@@ -4579,7 +4593,6 @@ impl GateRecoveryJob {
                                         attempt = dup_redraws,
                                         "gate recovery: redraw landed on a /64 already served; redrawing"
                                     );
-                                    tokio::time::sleep(Duration::from_millis(300)).await;
                                     continue;
                                 }
                             }
@@ -4607,12 +4620,7 @@ impl GateRecoveryJob {
                     tracing::debug!(lane = %self.lane_id, error = %e, "gate recovery: probe failed");
                 }
             }
-            if fail_rot > 2 {
-                let wait = u64::from(fail_rot - 2).min(6) * 5;
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-            }
-            tokio::time::sleep(Duration::from_secs(pause)).await;
-            pause = (pause * 2).min(30);
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -4843,8 +4851,8 @@ mod tests {
             .retired_models
             .iter()
             .any(|model| model == "gemini-3-pro-preview"));
-        assert_eq!(cfg.resilience.breaker.max_failures, 5);
-        assert_eq!(cfg.resilience.lockout.max_failures, 10);
+        assert_eq!(cfg.resilience.breaker.max_failures, -1);
+        assert_eq!(cfg.resilience.lockout.max_failures, -1);
     }
 
     #[test]

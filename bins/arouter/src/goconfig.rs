@@ -146,6 +146,19 @@ pub fn convert(go: &ArouterConfig) -> Converted {
         telemetry: rr_gateway::TelemetryConfig {
             headers: go.telemetry.headers,
         },
+        resilience: rr_gateway::ResilienceConfig {
+            breaker: rr_gateway::router::BreakerPolicy {
+                max_failures: go.resilience.breaker.max_failures,
+                recovery_seconds: u64::from(go.resilience.breaker.recovery_seconds),
+                half_open_successes: go.resilience.breaker.half_open_successes,
+            },
+            lockout: rr_gateway::router::LockoutPolicy {
+                max_failures: go.resilience.lockout.max_failures,
+                window_seconds: u64::from(go.resilience.lockout.window_seconds),
+                lockout_seconds: u64::from(go.resilience.lockout.lockout_seconds),
+                probe_interval_seconds: 5,
+            },
+        },
         ..Default::default()
     };
     Converted { config, warnings }

@@ -64,7 +64,7 @@ unknown_future_key: 42
     assert_eq!(cfg.server.host, "127.0.0.1");
     assert_eq!(cfg.providers_order, vec!["zeta", "alpha"]);
     assert_eq!(
-        cfg.resilience.breaker.max_failures, 5,
+        cfg.resilience.breaker.max_failures, -1,
         "missing nested fields use Go defaults"
     );
     assert_eq!(

@@ -18,6 +18,8 @@ use rr_ui::pool_api::{PoolAction, PoolConnectionState, PoolMsg, PoolSession};
 use rr_ui::theme::{self, Palette, PALETTE};
 use rr_ui::widgets::dot;
 
+pub mod tray;
+
 const SIDEBAR: f32 = 192.0;
 const CORNER: u8 = 7;
 
@@ -118,6 +120,8 @@ pub struct WarpApp {
     pool_size_loaded: bool,
     delete_confirm: Option<String>,
     demo: bool,
+    tray: Option<tray::Tray>,
+    quitting: bool,
 }
 
 impl WarpApp {
@@ -166,12 +170,56 @@ impl WarpApp {
             pool_size_loaded: false,
             delete_confirm: None,
             demo,
+            tray: None,
+            quitting: false,
         };
         if let Some(pool) = app.snap.as_ref().and_then(|snap| snap.pool.as_ref()) {
             app.pool_size = pool.size.max(1);
             app.pool_size_loaded = true;
         }
         app
+    }
+
+    /// Attach the native tray (Windows). Headless and non-Windows builds skip
+    /// this; a missing tray must not disable the panel.
+    pub fn attach_tray(&mut self, tray: Option<tray::Tray>) {
+        self.tray = tray;
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let show = tray.take_show();
+        let test = tray.take_test();
+        let quit = tray.quit_requested();
+        if show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        if test {
+            // WARP panel's Test item refreshes the pool snapshot, the same
+            // "probe the backend now" role the AI panel's Test plays.
+            if let Some(session) = &self.session {
+                if session.request_refresh() {
+                    self.awaiting = true;
+                    self.last_refresh = Instant::now();
+                }
+            }
+        }
+        if quit {
+            self.quitting = true;
+            self.tray = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            // Close-to-tray: the process and the API session stay alive; the
+            // tray icon is the only way back. Quit is an explicit menu action.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 
     pub fn endpoint(&self) -> &str {
@@ -325,8 +373,9 @@ impl WarpApp {
     /// `eframe::App::ui`; the headless smoke test drives it with a bare
     /// `egui::Context::run_ui`.
     pub fn render_ui(&mut self, ui: &mut Ui) {
-        self.poll();
         let ctx = ui.ctx().clone();
+        self.poll_tray(&ctx);
+        self.poll();
         let p = warp_palette();
         theme::apply_with(&ctx, p);
         ctx.request_repaint_after(Duration::from_millis(90));
@@ -1308,7 +1357,7 @@ impl WarpApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} из {} активен",
+                        "{}/{} активно",
                         accounts.iter().filter(|a| a.active).count(),
                         accounts.len()
                     ))
@@ -1521,7 +1570,7 @@ impl WarpApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} адресов · {} мертвых",
+                        "{} · мертв {}",
                         servers.len(),
                         servers.iter().filter(|server| server.dead).count()
                     ))

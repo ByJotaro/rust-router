@@ -14,7 +14,7 @@ use rr_net::Headers;
 use crate::canon::gate_probe_body;
 use crate::classify::{parse_retry_after_secs, Classified};
 use crate::client::{GateClient, GateRequest, GateResponse, GateTimeouts};
-use crate::headers::{opencode_cli_headers, CHAT_COMPLETIONS_PATH_2X, OPENCODE_UA_2X};
+use crate::headers::{opencode_cli_headers, CHAT_COMPLETIONS_PATH, OPENCODE_UA_2X};
 use crate::session::{mint_cli_id, mint_session};
 use crate::transport::{ShapedRustlsTransport, TlsInfo, TlsTransport};
 
@@ -89,7 +89,7 @@ pub(crate) async fn probe_with(
             host,
             port,
             "POST",
-            CHAT_COMPLETIONS_PATH_2X,
+            CHAT_COMPLETIONS_PATH,
             headers,
             body,
             shape_ok,

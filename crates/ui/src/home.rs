@@ -315,30 +315,39 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
         tr(v.lang, "выход", "out"),
         compact_int(v.tokens_out_30.max(0) as u64)
     );
+    let providers_color = if v.providers_healthy == v.providers_total {
+        p.text
+    } else {
+        p.warn
+    };
     let cards = [
         (
             tr(v.lang, "Провайдеры живы", "Providers healthy"),
             format!("{} / {}", v.providers_healthy, v.providers_total),
             providers_sub,
+            providers_color,
         ),
         (
             tr(v.lang, "Запросы сегодня", "Requests today"),
             compact_int(v.today_requests),
             requests_sub,
+            p.text,
         ),
         (
             tr(v.lang, "Токены · 30 дней", "Tokens · 30d"),
             compact_int(v.tokens_30.max(0) as u64),
             tokens_sub,
+            p.text,
         ),
         (
-            tr(v.lang, "Паузы", "Breakers"),
-            v.open_breakers.to_string(),
+            tr(v.lang, "Ошибки в журнале", "Errors in the journal"),
+            compact_int(v.error_logs as u64),
             format!(
-                "{} {}",
-                v.error_logs,
-                tr(v.lang, "ошибок в журнале", "errors in the journal")
+                "{}: {}",
+                tr(v.lang, "паузы", "breakers"),
+                v.open_breakers
             ),
+            if v.error_logs > 0 { p.err } else { p.ok },
         ),
     ];
     let (row_rect, _) =
@@ -349,12 +358,20 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
             .layout(Layout::left_to_right(Align::Center)),
     );
     row.spacing_mut().item_spacing.x = gap;
-    for (label, value, sub) in cards {
-        kpi_card(&mut row, p, width, label, &value, &sub);
+    for (label, value, sub, color) in cards {
+        kpi_card(&mut row, p, width, label, &value, &sub, color);
     }
 }
 
-fn kpi_card(ui: &mut Ui, p: &Palette, width: f32, label: &str, value: &str, sub: &str) {
+fn kpi_card(
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    value_color: Color32,
+) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 102.0), Sense::hover());
     let painter = ui.painter();
     paint_gradient_card(painter, rect, p.panel_alt, p.panel, 10.0, p.stroke);
@@ -376,7 +393,7 @@ fn kpi_card(ui: &mut Ui, p: &Palette, width: f32, label: &str, value: &str, sub:
         1.5,
     )));
     child.add_space(2.0);
-    child.label(RichText::new(value).font(FontId::monospace(28.0)).color(p.text));
+    child.label(RichText::new(value).font(FontId::monospace(28.0)).color(value_color));
     if !sub.is_empty() {
         child.add_space(0.0);
         child.label(
@@ -454,22 +471,24 @@ fn section_head(ui: &mut Ui, p: &Palette, title: &str, hint: &str, action: &str)
             ui.add(Label::new(spaced_job(
                 &hint.to_uppercase(),
                 10.0,
-                p.accent,
+                p.faint,
                 1.2,
             )));
         }
-        // The Go panel keeps the section action immediately after the hint
-        // (31 px), not pinned to the right edge of the column.
-        ui.add_space(28.0);
-        if ui
-            .add(
-                Button::new(RichText::new(action).size(10.5).monospace().color(p.dim))
-                    .frame(false),
-            )
-            .clicked()
-        {
-            clicked = true;
-        }
+        // The action belongs on the column's right rail. The old fixed 28 px
+        // offset left it floating under the title and made the accent hint
+        // read as a second heading.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    Button::new(RichText::new(action).size(10.5).monospace().color(p.dim))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                clicked = true;
+            }
+        });
     });
     ui.add_space(12.0);
     let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
@@ -849,34 +868,29 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
     let mut peak_tokens = 0i64;
     let mut peak_idx = last_idx;
     let mut max_tokens = 0i64;
+    let mut requests_year = 0i64;
     for index in start_idx..=last_idx {
         let key = iso_day(index);
         let Some(day) = by_day.get(key.as_str()).copied() else {
             continue;
         };
+        requests_year = requests_year.saturating_add(day.requests.max(0));
         let tokens = day.prompt.max(0).saturating_add(day.completion.max(0));
         if tokens > 0 {
             active_year += 1;
         }
-        max_tokens = max_tokens.max(tokens);
-    }
-    let stats_start = last_idx - 29;
-    let mut requests_30 = 0i64;
-    for index in stats_start..=last_idx {
-        let key = iso_day(index);
-        let Some(day) = by_day.get(key.as_str()).copied() else {
-            continue;
-        };
-        requests_30 = requests_30.saturating_add(day.requests.max(0));
-        let tokens = day.prompt.max(0).saturating_add(day.completion.max(0));
         if tokens > peak_tokens {
             peak_tokens = tokens;
             peak_idx = index;
         }
+        max_tokens = max_tokens.max(tokens);
     }
     let max_tokens = max_tokens.max(1);
-    let per_day = requests_30 / 30;
     let span_days = (last_idx - start_idx + 1).max(1);
+    // Every stat under the 12-month heatmap uses the same 12-month window;
+    // the old requests/day and peak were computed over 30 days, so the strip
+    // read "90 days" beneath a year caption.
+    let per_day = requests_year / span_days;
     let active_pct = (active_year * 100 / span_days).clamp(0, 100);
     let peak_date = iso_day(peak_idx);
 

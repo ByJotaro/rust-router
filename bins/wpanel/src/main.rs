@@ -15,6 +15,7 @@ struct Args {
     screen: Option<WScreen>,
     headless_frames: Option<u32>,
     size: (f32, f32),
+    tray_selftest: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -25,6 +26,7 @@ fn parse_args() -> Result<Args, String> {
         screen: None,
         headless_frames: None,
         size: (1180.0, 780.0),
+        tray_selftest: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -68,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| "--size height is not a number".to_owned())?,
                 );
             }
+            "--tray-selftest" => args.tray_selftest = true,
             "--headless" => {
                 let frames = iter
                     .next()
@@ -80,7 +83,7 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                      "wpanel [--api URL] [--token TOKEN] [--demo] \
                      [--screen overview|lanes|accounts|servers|journal|settings] \
-                     [--size WxH] [--headless N]"
+                     [--size WxH] [--headless N] [--tray-selftest]"
                 );
                 std::process::exit(0);
             }
@@ -98,6 +101,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.tray_selftest {
+        match rr_wui::tray::selftest() {
+            Ok(()) => {
+                println!(
+                    "wpanel tray selftest: ok (icon added, left click raised the show flag, removed); \
+                     menu labels: {}",
+                    rr_wui::tray::TRAY_LABELS.join(" | ")
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("wpanel tray selftest: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let app = if args.demo {
         WarpApp::demo()
     } else {
@@ -128,17 +147,28 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OmniGate · WARP EGRESS")
+        .with_inner_size([args.size.0, args.size.1])
+        .with_min_inner_size([920.0, 620.0]);
+    // Evidence captures must never flash a window on the operator's desktop.
+    if std::env::var_os("RR_WPANEL_OFFSCREEN").is_some() {
+        viewport = viewport.with_position([-20000.0, -20000.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OmniGate · WARP EGRESS")
-            .with_inner_size([args.size.0, args.size.1])
-            .with_min_inner_size([920.0, 620.0]),
+        viewport,
         ..Default::default()
     };
     match eframe::run_native(
         "OmniGate · WARP EGRESS",
         options,
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(move |_cc| {
+            let mut app = app;
+            if std::env::var_os("RR_WPANEL_NO_TRAY").is_none() {
+                app.attach_tray(rr_wui::tray::Tray::start());
+            }
+            Ok(Box::new(app) as Box<dyn eframe::App>)
+        }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
