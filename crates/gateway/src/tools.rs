@@ -219,6 +219,11 @@ pub fn retry_body_after_empty(body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Context window of the opencode free-tier models (tokens).
+const GATE_CONTEXT_TOKENS: u64 = 262_144;
+/// Headroom for the canonical head and token-estimate drift.
+const GATE_CONTEXT_MARGIN: u64 = 4_096;
+
 /// Raise the output cap for the opencode free gate and never ship both
 /// `max_tokens` and `max_completion_tokens`: the gate answers 422 when both
 /// are present. Mirrors the Go gateway policy (compaction calls with a small
@@ -230,16 +235,32 @@ pub fn normalize_gate_output_cap(body: &[u8], floor: u64) -> Vec<u8> {
     let Some(obj) = doc.as_object_mut() else {
         return body.to_vec();
     };
+    // Keep room for the prompt inside the free-tier context window. Measured
+    // on live traffic at 4.02 UTF-8 bytes per prompt token; the gate rejects
+    // input + output above 262144 tokens with an empty 400.
+    let est_prompt = (body.len() as u64) / 4;
+    // The floor must win over this estimate. The byte heuristic over-counts
+    // Cyrillic/JSON-escaped bodies, and the old 1024 fallback then handed the
+    // model exactly 1024 output tokens: measured 2026-12-16 on a 166,846-token
+    // OMP prompt, all 1024 went to reasoning, the assistant message was empty
+    // and the following `write` call arrived with arguments `{}` (stop_reason
+    // length). Never shrink an agent turn below the caller's floor.
+    let room = GATE_CONTEXT_TOKENS
+        .saturating_sub(est_prompt)
+        .saturating_sub(GATE_CONTEXT_MARGIN)
+        .max(floor.max(1));
     if let Some(cap) = obj.get("max_completion_tokens").and_then(Value::as_u64) {
-        if cap < floor {
-            obj.insert("max_completion_tokens".into(), Value::from(floor));
+        let fitted = cap.max(floor).min(room);
+        if fitted != cap {
+            obj.insert("max_completion_tokens".into(), Value::from(fitted));
         }
         obj.remove("max_tokens");
         return serde_json::to_vec(&doc).unwrap_or_else(|_| body.to_vec());
     }
     let cap = obj.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
-    if cap < floor {
-        obj.insert("max_tokens".into(), Value::from(floor));
+    let fitted = cap.max(floor).min(room);
+    if fitted != cap {
+        obj.insert("max_tokens".into(), Value::from(fitted));
     }
     serde_json::to_vec(&doc).unwrap_or_else(|_| body.to_vec())
 }
@@ -408,6 +429,15 @@ mod tests {
         let big = br#"{"model":"m","max_completion_tokens":40000}"#;
         let v: Value = serde_json::from_slice(&normalize_gate_output_cap(big, 32_000)).unwrap();
         assert_eq!(v["max_completion_tokens"], 40_000);
+        // A body large enough for the byte estimate to claim the whole window
+        // must still keep the floor: the estimate over-counts Russian text.
+        let huge = format!(
+            r#"{{"model":"m","max_tokens":32000,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "я".repeat(700_000)
+        );
+        let v: Value =
+            serde_json::from_slice(&normalize_gate_output_cap(huge.as_bytes(), 32_000)).unwrap();
+        assert_eq!(v["max_tokens"], 32_000);
         let invalid = b"not json";
         assert_eq!(normalize_gate_output_cap(invalid, 32_000), invalid);
     }
