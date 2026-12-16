@@ -718,10 +718,6 @@ pub struct Router {
     /// only a gate probe 200 (after a redraw, or the redraw landing itself in
     /// the default Go mode) returns them. No park timer.
     gate_recovering: Arc<Mutex<HashSet<String>>>,
-    /// Last day-scale rotation per lane (ms). One redraw per window per lane
-    /// (`RR_RECOVERY_RE_ROTATE_MIN`, default 10 min); a repeated 429 inside
-    /// the window returns the lane without another WARP handshake.
-    gate_last_rotate: Mutex<HashMap<String, i64>>,
     /// Transport-silent lanes parked briefly (ms) so the next sweep does not
     /// waste another upload on the same path (Go `markLane`).
     gate_lane_park: Mutex<HashMap<String, i64>>,
@@ -1326,7 +1322,6 @@ impl Router {
             gate_clients: Mutex::new(HashMap::new()),
             gate_sessions: Mutex::new(HashMap::new()),
             gate_recovering: Arc::new(Mutex::new(HashSet::new())),
-            gate_last_rotate: Mutex::new(HashMap::new()),
             gate_lane_park: Mutex::new(HashMap::new()),
             gate_recovery_slots: Arc::new(tokio::sync::Semaphore::new(
                 gate_recovery_concurrency(),
@@ -1682,36 +1677,6 @@ impl Router {
         }
     }
 
-    /// Whether this lane may be redrawn now; stamps the attempt when allowed.
-    /// `RR_RECOVERY_RE_ROTATE_MIN` is the window in minutes (default 10, 0
-    /// disables the cap). Mirrors Go `dayRotateAllowed`: a second day-scale
-    /// 429 inside the window must not churn another WARP handshake.
-    fn gate_rotate_allowed(&self, lane_id: &str) -> bool {
-        let minutes = std::env::var("RR_RECOVERY_RE_ROTATE_MIN")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(10);
-        if minutes == 0 {
-            return true;
-        }
-        let now = unix_ms();
-        let window = (minutes as i64) * 60_000;
-        let mut last = self
-            .gate_last_rotate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.len() > 1024 {
-            last.retain(|_, at| now.saturating_sub(*at) < window);
-        }
-        if let Some(at) = last.get(lane_id) {
-            if now.saturating_sub(*at) < window {
-                return false;
-            }
-        }
-        last.insert(lane_id.to_string(), now);
-        true
-    }
-
     /// Park a transport-silent lane for `ttl_ms` without restarting it. A WARP
     /// handshake here is expensive and a reconnect is not what a stalled lane
     /// needs (Go `markLane(proxy, 60s)`).
@@ -1727,10 +1692,13 @@ impl Router {
         parks.insert(lane_id.to_string(), now + ttl_ms);
     }
 
-    /// Put one refused lane into the recovery pool: one redraw per re-rotate
-    /// window, then return it to the serving set (default: on the landed
-    /// redraw; `RR_RECOVERY_PROBE_GATE=1`: only on a probe 200). This is the
-    /// Go `enterRecovery` / `recoveryLoop` pair, moved off the request path.
+    /// Put one refused lane into the recovery pool: redraw it to a fresh IP,
+    /// then return it to the serving set (default: on the landed redraw;
+    /// `RR_RECOVERY_PROBE_GATE=1`: only on a probe 200). Every refusal gets
+    /// a redraw — returning a lane on its old burned IP only feeds the same
+    /// 429 back into the sweep. This is the Go `enterRecovery`/`recoveryLoop`
+    /// pair moved off the request path, with the per-lane re-rotate window
+    /// removed (an aggressive wall needs every lane to swap, not sit).
     async fn enter_gate_recovery(
         &self,
         provider: &ProviderConfig,
@@ -1741,19 +1709,6 @@ impl Router {
         let Some(pool) = self.pool.clone() else {
             return;
         };
-        // A repeated refusal inside the re-rotate window: hand the lane back
-        // to the serving set at once (Go `dayRotateAllowed` -> return from
-        // recovery, no redraw, no probe loop).
-        if !self.gate_rotate_allowed(&lane.id) {
-            if let Err(e) = pool.mark_gate_ok(&lane.id, &lane.public_ip).await {
-                tracing::warn!(lane = %lane.id, error = %e, "gate recovery: clearing refusal failed");
-            }
-            tracing::info!(
-                lane = %lane.id,
-                "gate recovery: inside re-rotate window; lane back to serving without redraw"
-            );
-            return;
-        }
         // Every recovery rotates the refused lane; the return is either the
         // landed redraw (default) or a probe 200 (`RR_RECOVERY_PROBE_GATE=1`).
         let client = match self.gate_client(provider) {
@@ -5204,9 +5159,9 @@ impl GateRecoveryJob {
         Ok(response.status)
     }
 
-    /// Redraw the lane once per re-rotate window and return it to the serving
-    /// set: on the landed redraw by default (Go `returnFromRecovery`), or on
-    /// a probe 200 when `RR_RECOVERY_PROBE_GATE=1`. There is no attempt cap
+    /// Redraw the lane and return it to the serving set: on the landed
+    /// redraw by default (Go `returnFromRecovery`), or on a probe 200 when
+    /// `RR_RECOVERY_PROBE_GATE=1`. There is no attempt cap
     /// and no `mark_failure`: exhausting the loop used to mark the lane dead
     /// and restart its WARP worker, which churned thousands of handshakes.
     async fn run(self) {
