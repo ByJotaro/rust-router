@@ -32,11 +32,8 @@ fn shell_renders_tabs_and_mock_data() {
         "providers heading"
     );
     assert!(
-        h.query_by_role_and_label(
-            egui::accesskit::Role::Button,
-            "провайдер opencode",
-        )
-        .is_some(),
+        h.query_by_role_and_label(egui::accesskit::Role::Button, "провайдер opencode",)
+            .is_some(),
         "provider card"
     );
     assert!(h.query_by_label("Все").is_some(), "provider filter");
@@ -50,7 +47,8 @@ fn shell_renders_tabs_and_mock_data() {
         .click();
     h.run();
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Ключи").is_some(),
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Ключи")
+            .is_some(),
         "keys heading"
     );
     assert!(h.query_by_label("omp-main").is_some(), "virtual key row");
@@ -75,7 +73,8 @@ fn shell_renders_tabs_and_mock_data() {
         .click();
     h.run();
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Журналы").is_some(),
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Журнал")
+            .is_some(),
         "logs heading"
     );
     assert!(
@@ -114,9 +113,9 @@ fn provider_detail_opens_from_providers() {
     // Back returns to the provider list, not the overview.
     h.get_by_label("‹ Провайдеры").click();
     h.run();
-    assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Провайдеры").is_some()
-    );
+    assert!(h
+        .query_by_role_and_label(egui::accesskit::Role::Label, "Провайдеры")
+        .is_some());
 }
 
 #[test]
@@ -130,10 +129,7 @@ fn language_toggle_switches_both_ways() {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Home")
         .click();
     h.run();
-    assert!(
-        h.query_by_label_contains("Home").is_some(),
-        "EN nav label"
-    );
+    assert!(h.query_by_label_contains("Home").is_some(), "EN nav label");
     assert!(
         h.query_by_label_contains("REQUESTS").is_some(),
         "EN heading"
@@ -157,7 +153,8 @@ fn network_tab_renders_accounts_servers_and_pool() {
         .click();
     h.run();
     assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::Label, "Сеть").is_some(),
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Сеть")
+            .is_some(),
         "network heading"
     );
     assert!(h.query_by_label("acct-demo-1").is_some(), "account row");

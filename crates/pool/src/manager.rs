@@ -36,6 +36,54 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
     inner.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Key of the egress IP a gate verdict applies to: the public IP when known,
+/// otherwise the /64 group (a lane that has not received an IP yet).
+fn gate_ip_key(lane: &Lane) -> Option<String> {
+    lane.public_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            lane.group64
+                .as_deref()
+                .map(str::trim)
+                .filter(|group| !group.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn gate_refusal_ttl_ms() -> i64 {
+    let seconds = std::env::var("RR_GATE_REFUSAL_TTL_S")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(600);
+    (seconds as i64) * 1000
+}
+
+/// Drop expired IP refusals and re-admit lanes whose IP is no longer blocked.
+fn prune_gate_refusals_locked(inner: &mut Inner, now: i64) {
+    if inner.gate_refused_ips.is_empty() {
+        return;
+    }
+    let before = inner.gate_refused_ips.len();
+    inner.gate_refused_ips.retain(|_, until| *until > now);
+    if inner.gate_refused_ips.len() == before {
+        return;
+    }
+    let active: HashSet<String> = inner.gate_refused_ips.keys().cloned().collect();
+    for lane in &mut inner.lanes {
+        if lane.gate_status == 429 {
+            if let Some(key) = gate_ip_key(lane) {
+                if !active.contains(&key) {
+                    lane.gate_status = 0;
+                    lane.last_error = None;
+                }
+            }
+        }
+    }
+}
+
 /// Top-level key this manager owns in the shared `<data-root>/state.json`.
 pub const POOL_STATE_KEY: &str = "pool";
 
@@ -217,6 +265,11 @@ struct Inner {
     /// Starting lane whose handshake is still in flight: the generation bump
     /// would discard the first start's result and leak its stack.
     starting: HashMap<String, u64>,
+    /// Gate-refused egress IPs -> refusal expiry (ms). The verdict belongs to
+    /// the IP, not to one lane: every lane on that IP is withheld, and a lane
+    /// that swaps to another IP becomes usable again. TTL is the safety net
+    /// when the gateway recovery task is gone.
+    gate_refused_ips: HashMap<String, i64>,
 }
 
 /// Non-exclusive v2 lease. `lease_id` is the v2 handle; `backend_id` is the
@@ -581,6 +634,13 @@ impl PoolManager {
             Vec::new()
         };
         let enabled = options.enabled;
+        let now = now_ms();
+        let mut gate_refused_ips: HashMap<String, i64> = state_path
+            .as_ref()
+            .and_then(|path| state_file_value(path, "pool_gate_refused_ips"))
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        gate_refused_ips.retain(|_, until| *until > now);
         let inner = Inner {
             options,
             lanes,
@@ -609,6 +669,7 @@ impl PoolManager {
             rotate_cursor: 0,
             redrawing: HashSet::new(),
             starting: HashMap::new(),
+            gate_refused_ips,
         };
         let manager = Arc::new(Self {
             inner: Mutex::new(inner),
@@ -1037,6 +1098,7 @@ impl PoolManager {
     fn acquire_inner(&self) -> Result<(AcquireResult, LaneRuntime), PoolError> {
         let now = now_ms();
         let mut inner = lock(&self.inner);
+        prune_gate_refusals_locked(&mut inner, now);
         if !inner.enabled {
             return Err(PoolError::disabled());
         }
@@ -1130,6 +1192,7 @@ impl PoolManager {
         let ttl = self.clamp_ttl(ttl_s);
         let now = now_ms();
         let mut inner = lock(&self.inner);
+        prune_gate_refusals_locked(&mut inner, now);
         if !inner.enabled {
             return Err(PoolError::disabled());
         }
@@ -1276,7 +1339,19 @@ impl PoolManager {
         if !has_ip {
             return Err(PoolError::bad_request("public_ip is required"));
         }
+        let new_ip_key = info
+            .public_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string);
+        let clear_gate = new_ip_key
+            .as_deref()
+            .is_some_and(|key| !inner.gate_refused_ips.contains_key(key));
         inner.lanes[idx].set_ok(info.public_ip, info.colo, info.country, now);
+        if clear_gate && inner.lanes[idx].gate_status == 429 {
+            inner.lanes[idx].gate_status = 0;
+        }
         if let Some(endpoint) = info.endpoint {
             inner.lanes[idx].endpoint = Some(endpoint);
         }
@@ -1310,11 +1385,14 @@ impl PoolManager {
         Ok(())
     }
 
-    /// The gate answered 429 for this lane. Keep the worker alive but remove
-    /// it from the pick set until a shaped probe answers 200. No cooldown:
-    /// the probe is the only way back, exactly as the recovery contract says.
+    /// The gate answered 429 for this lane's egress IP. The verdict belongs
+    /// to the IP, not the lane: every lane on that IP is withheld, and the
+    /// lane is expected to swap to a new IP. A TTL (RR_GATE_REFUSAL_TTL_S,
+    /// default 10 min) is the safety net if no probe or swap ever arrives.
     pub fn mark_gate_refused(&self, lane_id: &str) -> Result<(), PoolError> {
+        let now = now_ms();
         let mut inner = lock(&self.inner);
+        prune_gate_refusals_locked(&mut inner, now);
         let idx = inner
             .lanes
             .iter()
@@ -1322,16 +1400,35 @@ impl PoolManager {
             .ok_or_else(|| {
                 PoolError::new(PoolErrorKind::NotFound, format!("unknown lane: {lane_id}"))
             })?;
-        inner.lanes[idx].gate_status = 429;
-        inner.lanes[idx].last_error = Some("gate 429; awaiting probe 200".to_string());
+        let key = gate_ip_key(&inner.lanes[idx]);
+        let mut changed = false;
+        if let Some(key) = key {
+            let until = now + gate_refusal_ttl_ms();
+            inner.gate_refused_ips.insert(key.clone(), until);
+            for lane in &mut inner.lanes {
+                if gate_ip_key(lane).as_deref() == Some(key.as_str()) {
+                    lane.gate_status = 429;
+                    lane.last_error = Some("gate 429; IP withheld until probe 200/swap".to_string());
+                }
+            }
+            changed = true;
+        } else {
+            inner.lanes[idx].gate_status = 429;
+            inner.lanes[idx].last_error = Some("gate 429; awaiting probe 200".to_string());
+        }
+        let map = inner.gate_refused_ips.clone();
+        drop(inner);
+        if changed {
+            self.persist_gate_refusals(&map);
+        }
         Ok(())
     }
 
-    /// A shaped gate probe answered 200. Only this clears a gate refusal and
-    /// returns the lane to the pick set.
+    /// A shaped gate probe (or a swap to a fresh IP) admitted this egress.
     pub fn mark_gate_ok(&self, lane_id: &str, public_ip: &str) -> Result<(), PoolError> {
         let now = now_ms();
         let mut inner = lock(&self.inner);
+        prune_gate_refusals_locked(&mut inner, now);
         let idx = inner
             .lanes
             .iter()
@@ -1339,11 +1436,55 @@ impl PoolManager {
             .ok_or_else(|| {
                 PoolError::new(PoolErrorKind::NotFound, format!("unknown lane: {lane_id}"))
             })?;
+        let old_key = gate_ip_key(&inner.lanes[idx]);
         let ip = (!public_ip.trim().is_empty()).then(|| public_ip.to_string());
         inner.lanes[idx].set_ok(ip, None, None, now);
         inner.lanes[idx].gate_status = 200;
         inner.lanes[idx].last_error = None;
+        let new_key = gate_ip_key(&inner.lanes[idx]);
+        let mut keys: HashSet<String> = HashSet::new();
+        if let Some(key) = old_key {
+            keys.insert(key);
+        }
+        if let Some(key) = new_key {
+            keys.insert(key);
+        }
+        if !public_ip.trim().is_empty() {
+            keys.insert(public_ip.trim().to_string());
+        }
+        let mut removed = false;
+        for key in &keys {
+            if inner.gate_refused_ips.remove(key).is_some() {
+                removed = true;
+            }
+        }
+        for (i, lane) in inner.lanes.iter_mut().enumerate() {
+            if i != idx
+                && lane.gate_status == 429
+                && gate_ip_key(lane).is_some_and(|key| keys.contains(&key))
+            {
+                lane.gate_status = 0;
+                lane.last_error = None;
+            }
+        }
+        let map = inner.gate_refused_ips.clone();
+        drop(inner);
+        if removed {
+            self.persist_gate_refusals(&map);
+        }
         Ok(())
+    }
+
+    fn persist_gate_refusals(&self, map: &HashMap<String, i64>) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        if let Err(err) = update_state_file(
+            path,
+            &[("pool_gate_refused_ips", json!(map))],
+        ) {
+            tracing::warn!(state = %path.display(), error = %err, "persist gate refusals");
+        }
     }
 
     /// Mark a transport/probe failure explicitly (e.g. the gate saw no bytes).
@@ -1380,12 +1521,15 @@ impl PoolManager {
                 return;
             }
             for idx in 0..inner.lanes.len() {
+                // A lane with a live lease may still be streaming an answer.
+                // Never stop/restart it here: the stream would be cut.
+                let busy = live_lease_count_locked(&inner, &inner.lanes[idx].id, now) > 0;
                 let start_in_flight = {
                     let current = &inner.lanes[idx];
                     matches!(inner.starting.get(&current.id), Some(g) if *g == current.generation)
                 };
                 let lane = &mut inner.lanes[idx];
-                if lane.retired || lane.draining {
+                if lane.retired || lane.draining || busy {
                     // A replaced lane serves only its existing leases; it is
                     // never restarted, probed or picked. `reap_draining`
                     // retires it when the last lease is gone.
@@ -1556,7 +1700,9 @@ impl PoolManager {
             lane.rotations = lane.rotations.saturating_add(1);
         }
         let mut next = runtime_of(lane);
-        next.avoid_account = advance_account;
+        // A redraw keeps the WARP identity but must move to another SS/SOCKS5
+        // path: the same path returns the same colo and the same burned /64.
+        next.avoid_account = advance_account || count_rotation;
         inner.starting.insert(next.id.clone(), next.generation);
         let fallback_account = old.account.clone();
         let old_public_ip = old.public_ip.clone();
@@ -1710,12 +1856,16 @@ impl PoolManager {
     /// the duplicate is accepted (endless churn costs more than the shared
     /// quota), matching the Go egress prober.
     fn prune_duplicate_groups(&self) {
+        let now = now_ms();
         let mut slots = Vec::new();
         {
             let mut inner = lock(&self.inner);
             let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
             for (idx, lane) in inner.lanes.iter().enumerate() {
                 if lane.state != LaneState::Up || !lane.managed || lane.draining || lane.retired {
+                    continue;
+                }
+                if live_lease_count_locked(&inner, &lane.id, now) > 0 {
                     continue;
                 }
                 if let Some(group) = lane.group64.as_deref().filter(|group| !group.is_empty()) {
@@ -1763,7 +1913,10 @@ impl PoolManager {
             for offset in 0..total {
                 let idx = (inner.rotate_cursor + offset) % total;
                 let lane = &inner.lanes[idx];
-                if lane.managed && lane.state == LaneState::Up {
+                if lane.managed
+                    && lane.state == LaneState::Up
+                    && live_lease_count_locked(&inner, &lane.id, now_ms()) == 0
+                {
                     targets.push(idx);
                     if targets.len() == wanted {
                         break;
@@ -1879,11 +2032,22 @@ impl PoolManager {
             inner.redrawing.insert(lane_id.clone());
             (slot, leases, lane_id)
         };
-        let _guard = RedrawGuard { manager: self, id: lane_id };
+        let _guard = RedrawGuard {
+            manager: self,
+            id: lane_id,
+        };
         if lease_holders > 0 {
             return self.redraw_with_replacement(slot, now);
         }
         let Some(plan) = self.prepare_restart(slot, false, true) else {
+            let inner = lock(&self.inner);
+            let restarting = inner
+                .lanes
+                .get(slot)
+                .map(
+                    |lane| matches!(inner.starting.get(&lane.id), Some(g) if *g == lane.generation),
+                )
+                .unwrap_or(false);
             return Err(PoolError::new(
                 if restarting {
                     PoolErrorKind::Busy
@@ -2005,6 +2169,9 @@ impl PoolManager {
                 }
                 inner.lanes.push(lane);
             }
+            inner
+                .starting
+                .insert(runtime.id.clone(), runtime.generation);
             let epoch = inner.epoch;
             emit_locked(
                 &mut inner,
@@ -2148,7 +2315,7 @@ impl PoolManager {
         };
         let plans: Vec<RestartPlan> = targets
             .into_iter()
-            .filter_map(|slot| self.prepare_restart(slot, false, true))
+            .filter_map(|slot| self.prepare_restart(slot, true, true))
             .collect();
         let ok = AtomicUsize::new(0);
         for chunk in plans.chunks(8) {
@@ -2369,6 +2536,9 @@ impl PoolManager {
                             lane.generation = 1;
                             lane.state = LaneState::Starting;
                             let runtime = runtime_of(&lane);
+                            inner
+                                .starting
+                                .insert(runtime.id.clone(), runtime.generation);
                             inner.lanes.push(lane);
                             to_start.push(runtime);
                             next_slot = next_slot.saturating_add(1);
@@ -2541,6 +2711,16 @@ impl PoolManager {
         if matches!(inner.starting.get(&runtime.id), Some(g) if *g == runtime.generation) {
             inner.starting.remove(&runtime.id);
         }
+        let new_ip_key = info
+            .public_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string);
+        // A swap to an IP that is not gate-refused clears the lane's refusal.
+        let clear_gate = new_ip_key
+            .as_deref()
+            .is_some_and(|key| !inner.gate_refused_ips.contains_key(key));
         let Some(lane) = generation_lane_mut(&mut inner, runtime) else {
             return;
         };
@@ -2564,6 +2744,9 @@ impl PoolManager {
             return;
         }
         lane.set_ok(info.public_ip, info.colo, info.country, now);
+        if clear_gate && lane.gate_status == 429 {
+            lane.gate_status = 0;
+        }
         lane.last_probe_ms = Some(now);
         lane.consecutive_start_failures = 0;
         if info.endpoint.is_some() {

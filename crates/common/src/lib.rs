@@ -18,6 +18,10 @@ pub struct Lane {
     pub score: f64,
     pub last_ok_ms: Option<i64>,
     pub last_error: Option<String>,
+    /// Last gate verdict on this lane: 0 = never probed, 200 = admitted,
+    /// 429 = withheld from user leases until the recovery probe succeeds.
+    #[serde(default)]
+    pub gate_status: u16,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

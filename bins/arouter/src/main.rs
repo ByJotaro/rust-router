@@ -30,6 +30,7 @@ struct Args {
     ledger: Option<String>,
     pool_url: Option<String>,
     pool_token: Option<String>,
+    pool_api: Option<String>,
     migrate_go_state: Option<PathBuf>,
     allow_live_ports: bool,
     dump_config: bool,
@@ -51,6 +52,7 @@ impl Default for Args {
             ledger: None,
             pool_url: None,
             pool_token: None,
+            pool_api: None,
             migrate_go_state: None,
             allow_live_ports: false,
             dump_config: false,
@@ -76,6 +78,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--ledger" => args.ledger = Some(next_value(&mut it, "--ledger")?),
             "--pool-url" => args.pool_url = Some(next_value(&mut it, "--pool-url")?),
             "--pool-token" => args.pool_token = Some(next_value(&mut it, "--pool-token")?),
+            "--pool-api" => args.pool_api = Some(next_value(&mut it, "--pool-api")?),
             "--allow-live-ports" => args.allow_live_ports = true,
             "--dump-config" => args.dump_config = true,
             "--migrate-go-state" => {
@@ -102,6 +105,7 @@ fn usage() -> &'static str {
      [--mock] [--no-mock] [--mock-listen 127.0.0.1:19100] \
      [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
      [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN] \
+     [--pool-api v1|v2] \
      [--migrate-go-state /path/to/state.db] [--allow-live-ports] [--dump-config]"
 }
 
@@ -223,6 +227,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(token) = args.pool_token.take() {
         cfg.pool_token = Some(token);
+    }
+    if let Some(api) = args.pool_api.take() {
+        cfg.pool_api = api;
     }
     if args.no_ui {
         cfg.ui_listen = None;

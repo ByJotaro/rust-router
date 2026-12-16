@@ -43,7 +43,8 @@ use crate::router::{
 };
 use crate::store_ledger::StoreLedger;
 use crate::stream::{
-    chunk_has_data, relay_non_sse, relay_sse, RelayOptions, RelayOutcome, SseSink, StreamWatchdog,
+    chunk_has_data, first_event_keepalive_timeout, first_event_timeout, relay_non_sse, relay_sse,
+    RelayOptions, RelayOutcome, SseSink, StreamWatchdog,
 };
 use crate::tools::{
     declared_tool_names, fill_reasoning_as_answer, filter_declared_tool_calls,
@@ -52,6 +53,8 @@ use crate::tools::{
 use crate::ui_api::{self, ActiveGuard, EventHub, GatewayMetrics, LogLevel, LogRing, StatusGate};
 
 const THINK_ONLY_RETRIES: u32 = 2;
+/// Extra attempts on a fresh lane when an upstream 200 sends no first SSE event.
+const FIRST_EVENT_RETRIES: u32 = 2;
 
 /// Last pool snapshot plus the honest reason it may be stale.
 #[derive(Default)]
@@ -959,22 +962,60 @@ fn stream_response(
     let provider = first.provider.clone();
     let telemetry_provider = provider.clone();
     let telemetry_gw = gw.clone();
+    let gated = gw.router.provider_uses_gate(&first.provider);
     tokio::spawn(async move {
         let mut sink = ChannelSink { tx };
         let mut resp = first;
         let mut suppress_reasoning = false;
         let mut usage = crate::stream::Usage::default();
         let mut errored = false;
-        'attempts: for attempt in 0..=THINK_ONLY_RETRIES {
-            let final_attempt = attempt >= THINK_ONLY_RETRIES;
+        let mut think_retries = 0u32;
+        let mut first_event_retries = 0u32;
+        let max_attempts = THINK_ONLY_RETRIES + FIRST_EVENT_RETRIES + 1;
+        'attempts: for _ in 0..max_attempts {
+            let final_attempt = think_retries >= THINK_ONLY_RETRIES;
             let opts = RelayOptions {
                 final_attempt,
                 reasoning_as_answer: false,
                 allowed_tools: declared.as_ref(),
                 suppress_reasoning,
+                first_event_timeout: gated.then(first_event_timeout),
+                first_event_keepalive_timeout: gated.then(first_event_keepalive_timeout),
             };
             let outcome = relay_one(resp, &mut sink, opts).await;
-            if outcome.think_only && !final_attempt {
+            if outcome.first_event_timed_out && first_event_retries < FIRST_EVENT_RETRIES {
+                first_event_retries += 1;
+                gw.log(
+                    LogLevel::Warn,
+                    "gateway",
+                    format!(
+                        "{task_id} no first SSE event; retrying on another lane ({first_event_retries}/{FIRST_EVENT_RETRIES})"
+                    ),
+                );
+                match router.call(&task_id, &task_model, body.clone(), true).await {
+                    Ok(next) => {
+                        resp = next;
+                        continue;
+                    }
+                    Err(e) => {
+                        let payload = json!({"error": {"type": "upstream_retry_failed", "message": e.message()}});
+                        let _ = sink.event(payload.to_string().as_bytes());
+                        let _ = sink.event(b"[DONE]");
+                        errored = true;
+                        break 'attempts;
+                    }
+                }
+            }
+            if outcome.first_event_timed_out {
+                let payload = json!({"error": {"type": "upstream_first_event_timeout", "message": "upstream 200 sent no SSE event within the first-event window"}});
+                let _ = sink.event(payload.to_string().as_bytes());
+                let _ = sink.event(b"[DONE]");
+                errored = true;
+                usage = outcome.usage;
+                break 'attempts;
+            }
+            if outcome.think_only && think_retries < THINK_ONLY_RETRIES {
+                think_retries += 1;
                 let retry_body = Bytes::from(retry_body_after_empty(&body));
                 match router.call(&task_id, &task_model, retry_body, true).await {
                     Ok(next) => {
@@ -1821,6 +1862,7 @@ async fn relay_one(
             Err(_) if !final_attempt => RelayOutcome {
                 usage: Default::default(),
                 think_only: true,
+                first_event_timed_out: false,
             },
             Err(_) => {
                 let _ = sink.event(br#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);

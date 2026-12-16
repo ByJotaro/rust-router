@@ -155,10 +155,19 @@ impl LaneDriver for WarpPoolDriver {
         let pinned_account = self.lane_account(lane);
         let egress = driver_call(|| {
             if let Some(account) = pinned_account {
-                self.inner
-                    .start_with_account(lane.slot, socks, http, account)
-                    .map(info)
-                    .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+                if lane.avoid_account {
+                    // Redraw: keep the identity, move to another SS/SOCKS5
+                    // path so WARP hands out a different /64.
+                    self.inner
+                        .start_with_account_rotating_path(lane.slot, socks, http, account)
+                        .map(info)
+                        .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+                } else {
+                    self.inner
+                        .start_with_account(lane.slot, socks, http, account)
+                        .map(info)
+                        .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+                }
             } else {
                 self.inner
                     .start_avoiding(lane.slot, socks, http, avoid.as_deref())

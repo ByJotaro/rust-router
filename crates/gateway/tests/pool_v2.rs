@@ -82,6 +82,53 @@ async fn v2_acquire_release_and_rotate_use_the_lease_layer() {
 }
 
 #[tokio::test]
+async fn redraw_outcome_reports_the_replacement_proxy() {
+    let app = AxumRouter::new().route(
+        "/api/v1/pool/redraw",
+        post(|| async {
+            axum::Json(json!({
+                "id": "lane-7",
+                "state": "up",
+                "public_ip": "2a09:bac5:9:9::1",
+                "http_addr": "127.0.0.1:28060"
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = PoolClient::new_with_api(format!("http://{addr}"), None, "v2");
+    let outcome = client.redraw_outcome(Some("lane-7")).await.unwrap();
+    assert_eq!(outcome.lane_id, "lane-7");
+    assert_eq!(outcome.state, "up");
+    assert_eq!(outcome.proxy_url, "http://127.0.0.1:28060");
+}
+
+#[tokio::test]
+async fn redraw_outcome_without_http_addr_keeps_the_proxy_unknown() {
+    let app = AxumRouter::new().route(
+        "/api/v1/pool/redraw",
+        post(|| async {
+            axum::Json(json!({
+                "id": "lane-7",
+                "state": "up",
+                "public_ip": "2a09:bac5:9:9::1"
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = PoolClient::new_with_api(format!("http://{addr}"), None, "v2");
+    let outcome = client.redraw_outcome(Some("lane-7")).await.unwrap();
+    assert!(outcome.proxy_url.is_empty());
+}
+
+#[tokio::test]
 async fn empty_v2_batch_is_an_error_not_a_fake_lane() {
     let app = AxumRouter::new().route(
         "/api/v2/pool/acquire",

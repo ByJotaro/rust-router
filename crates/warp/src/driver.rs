@@ -273,6 +273,27 @@ impl WarpDriver {
         )
     }
 
+    /// Keep the WARP identity but move the lane to another SS/SOCKS5 path.
+    /// A redraw on the same path lands on the same colo and the same /64.
+    pub fn start_with_account_rotating_path(
+        &self,
+        slot: usize,
+        socks: SocketAddr,
+        http: SocketAddr,
+        account_dir: impl AsRef<Path>,
+    ) -> Result<EgressInfo, String> {
+        if let Some(selector) = &self.path_selector {
+            selector.rotate_away(&format!("slot-{slot}"));
+        }
+        self.start_inner(
+            slot,
+            socks,
+            http,
+            Some(account_dir.as_ref().to_path_buf()),
+            None,
+        )
+    }
+
     fn start_inner(
         &self,
         slot: usize,
@@ -304,6 +325,14 @@ impl WarpDriver {
         // duplicate binding, or two lanes asked for the same identity) is
         // replaced by a free one rather than failing the start.
         let account_dir = self.reserve_account(requested.as_deref(), avoid.as_deref())?;
+        // A redraw that asks for another identity also moves the lane to
+        // another SS/SOCKS5 path: the old path leads to the same WARP colo and
+        // the same burned /64 even under a fresh account.
+        if avoid.is_some() {
+            if let Some(selector) = &self.path_selector {
+                selector.rotate_away(&format!("slot-{slot}"));
+            }
+        }
         let outcome: Result<EgressInfo, String> = (|| {
             // Advance the endpoint on every (re)start of this slot, so a lane
             // that failed on one anycast endpoint does not retry the same one.

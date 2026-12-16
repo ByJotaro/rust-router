@@ -1786,21 +1786,16 @@ impl PanelApp {
                             // Go brand block: a 37.3 px text column with the
                             // 28 px mark centred on it, then the nav gap tuned
                             // to keep the first tab at y=81.3.
-                            let (mark, _) = ui.allocate_exact_size(
-                                Vec2::new(28.0, 37.3),
-                                Sense::hover(),
-                            );
+                            let (mark, _) =
+                                ui.allocate_exact_size(Vec2::new(28.0, 37.3), Sense::hover());
                             let logo = egui::Rect::from_min_size(
                                 egui::pos2(mark.left(), mark.top() + 4.65),
                                 Vec2::new(28.0, 28.0),
                             );
                             ui.painter()
                                 .rect_filled(logo, CornerRadius::same(8), p.accent);
-                            ui.painter().rect_filled(
-                                logo.shrink(8.5),
-                                CornerRadius::same(5),
-                                p.bg,
-                            );
+                            ui.painter()
+                                .rect_filled(logo.shrink(8.5), CornerRadius::same(5), p.bg);
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1850,8 +1845,8 @@ impl PanelApp {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if let Some((up, total)) = pool_footer {
-                                    let color = p.text;
-                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                            let color = p.text;
+                                            let (dot_rect, _) = ui.allocate_exact_size(
                                                 Vec2::new(9.0, 9.0),
                                                 Sense::hover(),
                                             );
@@ -2002,11 +1997,7 @@ impl PanelApp {
                                 );
                                 ui.add_space(5.0);
                                 ui.horizontal(|ui| {
-                                    dot(
-                                        ui,
-                                        if mode == ApiMode::Live { p.ok } else { p.warn },
-                                        3.0,
-                                    );
+                                    dot(ui, if mode == ApiMode::Live { p.ok } else { p.warn }, 3.0);
                                     ui.label(
                                         RichText::new(mode_badge(mode, lang))
                                             .size(9.5)
@@ -2078,10 +2069,9 @@ impl PanelApp {
                                     if ui
                                         .add(
                                             Button::new(
-                                                RichText::new(auto)
-                                                    .size(9.0)
-                                                    .monospace()
-                                                    .color(if auto_refresh { p.dim } else { p.warn }),
+                                                RichText::new(auto).size(9.0).monospace().color(
+                                                    if auto_refresh { p.dim } else { p.warn },
+                                                ),
                                             )
                                             .frame(false),
                                         )
@@ -2213,17 +2203,17 @@ impl PanelApp {
                                 let w = ui.available_width();
                                 ui.set_max_width((w - 24.0).max(320.0));
                                 match screen {
-                                Screen::Home => self.home2(ui),
-                                Screen::Providers => self.providers(ui),
-                                Screen::Keys => self.keys(ui),
-                                Screen::Pool => self.pool(ui),
-                                Screen::Logs => {}
-                                Screen::Settings => self.settings(ui),
-                                Screen::Network => self.network(ui),
-                                Screen::Usage => self.usage(ui),
-                                Screen::Combos => self.combos(ui),
-                                Screen::Config => self.config_screen(ui),
-                                Screen::ProviderDetail => self.provider_detail(ui),
+                                    Screen::Home => self.home2(ui),
+                                    Screen::Providers => self.providers(ui),
+                                    Screen::Keys => self.keys(ui),
+                                    Screen::Pool => self.pool(ui),
+                                    Screen::Logs => {}
+                                    Screen::Settings => self.settings(ui),
+                                    Screen::Network => self.network(ui),
+                                    Screen::Usage => self.usage(ui),
+                                    Screen::Combos => self.combos(ui),
+                                    Screen::Config => self.config_screen(ui),
+                                    Screen::ProviderDetail => self.provider_detail(ui),
                                 }
                             });
                     }
@@ -2484,10 +2474,7 @@ impl PanelApp {
                     &p,
                     tr(lang, "Провайдеры живы", "Providers healthy"),
                     &format!("{providers_healthy}/{providers_total}"),
-                    &format!(
-                        "{} open · {} down",
-                        open_breakers, providers_down
-                    ),
+                    &format!("{} open · {} down", open_breakers, providers_down),
                     p.text,
                 );
                 kpi(
@@ -2714,12 +2701,18 @@ impl PanelApp {
             });
             ui.add_space(8.0);
             card(ui, &p, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    // Align the toolbar rail with the provider grid below.
+                    ui.add_space(18.0);
                     ui.label(mono(tr(lang, "ПОИСК", "SEARCH"), 10.0, p.faint));
                     let search = TextEdit::singleline(&mut self.provider_q)
                         .hint_text(tr(lang, "имя, модель, хост", "name, model, host"))
                         .desired_width(240.0);
-                    name_widget(&ui.add(search), egui::accesskit::Role::Search, "provider search");
+                    name_widget(
+                        &ui.add(search),
+                        egui::accesskit::Role::Search,
+                        "provider search",
+                    );
                     ui.add_space(4.0);
                     for (filter, ru, en) in [
                         (ProviderFilter::All, "Все", "All"),
@@ -2732,9 +2725,19 @@ impl PanelApp {
                             self.provider_filter = filter;
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
                         if ui
-                            .button(tr(lang, "Проверить всё", "Healthcheck all"))
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(lang, "Проверить всё", "Healthcheck all"))
+                                        .size(10.5)
+                                        .color(p.text),
+                                )
+                                .fill(p.accent.gamma_multiply(0.10))
+                                .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.45)))
+                                .min_size(egui::vec2(0.0, 26.0)),
+                            )
                             .on_hover_text(tr(
                                 lang,
                                 "проверить маршруты всех провайдеров",
@@ -2815,16 +2818,13 @@ impl PanelApp {
                             .color(p.dim),
                         );
                         ui.add_space(6.0);
-                        if ui
-                            .button(tr(lang, "+ Провайдер", "+ Provider"))
-                            .clicked()
-                        {
+                        if ui.button(tr(lang, "+ Провайдер", "+ Provider")).clicked() {
                             open_add = true;
                         }
                     });
                     ui.add_space(18.0);
                 } else {
-                    let cols = filtered.len().min(if ui.available_width() >= 980.0 {
+                    let cols = filtered.len().min(if ui.available_width() >= 1200.0 {
                         3
                     } else if ui.available_width() >= 620.0 {
                         2
@@ -2832,9 +2832,8 @@ impl PanelApp {
                         1
                     });
                     let gap = 8.0;
-                    let width = ((ui.available_width() - gap * (cols - 1) as f32)
-                        / cols as f32)
-                        .max(240.0);
+                    let width =
+                        ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(240.0);
                     let old_spacing_y = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for chunk in filtered.chunks(cols) {
@@ -2857,23 +2856,10 @@ impl PanelApp {
                                 ui.add_space(pad);
                             }
                             for provider in chunk {
-                                provider_card(
-                                    ui,
-                                    &p,
-                                    lang,
-                                    provider,
-                                    width,
-                                    &mut open_provider,
-                                );
+                                provider_card(ui, &p, lang, provider, width, &mut open_provider);
                             }
                             if fill_tile {
-                                provider_add_tile(
-                                    ui,
-                                    &p,
-                                    lang,
-                                    width,
-                                    &mut open_add,
-                                );
+                                provider_add_tile(ui, &p, lang, width, &mut open_add);
                             }
                         });
                         ui.add_space(gap);
@@ -3050,11 +3036,11 @@ impl PanelApp {
                         .color(p.warn),
                 );
             }
-                let active = snap
-                    .keys
-                    .iter()
-                    .filter(|k| k.state() == KeyState::Active)
-                    .count();
+            let active = snap
+                .keys
+                .iter()
+                .filter(|k| k.state() == KeyState::Active)
+                .count();
             let revoked = snap.keys.iter().filter(|k| k.revoked).count();
             let reqs: i64 = snap.keys.iter().map(|k| k.usage_reqs).sum();
             let spend: i64 = snap.keys.iter().map(|k| k.usage_cents).sum();
@@ -3104,7 +3090,11 @@ impl PanelApp {
                     tr(lang, "Расход", "Spend"),
                     &spend_value,
                     if usage_available {
-                        tr(lang, "сумма по ключам · всё время", "key counters · all time")
+                        tr(
+                            lang,
+                            "сумма по ключам · всё время",
+                            "key counters · all time",
+                        )
                     } else {
                         tr(lang, "сервер не учитывает", "not tracked by server")
                     },
@@ -3155,11 +3145,13 @@ impl PanelApp {
                                     });
                                     key_cell(ui, KEY_COL_MODELS, |ui| {
                                         let models = if key.models.is_empty() {
-                                            tr(lang, "все / wildcard", "all / wildcard")
-                                                .to_owned()
+                                            tr(lang, "все / wildcard", "all / wildcard").to_owned()
                                         } else {
-                                            let first =
-                                                key.models.first().map(String::as_str).unwrap_or("");
+                                            let first = key
+                                                .models
+                                                .first()
+                                                .map(String::as_str)
+                                                .unwrap_or("");
                                             if key.models.len() > 1 {
                                                 format!("{} +{}", first, key.models.len() - 1)
                                             } else {
@@ -3174,11 +3166,13 @@ impl PanelApp {
                                             )
                                             .truncate(),
                                         )
-                                        .on_hover_text(if key.models.is_empty() {
-                                            tr(lang, "все модели", "all models").to_owned()
-                                        } else {
-                                            key.models.join(", ")
-                                        });
+                                        .on_hover_text(
+                                            if key.models.is_empty() {
+                                                tr(lang, "все модели", "all models").to_owned()
+                                            } else {
+                                                key.models.join(", ")
+                                            },
+                                        );
                                     });
                                     key_cell(ui, KEY_COL_TOKENS, |ui| {
                                         if usage_available {
@@ -3186,9 +3180,7 @@ impl PanelApp {
                                                 ui.label(
                                                     RichText::new(format!(
                                                         "{} / {}",
-                                                        compact_int(
-                                                            key.usage_tokens.max(0) as u64
-                                                        ),
+                                                        compact_int(key.usage_tokens.max(0) as u64),
                                                         if key.quota_tokens > 0 {
                                                             compact_int(key.quota_tokens as u64)
                                                         } else {
@@ -3263,19 +3255,19 @@ impl PanelApp {
                                     });
                                     key_cell_actions(ui, KEY_COL_ACTIONS, |ui| {
                                         if key.revoked {
-                                            ui.label(
-                                                RichText::new("—").size(11.0).color(p.faint),
-                                            );
+                                            ui.label(RichText::new("—").size(11.0).color(p.faint));
                                         } else {
                                             if ui
                                                 .button(
-                                                    RichText::new(if self.revoke_armed.as_deref()
-                                                        == Some(key.name.as_str())
-                                                    {
-                                                        tr(lang, "Точно?", "Confirm?")
-                                                    } else {
-                                                        tr(lang, "Отозвать", "Revoke")
-                                                    })
+                                                    RichText::new(
+                                                        if self.revoke_armed.as_deref()
+                                                            == Some(key.name.as_str())
+                                                        {
+                                                            tr(lang, "Точно?", "Confirm?")
+                                                        } else {
+                                                            tr(lang, "Отозвать", "Revoke")
+                                                        },
+                                                    )
                                                     .size(11.0),
                                                 )
                                                 .clicked()
@@ -3288,8 +3280,7 @@ impl PanelApp {
                                                         name: key.name.clone(),
                                                     });
                                                 } else {
-                                                    self.revoke_armed =
-                                                        Some(key.name.clone());
+                                                    self.revoke_armed = Some(key.name.clone());
                                                 }
                                             }
                                             if ui
@@ -3570,7 +3561,11 @@ impl PanelApp {
                 "n/a".to_owned()
             };
             let fail_sub = if available {
-                format!("{} {}", compact_int(pool.acquire_ok), tr(lang, "успешно", "ok"))
+                format!(
+                    "{} {}",
+                    compact_int(pool.acquire_ok),
+                    tr(lang, "успешно", "ok")
+                )
             } else {
                 pool_reason
                     .map(|r| truncate_text(r, 62))
@@ -3628,7 +3623,11 @@ impl PanelApp {
                     ui,
                     &p,
                     tr(lang, "Доступность", "Availability"),
-                    tr(lang, "90 минут · количество линий", "last 90 minutes · lane count"),
+                    tr(
+                        lang,
+                        "90 минут · количество линий",
+                        "last 90 minutes · lane count",
+                    ),
                 );
                 if !available && pool.total == 0 {
                     ui.label(
@@ -3646,10 +3645,7 @@ impl PanelApp {
                         .color(p.faint),
                     );
                 } else {
-                    let (left, right) = (
-                        tr(lang, "−90 мин", "−90 min"),
-                        tr(lang, "сейчас", "now"),
-                    );
+                    let (left, right) = (tr(lang, "−90 мин", "−90 min"), tr(lang, "сейчас", "now"));
                     mini_chart(
                         ui,
                         &p,
@@ -3745,74 +3741,96 @@ impl PanelApp {
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
                         .show(ui, |ui| {
-                    egui::Grid::new("lanes-grid")
-                        .num_columns(8)
-                        .spacing([gap, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            let headers = [
-                                tr(lang, "Линия", "Lane"),
-                                tr(lang, "Прокси", "Proxy"),
-                                tr(lang, "Выход", "Exit IP"),
-                                "/64",
-                                tr(lang, "Статус", "State"),
-                                tr(lang, "Балл", "Score"),
-                                tr(lang, "Последний OK", "Last OK"),
-                                tr(lang, "Ошибка", "Error"),
-                            ];
-                            for (i, label) in headers.iter().enumerate() {
-                                table_cell_text(
-                                    ui,
-                                    widths[i],
-                                    i == 5 || i == 6,
-                                    label,
-                                    10.0,
-                                    p.faint,
-                                );
-                            }
-                            ui.end_row();
-                            for lane in &pool.lanes {
-                                table_cell_text(ui, widths[0], false, &lane.id, 11.0, p.text);
-                                table_cell_text(ui, widths[1], false, &lane.proxy, 10.5, p.dim);
-                                let ip = if lane.public_ip.is_empty() {
-                                    "—"
-                                } else {
-                                    &lane.public_ip
-                                };
-                                table_cell_text(ui, widths[2], false, ip, 10.5, p.text);
-                                table_cell_text(ui, widths[3], false, &lane.group64, 10.5, p.dim);
-                                table_cell(ui, widths[4], false, |ui| {
-                                    lane_state_chip(ui, &p, lang, lane.state);
+                            egui::Grid::new("lanes-grid")
+                                .num_columns(8)
+                                .spacing([gap, 4.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    let headers = [
+                                        tr(lang, "Линия", "Lane"),
+                                        tr(lang, "Прокси", "Proxy"),
+                                        tr(lang, "Выход", "Exit IP"),
+                                        "/64",
+                                        tr(lang, "Статус", "State"),
+                                        tr(lang, "Балл", "Score"),
+                                        tr(lang, "Последний OK", "Last OK"),
+                                        tr(lang, "Ошибка", "Error"),
+                                    ];
+                                    for (i, label) in headers.iter().enumerate() {
+                                        table_cell_text(
+                                            ui,
+                                            widths[i],
+                                            i == 5 || i == 6,
+                                            label,
+                                            10.0,
+                                            p.faint,
+                                        );
+                                    }
+                                    ui.end_row();
+                                    for lane in &pool.lanes {
+                                        table_cell_text(
+                                            ui, widths[0], false, &lane.id, 11.0, p.text,
+                                        );
+                                        table_cell_text(
+                                            ui,
+                                            widths[1],
+                                            false,
+                                            &lane.proxy,
+                                            10.5,
+                                            p.dim,
+                                        );
+                                        let ip = if lane.public_ip.is_empty() {
+                                            "—"
+                                        } else {
+                                            &lane.public_ip
+                                        };
+                                        table_cell_text(ui, widths[2], false, ip, 10.5, p.text);
+                                        table_cell_text(
+                                            ui,
+                                            widths[3],
+                                            false,
+                                            &lane.group64,
+                                            10.5,
+                                            p.dim,
+                                        );
+                                        table_cell(ui, widths[4], false, |ui| {
+                                            lane_state_chip(ui, &p, lang, lane.state);
+                                        });
+                                        table_cell_text(
+                                            ui,
+                                            widths[5],
+                                            true,
+                                            &format!("{:.2}", lane.score),
+                                            11.0,
+                                            if lane.score >= 0.8 { p.ok } else { p.warn },
+                                        );
+                                        let last = lane
+                                            .last_ok_ms
+                                            .map(|ts| {
+                                                format_age_lang(snap.generated_at_ms, ts, lang)
+                                            })
+                                            .unwrap_or_else(|| "—".to_owned());
+                                        table_cell_text(ui, widths[6], true, &last, 10.5, p.dim);
+                                        let err = if lane.last_error.is_empty() {
+                                            "—"
+                                        } else {
+                                            &lane.last_error
+                                        };
+                                        table_cell_text(
+                                            ui,
+                                            widths[7],
+                                            false,
+                                            err,
+                                            10.5,
+                                            if lane.last_error.is_empty() {
+                                                p.faint
+                                            } else {
+                                                p.err
+                                            },
+                                        );
+                                        ui.end_row();
+                                    }
                                 });
-                                table_cell_text(
-                                    ui,
-                                    widths[5],
-                                    true,
-                                    &format!("{:.2}", lane.score),
-                                    11.0,
-                                    if lane.score >= 0.8 { p.ok } else { p.warn },
-                                );
-                                let last = lane
-                                    .last_ok_ms
-                                    .map(|ts| format_age_lang(snap.generated_at_ms, ts, lang))
-                                    .unwrap_or_else(|| "—".to_owned());
-                                table_cell_text(ui, widths[6], true, &last, 10.5, p.dim);
-                                let err = if lane.last_error.is_empty() {
-                                    "—"
-                                } else {
-                                    &lane.last_error
-                                };
-                                table_cell_text(
-                                    ui,
-                                    widths[7],
-                                    false,
-                                    err,
-                                    10.5,
-                                    if lane.last_error.is_empty() { p.faint } else { p.err },
-                                );
-                                ui.end_row();
-                            }
-                        });
                         });
                 }
             });
@@ -4418,16 +4436,16 @@ impl PanelApp {
         } else {
             snapshot.servers.len().to_string()
         };
-    let servers_sub = match &snapshot.servers_error {
-        Some(err) => truncate_text(&err.render(), 58),
-        None => {
-            let count = snapshot.servers.iter().filter(|s| s.up()).count();
-            match lang {
-                Lang::Ru => format!("{}: {}", tr(lang, "поднято", "up"), count),
-                Lang::En => format!("{} up", count),
+        let servers_sub = match &snapshot.servers_error {
+            Some(err) => truncate_text(&err.render(), 58),
+            None => {
+                let count = snapshot.servers.iter().filter(|s| s.up()).count();
+                match lang {
+                    Lang::Ru => format!("{}: {}", tr(lang, "поднято", "up"), count),
+                    Lang::En => format!("{} up", count),
+                }
             }
-        }
-    };
+        };
         let (pool_value, pool_sub) = match (&snapshot.pool_error, &snapshot.pool) {
             (Some(err), _) => ("n/a".to_owned(), truncate_text(&err.render(), 58)),
             (None, Some(pool_view)) => (
@@ -4641,10 +4659,9 @@ impl PanelApp {
                         .inner_margin(Margin::same(2))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for (mode_name, mode_text) in [
-                                ("proxy", tr(lang, "прокси", "proxy")),
-                                ("vpn", "VPN"),
-                            ] {
+                            for (mode_name, mode_text) in
+                                [("proxy", tr(lang, "прокси", "proxy")), ("vpn", "VPN")]
+                            {
                                 let selected = pool.warp_mode == mode_name;
                                 let segment = Button::new(
                                     RichText::new(mode_text)
@@ -4864,16 +4881,10 @@ impl PanelApp {
                                         tr(lang, "Создан", "Created"),
                                     ] {
                                         ui.label(
-                                            RichText::new(label)
-                                                .size(10.0)
-                                                .color(p.faint)
-                                                .strong(),
+                                            RichText::new(label).size(10.0).color(p.faint).strong(),
                                         );
                                     }
-                                    ui.allocate_exact_size(
-                                        egui::vec2(fill_w, 1.0),
-                                        Sense::hover(),
-                                    );
+                                    ui.allocate_exact_size(egui::vec2(fill_w, 1.0), Sense::hover());
                                     ui.label(
                                         RichText::new(tr(lang, "Действия", "Actions"))
                                             .size(10.0)
@@ -4907,51 +4918,64 @@ impl PanelApp {
                                             egui::vec2(fill_w, 1.0),
                                             Sense::hover(),
                                         );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let armed = pool.armed_delete.as_deref()
-                                                == Some(account.id.as_str());
-                                            let label = if armed {
-                                                tr(lang, "Удалить? ещё раз", "Delete? click again")
-                                            } else {
-                                                tr(lang, "Удалить", "Delete")
-                                            };
-                                            let delete = Button::new(RichText::new(label).color(p.err))
-                                                .fill(if armed {
-                                                    p.err.gamma_multiply(0.22)
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let armed = pool.armed_delete.as_deref()
+                                                    == Some(account.id.as_str());
+                                                let label = if armed {
+                                                    tr(
+                                                        lang,
+                                                        "Удалить? ещё раз",
+                                                        "Delete? click again",
+                                                    )
                                                 } else {
-                                                    p.err.gamma_multiply(0.06)
-                                                })
-                                                .stroke(Stroke::new(
-                                                    1.0,
-                                                    p.err.gamma_multiply(if armed { 0.8 } else { 0.35 }),
-                                                ));
-                                            if ui.add(delete).clicked() {
-                                                if armed {
-                                                    pending = Some(PoolAction::DeleteAccount {
+                                                    tr(lang, "Удалить", "Delete")
+                                                };
+                                                let delete =
+                                                    Button::new(RichText::new(label).color(p.err))
+                                                        .fill(if armed {
+                                                            p.err.gamma_multiply(0.22)
+                                                        } else {
+                                                            p.err.gamma_multiply(0.06)
+                                                        })
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            p.err.gamma_multiply(if armed {
+                                                                0.8
+                                                            } else {
+                                                                0.35
+                                                            }),
+                                                        ));
+                                                if ui.add(delete).clicked() {
+                                                    if armed {
+                                                        pending = Some(PoolAction::DeleteAccount {
+                                                            id: account.id.clone(),
+                                                        });
+                                                        pool.armed_delete = None;
+                                                    } else {
+                                                        pool.armed_delete =
+                                                            Some(account.id.clone());
+                                                    }
+                                                }
+                                                if armed && ui.small_button("×").clicked() {
+                                                    pool.armed_delete = None;
+                                                }
+                                                let set_active = ui.add_enabled(
+                                                    !account.active,
+                                                    Button::new(tr(
+                                                        lang,
+                                                        "Активировать",
+                                                        "Activate",
+                                                    )),
+                                                );
+                                                if set_active.clicked() {
+                                                    pending = Some(PoolAction::SetActive {
                                                         id: account.id.clone(),
                                                     });
-                                                    pool.armed_delete = None;
-                                                } else {
-                                                    pool.armed_delete = Some(account.id.clone());
                                                 }
-                                            }
-                                            if armed && ui.small_button("×").clicked() {
-                                                pool.armed_delete = None;
-                                            }
-                                            let set_active = ui.add_enabled(
-                                                !account.active,
-                                                Button::new(tr(
-                                                    lang,
-                                                    "Активировать",
-                                                    "Activate",
-                                                )),
-                                            );
-                                            if set_active.clicked() {
-                                                pending = Some(PoolAction::SetActive {
-                                                    id: account.id.clone(),
-                                                });
-                                            }
-                                        });
+                                            },
+                                        );
                                         ui.end_row();
                                     }
                                 });
@@ -5633,64 +5657,69 @@ impl PanelApp {
         let mode = self.mode();
         let snap = self.snap.as_ref().unwrap();
         let branch = self.journal.branch;
-    let (row_count, row_suffix) = match branch {
-        crate::journal::LogsBranch::Daemon => (
-            snap.logs.len(),
-            tr(lang, "в буфере", "in buffer"),
-        ),
-        crate::journal::LogsBranch::Request => (
-            snap.requests.len(),
-            tr(lang, "в снимке", "in snapshot"),
-        ),
-        crate::journal::LogsBranch::Egress => (
-            self.journal.egress.len(),
-            tr(lang, "журнала", "egress"),
-        ),
-    };
-    // The branch belongs in the accent half of the hero; the long
-    // "демон · фильтры и поиск" line read as a second 25 px title.
-    let (branch_title, subtitle) = match branch {
-        crate::journal::LogsBranch::Daemon => (
-            tr(lang, "Демон", "Daemon"),
-            tr(lang, "фильтры и поиск", "filters and search"),
-        ),
-        crate::journal::LogsBranch::Request => (
-            tr(lang, "Запросы", "Requests"),
-            tr(lang, "журнал запросов и egress", "requests and egress"),
-        ),
-        crate::journal::LogsBranch::Egress => (
-            "Egress",
-            tr(lang, "маршруты и линии", "routes and lanes"),
-        ),
-    };
-    let sub = format!("{subtitle} · {} {row_suffix}", rows_label(lang, row_count));
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                mono(
-                    &format!("AI-ROUTER · {}", tr(lang, "ЖУРНАЛЫ", "JOURNALS")),
-                    9.5,
-                    p.accent,
-                )
-                .strong(),
-            );
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr(lang, "Журналы", "Logs")).size(24.0).strong().color(p.text));
-                ui.label(RichText::new(branch_title).size(24.0).strong().color(p.accent));
+        let (row_count, row_suffix) = match branch {
+            crate::journal::LogsBranch::Daemon => {
+                (snap.logs.len(), tr(lang, "в буфере", "in buffer"))
+            }
+            crate::journal::LogsBranch::Request => {
+                (snap.requests.len(), tr(lang, "в снимке", "in snapshot"))
+            }
+            crate::journal::LogsBranch::Egress => {
+                (self.journal.egress.len(), tr(lang, "журнала", "egress"))
+            }
+        };
+        // The branch belongs in the accent half of the hero; the long
+        // "демон · фильтры и поиск" line read as a second 25 px title.
+        let (branch_title, subtitle) = match branch {
+            crate::journal::LogsBranch::Daemon => {
+                ("", tr(lang, "фильтры и поиск", "filters and search"))
+            }
+            crate::journal::LogsBranch::Request => (
+                tr(lang, "запросов", "requests"),
+                tr(lang, "журнал запросов и egress", "requests and egress"),
+            ),
+            crate::journal::LogsBranch::Egress => {
+                ("egress", tr(lang, "маршруты и линии", "routes and lanes"))
+            }
+        };
+        let sub = format!("{subtitle} · {} {row_suffix}", rows_label(lang, row_count));
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    mono(
+                        &format!("AI-ROUTER · {}", tr(lang, "ЖУРНАЛЫ", "JOURNALS")),
+                        9.5,
+                        p.accent,
+                    )
+                    .strong(),
+                );
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "Журнал", "Log"))
+                            .size(24.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(" {branch_title}"))
+                            .size(24.0)
+                            .strong()
+                            .color(p.accent),
+                    );
+                });
+                ui.label(RichText::new(&sub).size(11.0).color(p.faint));
             });
-            ui.label(RichText::new(&sub).size(11.0).color(p.faint));
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                outline_pill(
+                    ui,
+                    &p,
+                    mode_badge(mode, lang),
+                    if mode == ApiMode::Mock { p.info } else { p.ok },
+                );
+            });
         });
-        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-            outline_pill(
-                ui,
-                &p,
-                mode_badge(mode, lang),
-                if mode == ApiMode::Mock { p.info } else { p.ok },
-            );
-        });
-    });
-    ui.add_space(10.0);
+        ui.add_space(10.0);
         ui.add_space(2.0);
         Frame::new()
             .fill(p.bg)
@@ -5781,16 +5810,20 @@ impl PanelApp {
                 (LevelFilter::Warn, "Предупр", "Warn"),
                 (LevelFilter::Error, "Ошибки", "Error"),
             ] {
-                if ui
-                    .selectable_label(self.logs.level == filter, tr(lang, ru, en))
-                    .clicked()
-                {
+                if filter_chip(ui, &p, tr(lang, ru, en), self.logs.level == filter, 58.0) {
                     self.logs.level = filter;
                     self.logs.dirty = true;
                 }
             }
             ui.add_space(6.0);
-            ui.checkbox(&mut self.logs.follow, tr(lang, "Хвост", "Follow"));
+            let follow_label = if self.logs.follow {
+                tr(lang, "Хвост вкл", "Follow on")
+            } else {
+                tr(lang, "Хвост", "Follow")
+            };
+            if filter_chip(ui, &p, follow_label, self.logs.follow, 76.0) {
+                self.logs.follow = !self.logs.follow;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -5818,19 +5851,19 @@ impl PanelApp {
                 // tail ends on a complete log line.
                 let viewport_h = (ui.available_height() - 12.0).max(120.0);
                 let viewport_h = ((viewport_h / row_h).floor().max(1.0)) * row_h;
-                    ScrollArea::vertical()
-                        .id_salt("logs-scroll")
-                        .auto_shrink([false, false])
-                        .max_height(viewport_h)
-                        .stick_to_bottom(self.logs.follow)
-                        .show_rows(ui, row_h, self.logs.filtered.len(), |ui, range| {
-                            for row in range {
-                                let Some(entry) = snap.logs.get(self.logs.filtered[row]) else {
-                                    continue;
-                                };
-                                log_row(ui, &p, entry, row_h);
-                            }
-                        });
+                ScrollArea::vertical()
+                    .id_salt("logs-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(viewport_h)
+                    .stick_to_bottom(self.logs.follow)
+                    .show_rows(ui, row_h, self.logs.filtered.len(), |ui, range| {
+                        for row in range {
+                            let Some(entry) = snap.logs.get(self.logs.filtered[row]) else {
+                                continue;
+                            };
+                            log_row(ui, &p, entry, row_h);
+                        }
+                    });
             });
     }
 
@@ -5875,7 +5908,11 @@ impl PanelApp {
                     "model, provider, error, id",
                 ))
                 .desired_width(246.0);
-            name_widget(&ui.add(search), egui::accesskit::Role::Search, "journal search");
+            name_widget(
+                &ui.add(search),
+                egui::accesskit::Role::Search,
+                "journal search",
+            );
             ui.add_space(2.0);
             if journal_level_chip(
                 ui,
@@ -5989,54 +6026,60 @@ impl PanelApp {
                 .color(p.dim),
             );
         }
-        egui::CollapsingHeader::new(
-            RichText::new(tr(lang, "Серверные фильтры", "Server filters"))
-                .size(10.5)
-                .color(p.dim),
-        )
-        .id_salt("journal-server-filters")
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let f = &mut self.journal.filters;
-                ui.label(tr(lang, "Модель", "Model"));
-                ui.add(
-                    TextEdit::singleline(&mut f.model)
-                        .desired_width(140.0)
-                        .hint_text("muse"),
-                );
-                ui.label(tr(lang, "Статус", "Status"));
-                ui.add(
-                    TextEdit::singleline(&mut f.status)
-                        .desired_width(90.0)
-                        .hint_text("ok / error"),
-                );
-                ui.label(tr(lang, "С даты", "Since"));
-                ui.add(
-                    TextEdit::singleline(&mut f.since)
-                        .desired_width(120.0)
-                        .hint_text("2026-12-11"),
-                );
-                ui.label(tr(lang, "Текст", "Text"));
-                ui.add(
-                    TextEdit::singleline(&mut f.q)
-                        .desired_width(150.0)
-                        .hint_text("trace / error"),
-                );
-                ui.label("limit");
-                ui.add(egui::DragValue::new(&mut self.journal.limit).range(1..=2_000));
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(tr(lang, "Найти", "Query")).clicked() {
-                    self.journal.offset = 0;
-                    self.journal.loading = true;
-                    pending.push(self.journal.query_action());
-                }
-                if ui
-                    .button(tr(lang, "Сбросить фильтры", "Reset filters"))
-                    .clicked()
-                {
-                    self.journal.filters = crate::journal::JournalFilters::default();
-                }
+        // Keep the server filters on the surface. A collapsed CollapsingHeader
+        // floated alone between the chips and the table and read as an empty
+        // 112 px band; a caption row is denser and the fields stay optional.
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "СЕРВЕРНЫЕ ФИЛЬТРЫ", "SERVER FILTERS"))
+                    .size(8.5)
+                    .monospace()
+                    .color(p.faint),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let f = &mut self.journal.filters;
+            ui.label(tr(lang, "Модель", "Model"));
+            ui.add(
+                TextEdit::singleline(&mut f.model)
+                    .desired_width(140.0)
+                    .hint_text("muse"),
+            );
+            ui.label(tr(lang, "Статус", "Status"));
+            ui.add(
+                TextEdit::singleline(&mut f.status)
+                    .desired_width(90.0)
+                    .hint_text("ok / error"),
+            );
+            ui.label(tr(lang, "С даты", "Since"));
+            ui.add(
+                TextEdit::singleline(&mut f.since)
+                    .desired_width(120.0)
+                    .hint_text("2026-12-11"),
+            );
+            ui.label(tr(lang, "Текст", "Text"));
+            ui.add(
+                TextEdit::singleline(&mut f.q)
+                    .desired_width(150.0)
+                    .hint_text("trace / error"),
+            );
+            ui.label("limit");
+            ui.add(egui::DragValue::new(&mut self.journal.limit).range(1..=2_000));
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr(lang, "Найти", "Query")).clicked() {
+                self.journal.offset = 0;
+                self.journal.loading = true;
+                pending.push(self.journal.query_action());
+            }
+            if ui
+                .button(tr(lang, "Сбросить фильтры", "Reset filters"))
+                .clicked()
+            {
+                self.journal.filters = crate::journal::JournalFilters::default();
+            }
+            if self.journal.source != crate::journal::JournalSource::Snapshot {
                 if ui
                     .add_enabled(self.journal.can_prev(), Button::new("‹"))
                     .clicked()
@@ -6049,8 +6092,7 @@ impl PanelApp {
                     RichText::new(format!(
                         "{}–{} / {}",
                         self.journal.offset + 1,
-                        (self.journal.offset + self.journal.limit)
-                            .min(self.journal.total as u32),
+                        (self.journal.offset + self.journal.limit).min(self.journal.total as u32),
                         compact_int(self.journal.total)
                     ))
                     .size(9.5)
@@ -6065,7 +6107,7 @@ impl PanelApp {
                     self.journal.loading = true;
                     pending.push(self.journal.query_action());
                 }
-            });
+            }
         });
         ui.add_space(5.0);
         let visible: Vec<&RequestRow> = searched
@@ -6080,211 +6122,181 @@ impl PanelApp {
             .collect();
         journal_ribbon(ui, p, lang, &visible);
         let rows = visible;
-        Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, p.stroke))
-            .corner_radius(CORNER)
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_max_width(ui.available_width());
-                // Sticky header: it lives outside the vertical scroller, so
-                // the column names stay put while rows scroll underneath.
-                // Widths are rebalanced at 1280: the old 64/82/638/118/68/78/52
-                // layout gave MODEL 638 px and left every numeric header
-                // left-aligned in an otherwise numeric table.
-                let table_w = ui.available_width().max(640.0);
-                let fixed = 62.0 + 74.0 + 140.0 + 86.0 + 156.0 + 60.0 + 74.0 + 44.0;
-                let widths: [f32; 9] = [
-                    62.0,
-                    74.0,
-                    (table_w - fixed).max(220.0),
-                    140.0,
-                    86.0,
-                    156.0,
-                    60.0,
-                    74.0,
-                    44.0,
-                ];
-                let total_w: f32 = widths.iter().sum();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (i, label) in [
-                        tr(lang, "ВРЕМЯ", "TIME"),
-                        tr(lang, "СТАТУС", "STATUS"),
-                        tr(lang, "МОДЕЛЬ", "MODEL"),
-                        tr(lang, "ПРОВАЙДЕР", "PROVIDER"),
-                        tr(lang, "ЛИНИЯ", "LANE"),
-                        "IP",
-                        tr(lang, "ДЛИТ.", "DUR."),
-                        tr(lang, "ТОКЕНЫ", "TOKENS"),
-                        "HTTP",
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if i >= 6 {
-                            journal_cell_right(ui, widths[i], |ui| {
-                                ui.label(mono(label, 9.5, p.dim));
-                            });
-                        } else {
-                            journal_cell(ui, widths[i], |ui| {
-                                ui.label(mono(label, 9.5, p.dim));
-                            });
-                        }
+        ui.scope(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_max_width(ui.available_width());
+            // Sticky header: it lives outside the vertical scroller, so
+            // the column names stay put while rows scroll underneath.
+            // Widths are rebalanced at 1280: the old 64/82/638/118/68/78/52
+            // layout gave MODEL 638 px and left every numeric header
+            // left-aligned in an otherwise numeric table.
+            let table_w = ui.available_width().max(640.0);
+            let fixed = 62.0 + 74.0 + 140.0 + 86.0 + 156.0 + 60.0 + 74.0 + 44.0;
+            let widths: [f32; 9] = [
+                62.0,
+                74.0,
+                (table_w - fixed).max(220.0),
+                140.0,
+                86.0,
+                156.0,
+                60.0,
+                74.0,
+                44.0,
+            ];
+            let total_w: f32 = widths.iter().sum();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (i, label) in [
+                    tr(lang, "ВРЕМЯ", "TIME"),
+                    tr(lang, "СТАТУС", "STATUS"),
+                    tr(lang, "МОДЕЛЬ", "MODEL"),
+                    tr(lang, "ПРОВАЙДЕР", "PROVIDER"),
+                    tr(lang, "ЛИНИЯ", "LANE"),
+                    "IP",
+                    tr(lang, "ДЛИТ.", "DUR."),
+                    tr(lang, "ТОКЕНЫ", "TOKENS"),
+                    "HTTP",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i >= 6 {
+                        journal_cell_right(ui, widths[i], |ui| {
+                            ui.label(mono(label, 9.5, p.dim));
+                        });
+                    } else {
+                        journal_cell(ui, widths[i], |ui| {
+                            ui.label(mono(label, 9.5, p.dim));
+                        });
                     }
-                });
-                let (line, _) =
-                    ui.allocate_exact_size(egui::vec2(total_w, 1.0), Sense::hover());
-                ui.painter().rect_filled(
-                    line,
-                    CornerRadius::same(0),
-                    p.stroke.gamma_multiply(0.5),
-                );
-                ScrollArea::vertical()
-                    .id_salt("request-journal-scroll")
-                    .max_height((ui.available_height() - 38.0).max(100.0))
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for row in rows.iter().copied() {
-                            let level = journal_level(row);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                journal_cell(ui, widths[0], |ui| {
-                                    if ui
-                                        .link(mono(&journal_time(row), 10.0, p.dim))
-                                        .on_hover_text(row.time_label())
-                                        .clicked()
-                                    {
-                                        pending.push(UiAction::RequestDetail { id: row.id });
-                                    }
-                                });
-                                journal_cell(ui, widths[1], |ui| {
-                                    let status =
-                                        journal_status_chip(ui, p, lang, row, level);
-                                    if status.clicked() {
-                                        pending.push(UiAction::RequestDetail { id: row.id });
-                                    }
-                                });
-                                journal_cell(ui, widths[2], |ui| {
-                                    let model = if row.requested_model.is_empty() {
-                                        row.model.as_str()
-                                    } else {
-                                        row.requested_model.as_str()
-                                    };
-                                    ui.label(mono(
-                                        &truncate_text(model, 42),
-                                        10.0,
-                                        p.text,
-                                    ))
+                }
+            });
+            let (line, _) = ui.allocate_exact_size(egui::vec2(total_w, 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(line, CornerRadius::same(0), p.stroke.gamma_multiply(0.5));
+            ScrollArea::vertical()
+                .id_salt("request-journal-scroll")
+                .max_height((ui.available_height() - 38.0).max(100.0))
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for row in rows.iter().copied() {
+                        let level = journal_level(row);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            journal_cell(ui, widths[0], |ui| {
+                                if ui
+                                    .link(mono(&journal_time(row), 10.0, p.dim))
+                                    .on_hover_text(row.time_label())
+                                    .clicked()
+                                {
+                                    pending.push(UiAction::RequestDetail { id: row.id });
+                                }
+                            });
+                            journal_cell(ui, widths[1], |ui| {
+                                let status = journal_status_chip(ui, p, lang, row, level);
+                                if status.clicked() {
+                                    pending.push(UiAction::RequestDetail { id: row.id });
+                                }
+                            });
+                            journal_cell(ui, widths[2], |ui| {
+                                let model = if row.requested_model.is_empty() {
+                                    row.model.as_str()
+                                } else {
+                                    row.requested_model.as_str()
+                                };
+                                ui.label(mono(&truncate_text(model, 42), 10.0, p.text))
                                     .on_hover_text(format!(
                                         "{}\nid {}\nlane {}\nip {}\nacc {}",
-                                        row.model,
-                                        row.id,
-                                        row.lane_id,
-                                        row.public_ip,
-                                        row.account
+                                        row.model, row.id, row.lane_id, row.public_ip, row.account
                                     ));
-                                });
-                                journal_cell(ui, widths[3], |ui| {
-                                    let provider = if row.provider.is_empty() {
-                                        "—"
-                                    } else {
-                                        row.provider.as_str()
-                                    };
-                                    ui.add(
-                                        Label::new(mono(provider, 10.0, p.dim))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(provider);
-                                });
-                                journal_cell(ui, widths[4], |ui| {
-                                    let lane = if row.lane_id.is_empty() {
-                                        "—"
-                                    } else {
-                                        row.lane_id.as_str()
-                                    };
-                                    ui.add(Label::new(mono(lane, 9.5, p.faint)).truncate())
-                                        .on_hover_text(lane);
-                                });
-                                journal_cell(ui, widths[5], |ui| {
-                                    let ip = if row.public_ip.is_empty() {
-                                        "—"
-                                    } else {
-                                        row.public_ip.as_str()
-                                    };
-                                    ui.add(Label::new(mono(ip, 9.5, p.dim)).truncate())
-                                        .on_hover_text(format!(
-                                            "{}\n{}",
-                                            row.public_ip, row.group64
-                                        ));
-                                });
-                                journal_cell_right(ui, widths[6], |ui| {
-                                    let duration =
-                                        row.duration_ms.max(row.waited_ms.max(0) as u64);
-                                    ui.label(mono(
-                                        &human_ms(duration),
-                                        10.0,
-                                        if level == JournalLevel::Warn
-                                            || level == JournalLevel::Err
-                                        {
-                                            p.warn
-                                        } else {
-                                            p.faint
-                                        },
-                                    ));
-                                });
-                                journal_cell_right(ui, widths[7], |ui| {
-                                    let tokens = row.prompt.saturating_add(row.completion);
-                                    ui.label(mono(
-                                        &if tokens > 0 {
-                                            compact_int(tokens)
-                                        } else {
-                                            "—".to_owned()
-                                        },
-                                        10.0,
-                                        p.dim,
-                                    ));
-                                });
-                journal_cell_right(ui, widths[8], |ui| {
-                    let http = if row.http_status > 0 {
-                        row.http_status.to_string()
-                    } else {
-                        "—".to_owned()
-                    };
-                    let color = if row.http_status == 0 {
-                        p.faint
-                    } else if (200..300).contains(&row.http_status) {
-                        p.ok
-                    } else if row.http_status == 429 {
-                        p.warn
-                    } else {
-                        p.err
-                    };
-                    badge(ui, &p, &http, color)
-                        .on_hover_text(if row.error.is_empty() {
-                            row.status.clone()
-                        } else {
-                            row.error.clone()
-                        });
-                });
                             });
-                            let (line, _) = ui.allocate_exact_size(
-                                egui::vec2(total_w, 1.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(
-                                line,
-                                CornerRadius::same(0),
-                                p.stroke.gamma_multiply(0.35),
-                            );
-                        }
-                    });
-            });
+                            journal_cell(ui, widths[3], |ui| {
+                                let provider = if row.provider.is_empty() {
+                                    "—"
+                                } else {
+                                    row.provider.as_str()
+                                };
+                                ui.add(Label::new(mono(provider, 10.0, p.dim)).truncate())
+                                    .on_hover_text(provider);
+                            });
+                            journal_cell(ui, widths[4], |ui| {
+                                let lane = if row.lane_id.is_empty() {
+                                    "—"
+                                } else {
+                                    row.lane_id.as_str()
+                                };
+                                ui.add(Label::new(mono(lane, 9.5, p.faint)).truncate())
+                                    .on_hover_text(lane);
+                            });
+                            journal_cell(ui, widths[5], |ui| {
+                                let ip = if row.public_ip.is_empty() {
+                                    "—"
+                                } else {
+                                    row.public_ip.as_str()
+                                };
+                                ui.add(Label::new(mono(ip, 9.5, p.dim)).truncate())
+                                    .on_hover_text(format!("{}\n{}", row.public_ip, row.group64));
+                            });
+                            journal_cell_right(ui, widths[6], |ui| {
+                                let duration = row.duration_ms.max(row.waited_ms.max(0) as u64);
+                                ui.label(mono(
+                                    &human_ms(duration),
+                                    10.0,
+                                    if level == JournalLevel::Warn || level == JournalLevel::Err {
+                                        p.warn
+                                    } else {
+                                        p.faint
+                                    },
+                                ));
+                            });
+                            journal_cell_right(ui, widths[7], |ui| {
+                                let tokens = row.prompt.saturating_add(row.completion);
+                                ui.label(mono(
+                                    &if tokens > 0 {
+                                        compact_int(tokens)
+                                    } else {
+                                        "—".to_owned()
+                                    },
+                                    10.0,
+                                    p.dim,
+                                ));
+                            });
+                            journal_cell_right(ui, widths[8], |ui| {
+                                let http = if row.http_status > 0 {
+                                    row.http_status.to_string()
+                                } else {
+                                    "—".to_owned()
+                                };
+                                let color = if row.http_status == 0 {
+                                    p.faint
+                                } else if (200..300).contains(&row.http_status) {
+                                    p.ok
+                                } else if row.http_status == 429 {
+                                    p.warn
+                                } else {
+                                    p.err
+                                };
+                                badge(ui, &p, &http, color).on_hover_text(
+                                    if row.error.is_empty() {
+                                        row.status.clone()
+                                    } else {
+                                        row.error.clone()
+                                    },
+                                );
+                            });
+                        });
+                        let (line, _) =
+                            ui.allocate_exact_size(egui::vec2(total_w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            line,
+                            CornerRadius::same(0),
+                            p.stroke.gamma_multiply(0.35),
+                        );
+                    }
+                });
+        });
         let shown = rows.len() as u32;
         let first_shown = if shown == 0 {
             0
@@ -6305,6 +6317,9 @@ impl PanelApp {
                 .color(p.faint),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Keep the last page counter off the window scrollbar; the
+                // previous row ended under it and the final digit was cut.
+                ui.add_space(10.0);
                 if ui
                     .add_enabled(self.journal.can_next(), Button::new("›"))
                     .on_hover_text(tr(lang, "следующая страница", "next page"))
@@ -6317,9 +6332,7 @@ impl PanelApp {
                 ui.label(
                     RichText::new(format!(
                         "{}–{} / {}",
-                        first_shown,
-                        last_shown,
-                        self.journal.total
+                        first_shown, last_shown, self.journal.total
                     ))
                     .size(9.5)
                     .monospace()
@@ -6551,9 +6564,17 @@ impl PanelApp {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if self.journal.egress_loaded {
-                            tr(lang, "За этот период событий нет", "No events in this window")
+                            tr(
+                                lang,
+                                "За этот период событий нет",
+                                "No events in this window",
+                            )
                         } else {
-                            tr(lang, "Журнал egress не загружен", "Egress journal is not loaded")
+                            tr(
+                                lang,
+                                "Журнал egress не загружен",
+                                "Egress journal is not loaded",
+                            )
                         })
                         .size(16.0)
                         .strong()
@@ -6602,7 +6623,7 @@ impl PanelApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_max_width(ui.available_width());
-                let table_w = ui.available_width().max(640.0);
+                let table_w = (ui.available_width() - 8.0).max(640.0);
                 // MS belongs to the numeric rail, HTTP is its own scannable
                 // column so a 429 badge is not buried inside the detail text.
                 let fixed = 92.0 + 72.0 + 160.0 + 210.0 + 56.0 + 58.0 + 14.0;
@@ -6643,13 +6664,9 @@ impl PanelApp {
                         }
                     }
                 });
-                let (line, _) =
-                    ui.allocate_exact_size(egui::vec2(table_w, 1.0), Sense::hover());
-                ui.painter().rect_filled(
-                    line,
-                    CornerRadius::same(0),
-                    p.stroke.gamma_multiply(0.5),
-                );
+                let (line, _) = ui.allocate_exact_size(egui::vec2(table_w, 1.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(line, CornerRadius::same(0), p.stroke.gamma_multiply(0.5));
                 ScrollArea::vertical()
                     .id_salt("egress-journal-scroll")
                     // Let the journal grow with its rows; a viewport-height
@@ -6796,9 +6813,8 @@ impl PanelApp {
         // returned a year. The demo backend answers 90 rows: label the charts
         // with the delivered span and say so instead of printing "365 days"
         // above a 90-point line.
-        let daily_short = payload.days_loaded
-            && !payload.days.is_empty()
-            && payload.days.len() < window as usize;
+        let daily_short =
+            payload.days_loaded && !payload.days.is_empty() && payload.days.len() < window as usize;
         let series_days = if daily_short {
             payload.days.len() as u32
         } else {
@@ -6812,7 +6828,11 @@ impl PanelApp {
                     payload.days.len(),
                     window,
                     tr(lang, "дней", "days"),
-                    tr(lang, "столько отдал сервер", "that is what the server returned"),
+                    tr(
+                        lang,
+                        "столько отдал сервер",
+                        "that is what the server returned"
+                    ),
                 ))
                 .size(10.5)
                 .color(p.warn),
@@ -6915,11 +6935,12 @@ impl PanelApp {
                         &p,
                         &series,
                         p.accent,
-                        54.0,
+                        96.0,
                         Some((&first_day, &last_day)),
                         None,
                         false,
                     );
+                    chart_footer(ui, &p, lang, &series);
                 }
             });
             card(&mut cols[1], &p, |ui| {
@@ -6948,11 +6969,12 @@ impl PanelApp {
                         &p,
                         &series,
                         p.accent,
-                        54.0,
+                        96.0,
                         Some((&first_day, &last_day)),
                         None,
                         false,
                     );
+                    chart_footer(ui, &p, lang, &series);
                 }
             });
         });
@@ -6985,14 +7007,18 @@ impl PanelApp {
                     .spacing([gap, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        for (index, (width, label)) in widths.iter().zip([
-                            tr(lang, "Модель", "Model"),
-                            tr(lang, "Провайдер", "Provider"),
-                            tr(lang, "Запросы", "Requests"),
-                            tr(lang, "Токены", "Tokens"),
-                            tr(lang, "Ошибки", "Errors"),
-                            tr(lang, "Расход", "Cost"),
-                        ]).enumerate() {
+                        for (index, (width, label)) in widths
+                            .iter()
+                            .zip([
+                                tr(lang, "Модель", "Model"),
+                                tr(lang, "Провайдер", "Provider"),
+                                tr(lang, "Запросы", "Requests"),
+                                tr(lang, "Токены", "Tokens"),
+                                tr(lang, "Ошибки", "Errors"),
+                                tr(lang, "Расход", "Cost"),
+                            ])
+                            .enumerate()
+                        {
                             table_cell_text(ui, *width, index >= 2, label, 10.0, p.faint);
                         }
                         ui.end_row();
@@ -7012,14 +7038,7 @@ impl PanelApp {
                             } else {
                                 row.prompt.max(0).saturating_add(row.completion.max(0)) as u64
                             };
-                            table_cell_text(
-                                ui,
-                                widths[3],
-                                true,
-                                &compact_int(tokens),
-                                10.5,
-                                p.dim,
-                            );
+                            table_cell_text(ui, widths[3], true, &compact_int(tokens), 10.5, p.dim);
                             table_cell_text(
                                 ui,
                                 widths[4],
@@ -7074,13 +7093,17 @@ impl PanelApp {
                     .spacing([gap, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        for (index, (width, label)) in widths.iter().zip([
-                            tr(lang, "Провайдер", "Provider"),
-                            tr(lang, "Запросы", "Requests"),
-                            tr(lang, "Токены", "Tokens"),
-                            tr(lang, "Ошибки", "Errors"),
-                            tr(lang, "Расход", "Cost"),
-                        ]).enumerate() {
+                        for (index, (width, label)) in widths
+                            .iter()
+                            .zip([
+                                tr(lang, "Провайдер", "Provider"),
+                                tr(lang, "Запросы", "Requests"),
+                                tr(lang, "Токены", "Tokens"),
+                                tr(lang, "Ошибки", "Errors"),
+                                tr(lang, "Расход", "Cost"),
+                            ])
+                            .enumerate()
+                        {
                             table_cell_text(ui, *width, index >= 1, label, 10.0, p.faint);
                         }
                         ui.end_row();
@@ -7099,14 +7122,7 @@ impl PanelApp {
                             } else {
                                 row.prompt.max(0).saturating_add(row.completion.max(0)) as u64
                             };
-                            table_cell_text(
-                                ui,
-                                widths[2],
-                                true,
-                                &compact_int(tokens),
-                                10.5,
-                                p.dim,
-                            );
+                            table_cell_text(ui, widths[2], true, &compact_int(tokens), 10.5, p.dim);
                             table_cell_text(
                                 ui,
                                 widths[3],
@@ -7239,19 +7255,20 @@ impl PanelApp {
         );
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if ui            .add(
-                Button::new(
-                    RichText::new(tr(lang, "Новый пресет", "New preset"))
-                        .color(p.bg)
-                        .strong(),
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(tr(lang, "Новый пресет", "New preset"))
+                            .color(p.bg)
+                            .strong(),
+                    )
+                    .fill(p.accent)
+                    .stroke(Stroke::new(1.0, p.accent)),
                 )
-                .fill(p.accent)
-                .stroke(Stroke::new(1.0, p.accent)),
-            )
-            .clicked()
-        {
-            self.combos.begin_new();
-        }
+                .clicked()
+            {
+                self.combos.begin_new();
+            }
             if ui
                 .button(tr(lang, "Обновить список", "Refresh list"))
                 .clicked()
@@ -7298,39 +7315,45 @@ impl PanelApp {
                 let name_w = (ui.available_width() - 12.0 - fixed - gap * 5.0).max(150.0);
                 let widths = [name_w, 150.0, 190.0, 56.0, 132.0, 190.0];
                 egui::Grid::new("combos-grid")
-                            .min_col_width(0.0)
+                    .min_col_width(0.0)
                     .num_columns(6)
                     .spacing([gap, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        for (index, (width, label)) in widths.iter().zip([
-                            tr(lang, "Имя", "Name"),
-                            "ID",
-                            tr(lang, "Модель", "Model"),
-                            tr(lang, "Узлы", "Steps"),
-                            tr(lang, "Изменён", "Updated"),
-                            tr(lang, "Действия", "Actions"),
-                        ]).enumerate() {
-                            table_cell_text(ui, *width, index == 3 || index == 5, label, 10.0, p.faint);
+                        for (index, (width, label)) in widths
+                            .iter()
+                            .zip([
+                                tr(lang, "Имя", "Name"),
+                                "ID",
+                                tr(lang, "Модель", "Model"),
+                                tr(lang, "Узлы", "Steps"),
+                                tr(lang, "Изменён", "Updated"),
+                                tr(lang, "Действия", "Actions"),
+                            ])
+                            .enumerate()
+                        {
+                            table_cell_text(
+                                ui,
+                                *width,
+                                index == 3 || index == 5,
+                                label,
+                                10.0,
+                                p.faint,
+                            );
                         }
                         ui.end_row();
                         for combo in &items {
-                            table_cell(
-                                ui,
-                                widths[0],
-                                false,
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&combo.name)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
+                            table_cell(ui, widths[0], false, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&combo.name)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                             table_cell_text(ui, widths[1], false, &combo.id, 10.0, p.faint);
                             table_cell_text(ui, widths[2], false, &combo.model, 10.5, p.dim);
                             table_cell_text(
@@ -7360,19 +7383,16 @@ impl PanelApp {
                                 } else {
                                     tr(lang, "Удалить", "Delete")
                                 };
-                                let danger = Button::new(
-                                    RichText::new(label)
-                                        .color(p.err),
-                                )
-                                .fill(if armed {
-                                    p.err.gamma_multiply(0.22)
-                                } else {
-                                    p.err.gamma_multiply(0.06)
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    p.err.gamma_multiply(if armed { 0.8 } else { 0.35 }),
-                                ));
+                                let danger = Button::new(RichText::new(label).color(p.err))
+                                    .fill(if armed {
+                                        p.err.gamma_multiply(0.22)
+                                    } else {
+                                        p.err.gamma_multiply(0.06)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        p.err.gamma_multiply(if armed { 0.8 } else { 0.35 }),
+                                    ));
                                 if ui.add(danger).clicked() {
                                     if armed {
                                         self.combos.confirm_delete = None;
@@ -7397,11 +7417,13 @@ impl PanelApp {
                                         model: combo.model.trim().to_owned(),
                                         steps: combo.steps.clone(),
                                     });
-                                    self.combos.test_result = Some(crate::combos::ComboTestResult {
-                                        ok: true,
-                                        message: tr(lang, "тест отправлен", "test sent").to_owned(),
-                                        data: String::new(),
-                                    });
+                                    self.combos.test_result =
+                                        Some(crate::combos::ComboTestResult {
+                                            ok: true,
+                                            message: tr(lang, "тест отправлен", "test sent")
+                                                .to_owned(),
+                                            data: String::new(),
+                                        });
                                 }
                             });
                             ui.end_row();
@@ -7427,17 +7449,21 @@ impl PanelApp {
                     ui,
                     &p,
                     tr(lang, "Маршрут", "Route"),
-                    tr(lang, "start → step → condition → finish", "start → step → condition → finish"),
+                    tr(
+                        lang,
+                        "start → step → condition → finish",
+                        "start → step → condition → finish",
+                    ),
                 );
                 let mut pick: Option<String> = None;
                 ui.horizontal(|ui| {
                     ui.label(mono(tr(lang, "Пресет", "Preset"), 10.0, p.dim));
                     egui::ComboBox::from_id_salt("combo-route-select")
-                        .selected_text(
-                            selected
-                                .map(|combo| combo.name.as_str())
-                                .unwrap_or(tr(lang, "нет пресетов", "no presets")),
-                        )
+                        .selected_text(selected.map(|combo| combo.name.as_str()).unwrap_or(tr(
+                            lang,
+                            "нет пресетов",
+                            "no presets",
+                        )))
                         .width(240.0)
                         .show_ui(ui, |ui| {
                             for combo in &self.combos.items {
@@ -7539,8 +7565,12 @@ impl PanelApp {
                         (
                             "02".to_owned(),
                             tr(lang, "Шаг", "Step").to_owned(),
-                            tr(lang, "модель и провайдер шага", "the step's model and provider")
-                                .to_owned(),
+                            tr(
+                                lang,
+                                "модель и провайдер шага",
+                                "the step's model and provider",
+                            )
+                            .to_owned(),
                         ),
                         (
                             "03".to_owned(),
@@ -7566,20 +7596,13 @@ impl PanelApp {
                     let gap = 8.0;
                     let chevron_w = 20.0;
                     let n = route.len().max(1) as f32;
-                    let card_w = ((ui.available_width()
-                        - chevron_w * (n - 1.0)
-                        - gap * (n - 1.0))
+                    let card_w = ((ui.available_width() - chevron_w * (n - 1.0) - gap * (n - 1.0))
                         / n)
                         .max(170.0);
                     ui.spacing_mut().item_spacing.x = gap;
                     for (index, (number, name, detail)) in route.iter().enumerate() {
                         if index > 0 {
-                            ui.label(
-                                RichText::new("→")
-                                    .size(13.0)
-                                    .monospace()
-                                    .color(p.accent),
-                            );
+                            ui.label(RichText::new("→").size(13.0).monospace().color(p.accent));
                         }
                         let hint = match name.as_str() {
                             "Старт" | "Start" => tr(
@@ -7612,17 +7635,9 @@ impl PanelApp {
                                 ui.set_min_width(card_w - 24.0);
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        RichText::new(number)
-                                            .size(9.0)
-                                            .monospace()
-                                            .color(p.accent),
+                                        RichText::new(number).size(9.0).monospace().color(p.accent),
                                     );
-                                    ui.label(
-                                        RichText::new(name)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.text),
-                                    );
+                                    ui.label(RichText::new(name).size(12.0).strong().color(p.text));
                                     ui.label(RichText::new(detail).size(10.0).color(p.faint));
                                     ui.label(RichText::new(hint).size(9.5).color(p.dim));
                                 });
@@ -7645,18 +7660,9 @@ impl PanelApp {
                         tr(lang, "выбранная схема", "selected chain"),
                     );
                     let values = [
-                        (
-                            truncate_text(&combo.model, 22),
-                            tr(lang, "МОДЕЛЬ", "MODEL"),
-                        ),
-                        (
-                            combo.steps.len().to_string(),
-                            tr(lang, "УЗЛЫ", "STEPS"),
-                        ),
-                        (
-                            conditions.to_string(),
-                            tr(lang, "УСЛОВИЯ", "CONDITIONS"),
-                        ),
+                        (truncate_text(&combo.model, 22), tr(lang, "МОДЕЛЬ", "MODEL")),
+                        (combo.steps.len().to_string(), tr(lang, "УЗЛЫ", "STEPS")),
+                        (conditions.to_string(), tr(lang, "УСЛОВИЯ", "CONDITIONS")),
                         (
                             short_timestamp(&combo.updated_at),
                             tr(lang, "ОБНОВЛЁН", "UPDATED"),
@@ -7665,37 +7671,28 @@ impl PanelApp {
                     ui.columns(4, |cols| {
                         for (index, (value, label)) in values.into_iter().enumerate() {
                             if index == 3 {
-                                cols[index].with_layout(
-                                    Layout::right_to_left(Align::Min),
-                                    |ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(value)
-                                                    .size(17.0)
-                                                    .monospace()
-                                                    .color(p.text),
-                                            );
-                                            ui.label(
-                                                RichText::new(label)
-                                                    .size(9.0)
-                                                    .monospace()
-                                                    .color(p.faint),
-                                            );
-                                        });
-                                    },
-                                );
+                                cols[index].with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(value)
+                                                .size(17.0)
+                                                .monospace()
+                                                .color(p.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(label)
+                                                .size(9.0)
+                                                .monospace()
+                                                .color(p.faint),
+                                        );
+                                    });
+                                });
                             } else {
                                 cols[index].label(
-                                    RichText::new(value)
-                                        .size(17.0)
-                                        .monospace()
-                                        .color(p.text),
+                                    RichText::new(value).size(17.0).monospace().color(p.text),
                                 );
                                 cols[index].label(
-                                    RichText::new(label)
-                                        .size(9.0)
-                                        .monospace()
-                                        .color(p.faint),
+                                    RichText::new(label).size(9.0).monospace().color(p.faint),
                                 );
                             }
                         }
@@ -7731,11 +7728,7 @@ impl PanelApp {
                                 "провайдеру ничего не отправляется",
                                 "no provider request is sent",
                             ),
-                            tr(
-                                lang,
-                                "stop завершает цепочку",
-                                "stop ends the chain",
-                            ),
+                            tr(lang, "stop завершает цепочку", "stop ends the chain"),
                         ]
                         .into_iter()
                         .enumerate()
@@ -8186,8 +8179,7 @@ impl PanelApp {
                 self.config.confirm_reload = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_save = !self.config.saving
-                    && (self.config.dirty || !self.config.synced);
+                let can_save = !self.config.saving && (self.config.dirty || !self.config.synced);
                 let save_label = if can_save {
                     tr(lang, "Сохранить и применить", "Save and apply")
                 } else {
@@ -8199,10 +8191,7 @@ impl PanelApp {
                         .strong(),
                 )
                 .fill(if can_save { p.accent } else { p.panel_alt })
-                .stroke(Stroke::new(
-                    1.0,
-                    if can_save { p.accent } else { p.stroke },
-                ));
+                .stroke(Stroke::new(1.0, if can_save { p.accent } else { p.stroke }));
                 if ui.add_enabled(can_save, save).clicked() {
                     match self.config.save_action() {
                         Ok(action) => {
@@ -9208,87 +9197,87 @@ impl PanelApp {
                         .spacing([10.0, 6.0])
                         .striped(true)
                         .show(ui, |ui| {
-                    table_head(
-                        ui,
-                        &p,
-                        &[
-                            tr(lang, "Ключ", "Key"),
-                            "ID",
-                            tr(lang, "Вкл", "On"),
-                            tr(lang, "Дефолт", "Default"),
-                            tr(lang, "Здоровье", "Health"),
-                            tr(lang, "Пауза", "Backoff"),
-                            tr(lang, "Прокси", "Proxy"),
-                            tr(lang, "Запросы / ошибки", "Requests / errors"),
-                            tr(lang, "Последний", "Last used"),
-                            tr(lang, "Тест", "Test"),
-                        ],
-                    );
-                    for key in &provider.keys {
-                        ui.label(mono(&key.masked, 10.5, p.dim));
-                        let id = truncate_text(&key.id, 12);
-                        ui.label(mono(&id, 10.0, p.faint)).on_hover_text(&key.id);
-                        let mut enabled = key.enabled;
-                        if ui
-                            .add(egui::Checkbox::without_text(&mut enabled))
-                            .on_hover_text(tr(
-                                lang,
-                                "включён в ротацию ключей",
-                                "included in key rotation",
-                            ))
-                            .changed()
-                        {
-                            pending = Some(UiAction::SetProviderKeyEnabled {
-                                provider: provider.name.clone(),
-                                key_id: key.id.clone(),
-                                enabled,
-                            });
-                        }
-                        let star = egui::Button::new(
-                            RichText::new(tr(lang, "дефолт", "default"))
-                                .size(10.0)
-                                .color(if key.default { p.warn } else { p.faint }),
-                        )
-                        .frame(false);
-                        if ui
-                            .add_enabled(key.enabled, star)
-                            .on_hover_text(tr(
-                                lang,
-                                "сделать ключом по умолчанию (пробуется первым)",
-                                "make this the default key (tried first)",
-                            ))
-                            .clicked()
-                        {
-                            pending = Some(UiAction::SetProviderKeyDefault {
-                                provider: provider.name.clone(),
-                                key_id: key.id.clone(),
-                            });
-                        }
-                        let health = if !key.health_available {
-                            (p.faint, "unknown")
-                        } else if key.healthy {
-                            (p.ok, "healthy")
-                        } else {
-                            (p.err, "unhealthy")
-                        };
-                        ui.label(RichText::new(health.1).size(10.0).color(health.0));
-                        let backoff = if key.backoff_secs > 0 {
-                            format!("{}s", key.backoff_secs)
-                        } else if key.backoff_until_ms > 0 {
-                            format!(
-                                "{}s",
-                                (key.backoff_until_ms - snap.generated_at_ms).max(0) / 1000
-                            )
-                        } else {
-                            "—".to_owned()
-                        };
-                        ui.label(mono(&backoff, 10.0, p.dim))
-                            .on_hover_text(format!("failures: {}", key.failures));
-                        // A disabled text field here looked editable and
-                        // swallowed 120 px of the row; this build never
-                        // applies a per-key proxy, so print its value and
-                        // leave the control in the provider form.
-                        ui.label(
+                            table_head(
+                                ui,
+                                &p,
+                                &[
+                                    tr(lang, "Ключ", "Key"),
+                                    "ID",
+                                    tr(lang, "Вкл", "On"),
+                                    tr(lang, "Дефолт", "Default"),
+                                    tr(lang, "Здоровье", "Health"),
+                                    tr(lang, "Пауза", "Backoff"),
+                                    tr(lang, "Прокси", "Proxy"),
+                                    tr(lang, "Запросы / ошибки", "Requests / errors"),
+                                    tr(lang, "Последний", "Last used"),
+                                    tr(lang, "Тест", "Test"),
+                                ],
+                            );
+                            for key in &provider.keys {
+                                ui.label(mono(&key.masked, 10.5, p.dim));
+                                let id = truncate_text(&key.id, 12);
+                                ui.label(mono(&id, 10.0, p.faint)).on_hover_text(&key.id);
+                                let mut enabled = key.enabled;
+                                if ui
+                                    .add(egui::Checkbox::without_text(&mut enabled))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "включён в ротацию ключей",
+                                        "included in key rotation",
+                                    ))
+                                    .changed()
+                                {
+                                    pending = Some(UiAction::SetProviderKeyEnabled {
+                                        provider: provider.name.clone(),
+                                        key_id: key.id.clone(),
+                                        enabled,
+                                    });
+                                }
+                                let star = egui::Button::new(
+                                    RichText::new(tr(lang, "дефолт", "default"))
+                                        .size(10.0)
+                                        .color(if key.default { p.warn } else { p.faint }),
+                                )
+                                .frame(false);
+                                if ui
+                                    .add_enabled(key.enabled, star)
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "сделать ключом по умолчанию (пробуется первым)",
+                                        "make this the default key (tried first)",
+                                    ))
+                                    .clicked()
+                                {
+                                    pending = Some(UiAction::SetProviderKeyDefault {
+                                        provider: provider.name.clone(),
+                                        key_id: key.id.clone(),
+                                    });
+                                }
+                                let health = if !key.health_available {
+                                    (p.faint, "unknown")
+                                } else if key.healthy {
+                                    (p.ok, "healthy")
+                                } else {
+                                    (p.err, "unhealthy")
+                                };
+                                ui.label(RichText::new(health.1).size(10.0).color(health.0));
+                                let backoff = if key.backoff_secs > 0 {
+                                    format!("{}s", key.backoff_secs)
+                                } else if key.backoff_until_ms > 0 {
+                                    format!(
+                                        "{}s",
+                                        (key.backoff_until_ms - snap.generated_at_ms).max(0) / 1000
+                                    )
+                                } else {
+                                    "—".to_owned()
+                                };
+                                ui.label(mono(&backoff, 10.0, p.dim))
+                                    .on_hover_text(format!("failures: {}", key.failures));
+                                // A disabled text field here looked editable and
+                                // swallowed 120 px of the row; this build never
+                                // applies a per-key proxy, so print its value and
+                                // leave the control in the provider form.
+                                ui.label(
                             RichText::new(if key.proxy.is_empty() {
                                 "—".to_owned()
                             } else {
@@ -9303,49 +9292,45 @@ impl PanelApp {
                             "прокси на ключ не применяется этой сборкой; задайте прокси провайдера",
                             "per-key proxy is not applied by this build; set the provider proxy",
                         ));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} / {}",
-                                compact_int(key.requests),
-                                compact_int(key.errors)
-                            ))
-                            .size(10.5)
-                            .monospace()
-                            .color(if key.errors > 0 {
-                                p.err
-                            } else {
-                                p.dim
-                            }),
-                        );
-                        let last = key
-                            .last_used_ms
-                            .map(|ts| format_age(snap.generated_at_ms, ts))
-                            .unwrap_or_else(|| "—".to_owned());
-                        ui.label(mono(&last, 10.5, p.dim));
-                        if ui
-                            .small_button(tr(lang, "Тест", "Test"))
-                            .on_hover_text(tr(
-                                lang,
-                                "test_key на живом ключе",
-                                "test_key against the live key",
-                            ))
-                            .clicked()
-                        {
-                            pending = Some(UiAction::TestKey {
-                                provider: provider.name.clone(),
-                                key_id: key.id.clone(),
-                            });
-                        }
-                        ui.end_row();
-                    }
-                    if provider.keys.is_empty() {
-                        ui.label(tr(
-                            lang,
-                            "у провайдера нет API-ключей",
-                            "provider has no API keys",
-                        ));
-                        ui.end_row();
-                    }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        compact_int(key.requests),
+                                        compact_int(key.errors)
+                                    ))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if key.errors > 0 { p.err } else { p.dim }),
+                                );
+                                let last = key
+                                    .last_used_ms
+                                    .map(|ts| format_age(snap.generated_at_ms, ts))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                ui.label(mono(&last, 10.5, p.dim));
+                                if ui
+                                    .small_button(tr(lang, "Тест", "Test"))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "test_key на живом ключе",
+                                        "test_key against the live key",
+                                    ))
+                                    .clicked()
+                                {
+                                    pending = Some(UiAction::TestKey {
+                                        provider: provider.name.clone(),
+                                        key_id: key.id.clone(),
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                            if provider.keys.is_empty() {
+                                ui.label(tr(
+                                    lang,
+                                    "у провайдера нет API-ключей",
+                                    "provider has no API keys",
+                                ));
+                                ui.end_row();
+                            }
                         });
                 });
             ui.add_space(8.0);
@@ -9845,12 +9830,7 @@ fn format_age_lang(now_ms: i64, then_ms: i64, lang: Lang) -> String {
     format!("{number} {unit}")
 }
 
-fn ru_plural(
-    n: usize,
-    one: &'static str,
-    few: &'static str,
-    many: &'static str,
-) -> &'static str {
+fn ru_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     let n10 = n % 10;
     let n100 = n % 100;
     if n10 == 1 && n100 != 11 {
@@ -10008,13 +9988,7 @@ fn request_table(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[RequestRow]) {
 /// a 1 px accent outline, not a barely-different grey: the provider filter and
 /// the usage window are the only controls on their rows and must read at a
 /// glance on the graphite card.
-fn filter_chip(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    selected: bool,
-    min_width: f32,
-) -> bool {
+fn filter_chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool, min_width: f32) -> bool {
     ui.add(
         Button::new(
             RichText::new(label)
@@ -10026,11 +10000,15 @@ fn filter_chip(
         .fill(if selected {
             p.accent.gamma_multiply(0.14)
         } else {
-            Color32::TRANSPARENT
+            p.bg
         })
         .stroke(Stroke::new(
-            if selected { 1.0 } else { 0.0 },
-            p.accent.gamma_multiply(0.55),
+            1.0,
+            if selected {
+                p.accent.gamma_multiply(0.55)
+            } else {
+                p.stroke
+            },
         ))
         .min_size(egui::vec2(min_width, 25.0)),
     )
@@ -10045,12 +10023,7 @@ fn outline_pill(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
         .corner_radius(CORNER_SM)
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(9.5)
-                    .monospace()
-                    .color(color),
-            );
+            ui.label(RichText::new(text).size(9.5).monospace().color(color));
         });
 }
 
@@ -10188,6 +10161,34 @@ fn mini_chart(
     }
 }
 
+/// Two readable numbers under a mini chart: the observed peak and the mean
+/// per point. The card previously ended right below the 54 px line and left a
+/// full third of the column empty; the footer also makes the scale honest
+/// without adding a second chart.
+fn chart_footer(ui: &mut Ui, p: &Palette, lang: Lang, series: &[f32]) {
+    if series.is_empty() {
+        return;
+    }
+    let peak = series.iter().copied().fold(0.0_f32, f32::max);
+    let mean = series.iter().sum::<f32>() / series.len() as f32;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(mono(tr(lang, "пик", "peak"), 8.5, p.faint));
+        ui.label(mono(&compact_int(peak.round() as u64), 9.5, p.dim));
+        ui.add_space(10.0);
+        ui.label(mono(tr(lang, "среднее", "mean"), 8.5, p.faint));
+        ui.label(mono(
+            &format!(
+                "{}/{}",
+                compact_int(mean.round() as u64),
+                tr(lang, "день", "day")
+            ),
+            9.5,
+            p.dim,
+        ));
+    });
+}
+
 /// Smallest 1–2–2.5–5–10 step that covers `raw`. Keeps usage axes honest
 /// (a 2 230-request day becomes 0 / 1k / 2k / 3k, not 0 / 1115 / 2230).
 fn nice_axis_step(raw: f32) -> f32 {
@@ -10232,8 +10233,8 @@ fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::
         if slice.is_empty() {
             ui.label(
                 RichText::new(tr(lang, "по дням данных нет", "no per-day data"))
-                .size(11.0)
-                .color(p.faint),
+                    .size(11.0)
+                    .color(p.faint),
             );
             return;
         }
@@ -10241,11 +10242,12 @@ fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::
             .iter()
             .map(|day| day.prompt.saturating_add(day.completion).max(0) as f64)
             .collect();
-        let max = values.iter().fold(0.0_f64, |acc, value| acc.max(*value)).max(1.0);
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 232.0),
-            Sense::hover(),
-        );
+        let max = values
+            .iter()
+            .fold(0.0_f64, |acc, value| acc.max(*value))
+            .max(1.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 232.0), Sense::hover());
         let painter = ui.painter_at(rect);
         let plot = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 52.0, rect.top() + 8.0),
@@ -10329,7 +10331,10 @@ fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::
                     .min(values.len().saturating_sub(1));
                 let point = points[index];
                 painter.line_segment(
-                    [egui::pos2(point.x, plot.top()), egui::pos2(point.x, plot.bottom())],
+                    [
+                        egui::pos2(point.x, plot.top()),
+                        egui::pos2(point.x, plot.bottom()),
+                    ],
                     Stroke::new(1.0, p.accent.gamma_multiply(0.6)),
                 );
                 painter.circle_stroke(point, 3.2, Stroke::new(1.2, p.accent));
@@ -10370,20 +10375,10 @@ fn home_token_chart(ui: &mut Ui, p: &Palette, lang: Lang, days: &[crate::model::
     });
 }
 
- fn mini_stat(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
+fn mini_stat(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(
-            RichText::new(label)
-                .size(8.5)
-                .monospace()
-                .color(p.faint),
-        );
-        ui.label(
-            RichText::new(value)
-                .size(12.0)
-                .monospace()
-                .color(p.text),
-        );
+        ui.label(RichText::new(label).size(8.5).monospace().color(p.faint));
+        ui.label(RichText::new(value).size(12.0).monospace().color(p.text));
     });
 }
 
@@ -10413,11 +10408,7 @@ fn home_activity(
                     tr(lang, "АКТИВНОСТЬ", "ACTIVITY"),
                     tr(lang, "ДНЕЙ", "DAYS")
                 ),
-                &format!(
-                    "{} {}",
-                    active_days,
-                    tr(lang, "активных", "active")
-                ),
+                &format!("{} {}", active_days, tr(lang, "активных", "active")),
             );
             if slice.is_empty() {
                 ui.label(
@@ -10482,12 +10473,7 @@ fn home_activity(
             let per_day = total / active_days.max(1) as u64;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                mini_stat(
-                    ui,
-                    p,
-                    tr(lang, "В ДЕНЬ", "PER DAY"),
-                    &compact_int(per_day),
-                );
+                mini_stat(ui, p, tr(lang, "В ДЕНЬ", "PER DAY"), &compact_int(per_day));
                 ui.add_space(20.0);
                 mini_stat(ui, p, tr(lang, "ПИК", "PEAK"), &compact_int(max as u64));
                 ui.add_space(20.0);
@@ -10499,7 +10485,7 @@ fn home_activity(
                 ui,
                 p,
                 tr(lang, "ТОП-3 МОДЕЛИ", "TOP-3 MODELS"),
-                    tr(lang, "по токенам", "by tokens"),
+                tr(lang, "по токенам", "by tokens"),
             );
             let mut ranked: Vec<&crate::model::UsageModel> = models.iter().collect();
             ranked.sort_by(|a, b| {
@@ -10634,11 +10620,7 @@ fn compact_timestamp(ts: &str) -> String {
     let label = ts.trim_end_matches('Z').replace('T', " ");
     if let Some((date, time)) = label.split_once(' ') {
         let day = date.get(5..).unwrap_or(date);
-        let time = time
-            .trim_end_matches('Z')
-            .split('.')
-            .next()
-            .unwrap_or(time);
+        let time = time.trim_end_matches('Z').split('.').next().unwrap_or(time);
         return format!("{day} {time}");
     }
     label
@@ -10648,11 +10630,7 @@ fn journal_clock(row: &RequestRow) -> String {
     let label = row.time_label();
     if let Some((date, time)) = label.split_once('T') {
         let day = date.get(5..).unwrap_or(date);
-        let time = time
-            .trim_end_matches('Z')
-            .split('.')
-            .next()
-            .unwrap_or(time);
+        let time = time.trim_end_matches('Z').split('.').next().unwrap_or(time);
         return format!("{day} {time}");
     }
     if let Some((date, time)) = label.rsplit_once(' ') {
@@ -10699,14 +10677,10 @@ fn journal_level_chip(
     let color = journal_color(level, p);
     ui.add(
         Button::new(
-            RichText::new(format!(
-                "● {} {}",
-                journal_level_label(level, lang),
-                count
-            ))
-            .size(9.5)
-            .monospace()
-            .color(if active { color } else { p.faint }),
+            RichText::new(format!("● {} {}", journal_level_label(level, lang), count))
+                .size(9.5)
+                .monospace()
+                .color(if active { color } else { p.faint }),
         )
         .fill(if active {
             color.gamma_multiply(0.08)
@@ -10775,10 +10749,7 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
         .iter()
         .filter(|row| (200..300).contains(&row.http_status))
         .count();
-    let n_429 = rows
-        .iter()
-        .filter(|row| row.http_status == 429)
-        .count();
+    let n_429 = rows.iter().filter(|row| row.http_status == 429).count();
     let n_5xx = rows
         .iter()
         .filter(|row| (500..600).contains(&row.http_status))
@@ -10790,6 +10761,7 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
         .collect();
     let p50 = percentile_ms(&durations, 0.50);
     let p95 = percentile_ms(&durations, 0.95);
+    let max_duration = durations.iter().copied().max().unwrap_or(0);
     let tokens: u64 = rows
         .iter()
         .map(|row| row.prompt.saturating_add(row.completion))
@@ -10811,202 +10783,176 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
     } else {
         format!("{first} · {last}")
     };
-    let chart_buckets = rows.len().clamp(8, 48);
-    Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1.0, p.stroke))
-        .corner_radius(CORNER)
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    ui.scope(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "ЛЕНТА ЗАПРОСОВ · ДЛИТЕЛЬНОСТЬ",
+                    "REQUEST RIBBON · LATENCY",
+                ))
+                .size(9.5)
+                .monospace()
+                .strong()
+                .color(p.dim),
+            );
+            ui.label(RichText::new(range).size(9.0).monospace().color(p.faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "ЛЕНТА ЗАПРОСОВ · ИНТЕРВАЛЫ",
-                        "REQUEST RIBBON · INTERVALS",
+                    RichText::new(format!(
+                        "{} {} · {} p50 · {} p95 · {} {}",
+                        rows.len(),
+                        tr(lang, "запросов", "requests"),
+                        human_ms(p50),
+                        human_ms(p95),
+                        compact_int(tokens),
+                        tr(lang, "токенов", "tokens")
                     ))
-                    .size(9.5)
+                    .size(9.0)
                     .monospace()
-                    .strong()
-                    .color(p.dim),
+                    .color(p.faint),
                 );
-                ui.label(RichText::new(range).size(9.0).monospace().color(p.faint));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} · {} p50 · {} p95 · {} {}",
-                            rows.len(),
-                            tr(lang, "запросов", "requests"),
-                            human_ms(p50),
-                            human_ms(p95),
-                            compact_int(tokens),
-                            tr(lang, "токенов", "tokens")
-                        ))
-                        .size(9.0)
-                        .monospace()
-                        .color(p.faint),
-                    );
-                });
             });
-            ui.horizontal(|ui| {
-                ui.label(
-                        RichText::new(format!(
-                            "{} × 2xx · {} × 429 · {} × 5xx · {} {}",
-                            ok_2xx,
-                            n_429,
-                            n_5xx,
-                            chart_buckets,
-                            tr(lang, "интервалов", "buckets")
-                        ))
-                        .size(9.0)
-                        .monospace()
-                        .color(p.dim),
-                    );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for level in [
-                        JournalLevel::Err,
-                        JournalLevel::Warn,
-                        JournalLevel::Retry,
-                        JournalLevel::Ok,
-                    ] {
-                        let present = ordered.iter().any(|row| {
-                            matches!(
-                                (journal_level(row), level),
-                                (JournalLevel::Err, JournalLevel::Err)
-                                    | (JournalLevel::Warn, JournalLevel::Warn)
-                                    | (JournalLevel::Retry, JournalLevel::Retry)
-                                    | (JournalLevel::Ok, JournalLevel::Ok)
-                            )
-                        });
-                        if !present {
-                            continue;
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "● {}",
-                                journal_level_label(level, lang)
-                            ))
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} × 2xx · {} × 429 · {} × 5xx · {} {}",
+                    ok_2xx,
+                    n_429,
+                    n_5xx,
+                    tr(lang, "макс", "max"),
+                    human_ms(max_duration)
+                ))
+                .size(9.0)
+                .monospace()
+                .color(p.dim),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for level in [
+                    JournalLevel::Err,
+                    JournalLevel::Warn,
+                    JournalLevel::Retry,
+                    JournalLevel::Ok,
+                ] {
+                    let present = ordered.iter().any(|row| {
+                        matches!(
+                            (journal_level(row), level),
+                            (JournalLevel::Err, JournalLevel::Err)
+                                | (JournalLevel::Warn, JournalLevel::Warn)
+                                | (JournalLevel::Retry, JournalLevel::Retry)
+                                | (JournalLevel::Ok, JournalLevel::Ok)
+                        )
+                    });
+                    if !present {
+                        continue;
+                    }
+                    ui.label(
+                        RichText::new(format!("● {}", journal_level_label(level, lang)))
                             .size(8.5)
                             .monospace()
                             .color(journal_color(level, p)),
-                        );
-                    }
-                });
-            });
-            ui.add_space(3.0);
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 100.0),
-                Sense::hover(),
-            );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, CORNER_SM, p.bg);
-            let plot = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
-                egui::pos2(rect.right() - 8.0, rect.bottom() - 16.0),
-            );
-            if rows.is_empty() {
-                painter.text(
-                    plot.center(),
-                    egui::Align2::CENTER_CENTER,
-                    tr(lang, "нет строк", "no rows"),
-                    egui::FontId::monospace(10.0),
-                    p.faint,
-                );
-                return;
-            }
-            // One column per row while the page fits: then the level legend
-            // counts and the stacked bars are the same partition. Only long
-            // pages bucket by time (and the caption below says so).
-            let buckets = chart_buckets;
-            let mut counts = vec![[0_usize; 4]; buckets];
-            let use_clock = ordered.iter().all(|row| row.ts_ms > 0)
-                && ordered.first().map(|row| row.ts_ms)
-                    != ordered.last().map(|row| row.ts_ms);
-            let first_ts = ordered.first().map(|row| row.ts_ms).unwrap_or(0);
-            let last_ts = ordered.last().map(|row| row.ts_ms).unwrap_or(0);
-            for (index, row) in ordered.iter().enumerate() {
-                let bucket = if use_clock && last_ts > first_ts {
-                    (((row.ts_ms - first_ts) as f64 / (last_ts - first_ts) as f64
-                        * (buckets.saturating_sub(1)) as f64)
-                        .round() as usize)
-                        .min(buckets - 1)
-                } else if rows.len() > 1 {
-                    index * buckets / rows.len()
-                } else {
-                    0
-                };
-                let slot = match journal_level(row) {
-                    JournalLevel::Ok => 0,
-                    JournalLevel::Retry => 1,
-                    JournalLevel::Warn => 2,
-                    JournalLevel::Err => 3,
-                };
-                counts[bucket][slot] += 1;
-            }
-            let max = counts
-                .iter()
-                .map(|bucket| bucket.iter().sum::<usize>())
-                .max()
-                .unwrap_or(0)
-                .max(1);
-            for tick in 0..=3 {
-                let frac = tick as f32 / 3.0;
-                let y = plot.bottom() - plot.height() * frac;
-                painter.line_segment(
-                    [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                    Stroke::new(1.0, p.stroke.gamma_multiply(0.45)),
-                );
-
-            }
-            let bar_width = plot.width() / buckets as f32;
-            for (bucket, counts) in counts.iter().enumerate() {
-                let x = plot.left() + bucket as f32 * bar_width;
-                let mut y = plot.bottom();
-                for (slot, count) in counts.iter().enumerate() {
-                    if *count == 0 {
-                        continue;
-                    }
-                    let height = plot.height() * *count as f32 / max as f32;
-                    let level = match slot {
-                        0 => JournalLevel::Ok,
-                        1 => JournalLevel::Retry,
-                        2 => JournalLevel::Warn,
-                        _ => JournalLevel::Err,
-                    };
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(x + 1.0, y - height),
-                            egui::pos2(x + bar_width - 1.0, y),
-                        ),
-                        CornerRadius::same(1),
-                        journal_color(level, p),
                     );
-                    y -= height;
                 }
-            }
-            let labels = [
-                ordered.first().map(|row| journal_clock(row)),
-                ordered.last().map(|row| journal_clock(row)),
-            ];
-            if let Some(Some(first)) = labels.first() {
-                painter.text(
-                    egui::pos2(plot.left(), plot.bottom() + 4.0),
-                    egui::Align2::LEFT_TOP,
-                    first,
-                    egui::FontId::monospace(8.5),
-                    p.faint,
-                );
-            }
-            if let Some(Some(last)) = labels.last() {
-                painter.text(
-                    egui::pos2(plot.right(), plot.bottom() + 4.0),
-                    egui::Align2::RIGHT_TOP,
-                    last,
-                    egui::FontId::monospace(8.5),
-                    p.faint,
-                );
-            }
+            });
         });
+        ui.add_space(3.0);
+        // A status ribbon reads in one pass; the chart below is deliberately
+        // quiet and unboxed so the journal stays a stripe, not a stack of
+        // cards. The Go panel uses the same grammar.
+        let (strip, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
+        ui.painter().rect_filled(strip, 1.0, p.panel_alt);
+        if !ordered.is_empty() {
+            let slot = strip.width() / ordered.len() as f32;
+            for (index, row) in ordered.iter().enumerate() {
+                let x0 = strip.left() + index as f32 * slot;
+                let x1 = if index + 1 == ordered.len() {
+                    strip.right()
+                } else {
+                    x0 + (slot - 0.6).max(0.6)
+                };
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0, strip.top() + 1.0),
+                        egui::pos2(x1, strip.bottom() - 1.0),
+                    ),
+                    0.0,
+                    journal_color(journal_level(row), p),
+                );
+            }
+        }
+        ui.add_space(4.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 4.0),
+            egui::pos2(rect.right(), rect.bottom() - 13.0),
+        );
+        if rows.is_empty() {
+            painter.text(
+                plot.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(lang, "нет строк", "no rows"),
+                egui::FontId::monospace(10.0),
+                p.faint,
+            );
+            return;
+        }
+        // One bar per request: the ribbon above carries status, these bars
+        // carry the only honest numeric axis available in a request row —
+        // latency. A count-per-interval histogram would be a flat wall at
+        // the default 12-row page, so it would decorate, not inform.
+        for tick in 0..=2 {
+            let frac = tick as f32 / 2.0;
+            let y = plot.bottom() - plot.height() * frac;
+            painter.line_segment(
+                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                Stroke::new(1.0, p.stroke.gamma_multiply(0.42)),
+            );
+        }
+        let bar_width = plot.width() / ordered.len().max(1) as f32;
+        let max_bar = max_duration.max(1) as f32;
+        for (index, row) in ordered.iter().enumerate() {
+            let duration = row.duration_ms.max(row.waited_ms.max(0) as u64);
+            let height = (plot.height() * duration as f32 / max_bar).max(2.0);
+            let x = plot.left() + index as f32 * bar_width;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x + 1.0, plot.bottom() - height),
+                    egui::pos2(x + bar_width - 1.0, plot.bottom()),
+                ),
+                CornerRadius::same(1),
+                journal_color(journal_level(row), p).gamma_multiply(0.78),
+            );
+        }
+        let labels = [
+            ordered.first().map(|row| journal_clock(row)),
+            ordered.last().map(|row| journal_clock(row)),
+        ];
+        if let Some(Some(first)) = labels.first() {
+            painter.text(
+                egui::pos2(plot.left(), plot.bottom() + 4.0),
+                egui::Align2::LEFT_TOP,
+                first,
+                egui::FontId::monospace(8.5),
+                p.faint,
+            );
+        }
+        if let Some(Some(last)) = labels.last() {
+            painter.text(
+                egui::pos2(plot.right(), plot.bottom() + 4.0),
+                egui::Align2::RIGHT_TOP,
+                last,
+                egui::FontId::monospace(8.5),
+                p.faint,
+            );
+        }
+    });
+    let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line, 0.0, p.stroke.gamma_multiply(0.7));
     ui.add_space(8.0);
 }
 
@@ -11117,10 +11063,7 @@ fn nav_row(ui: &mut Ui, p: &Palette, label: &str, icon: NavIcon, selected: bool)
         );
     }
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(
-            rect.left() + 25.0 + shift.x,
-            rect.center().y + shift.y,
-        ),
+        egui::pos2(rect.left() + 25.0 + shift.x, rect.center().y + shift.y),
         egui::vec2(17.0, 17.0),
     );
     let ink = mix_color(p.dim, p.text, if selected { 1.0 } else { hover });
@@ -11153,36 +11096,26 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 [egui::pos2(c.x, t + 2.0), egui::pos2(r - 2.0, c.y - 1.0)],
                 s,
             );
-            painter.line_segment(
-                [egui::pos2(l + 4.0, c.y), egui::pos2(l + 4.0, b - 2.0)],
-                s,
-            );
-            painter.line_segment(
-                [egui::pos2(r - 4.0, c.y), egui::pos2(r - 4.0, b - 2.0)],
-                s,
-            );
+            painter.line_segment([egui::pos2(l + 4.0, c.y), egui::pos2(l + 4.0, b - 2.0)], s);
+            painter.line_segment([egui::pos2(r - 4.0, c.y), egui::pos2(r - 4.0, b - 2.0)], s);
             painter.line_segment(
                 [egui::pos2(l + 4.0, b - 2.0), egui::pos2(r - 4.0, b - 2.0)],
                 s,
             );
             painter.line_segment(
-                [egui::pos2(c.x - 2.0, b - 2.0), egui::pos2(c.x - 2.0, c.y + 4.0)],
+                [
+                    egui::pos2(c.x - 2.0, b - 2.0),
+                    egui::pos2(c.x - 2.0, c.y + 4.0),
+                ],
                 s,
             );
         }
         NavIcon::Providers => {
             for index in 0..2 {
                 let y = t + 2.0 + index as f32 * 7.0;
-                let row = egui::Rect::from_min_max(
-                    egui::pos2(l + 2.0, y),
-                    egui::pos2(r - 2.0, y + 5.0),
-                );
-                painter.rect_stroke(
-                    row,
-                    CornerRadius::same(1),
-                    s,
-                    egui::StrokeKind::Inside,
-                );
+                let row =
+                    egui::Rect::from_min_max(egui::pos2(l + 2.0, y), egui::pos2(r - 2.0, y + 5.0));
+                painter.rect_stroke(row, CornerRadius::same(1), s, egui::StrokeKind::Inside);
                 painter.line_segment(
                     [
                         egui::pos2(row.left() + 2.0, row.center().y),
@@ -11190,11 +11123,7 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                     ],
                     Stroke::new(1.0, color),
                 );
-                painter.circle_filled(
-                    egui::pos2(row.right() - 2.5, row.center().y),
-                    0.9,
-                    color,
-                );
+                painter.circle_filled(egui::pos2(row.right() - 2.5, row.center().y), 0.9, color);
             }
         }
         NavIcon::Key => {
@@ -11211,7 +11140,10 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
         }
         NavIcon::Journal => {
             painter.rect_stroke(
-                egui::Rect::from_min_max(egui::pos2(l + 3.0, t + 2.0), egui::pos2(r - 3.0, b - 2.0)),
+                egui::Rect::from_min_max(
+                    egui::pos2(l + 3.0, t + 2.0),
+                    egui::pos2(r - 3.0, b - 2.0),
+                ),
                 CornerRadius::same(1),
                 s,
                 egui::StrokeKind::Inside,
@@ -11275,10 +11207,7 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
         }
         NavIcon::Proxies => {
             let top = c.y - 3.0;
-            painter.line_segment(
-                [egui::pos2(r - 2.0, top), egui::pos2(l + 2.0, top)],
-                s,
-            );
+            painter.line_segment([egui::pos2(r - 2.0, top), egui::pos2(l + 2.0, top)], s);
             painter.line_segment(
                 [egui::pos2(l + 2.0, top), egui::pos2(l + 5.0, top - 2.6)],
                 s,
@@ -11293,11 +11222,17 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
                 s,
             );
             painter.line_segment(
-                [egui::pos2(r - 2.0, bottom), egui::pos2(r - 5.0, bottom - 2.6)],
+                [
+                    egui::pos2(r - 2.0, bottom),
+                    egui::pos2(r - 5.0, bottom - 2.6),
+                ],
                 s,
             );
             painter.line_segment(
-                [egui::pos2(r - 2.0, bottom), egui::pos2(r - 5.0, bottom + 2.6)],
+                [
+                    egui::pos2(r - 2.0, bottom),
+                    egui::pos2(r - 5.0, bottom + 2.6),
+                ],
                 s,
             );
         }
@@ -11317,24 +11252,15 @@ fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color
             }
         }
         NavIcon::Config => {
+            painter.line_segment([egui::pos2(l + 6.0, t + 3.0), egui::pos2(l + 3.0, c.y)], s);
+            painter.line_segment([egui::pos2(l + 3.0, c.y), egui::pos2(l + 6.0, b - 3.0)], s);
+            painter.line_segment([egui::pos2(r - 6.0, t + 3.0), egui::pos2(r - 3.0, c.y)], s);
+            painter.line_segment([egui::pos2(r - 3.0, c.y), egui::pos2(r - 6.0, b - 3.0)], s);
             painter.line_segment(
-                [egui::pos2(l + 6.0, t + 3.0), egui::pos2(l + 3.0, c.y)],
-                s,
-            );
-            painter.line_segment(
-                [egui::pos2(l + 3.0, c.y), egui::pos2(l + 6.0, b - 3.0)],
-                s,
-            );
-            painter.line_segment(
-                [egui::pos2(r - 6.0, t + 3.0), egui::pos2(r - 3.0, c.y)],
-                s,
-            );
-            painter.line_segment(
-                [egui::pos2(r - 3.0, c.y), egui::pos2(r - 6.0, b - 3.0)],
-                s,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x + 2.0, t + 2.0), egui::pos2(c.x - 2.0, b - 2.0)],
+                [
+                    egui::pos2(c.x + 2.0, t + 2.0),
+                    egui::pos2(c.x - 2.0, b - 2.0),
+                ],
                 Stroke::new(1.0, color),
             );
         }
@@ -11612,11 +11538,7 @@ fn records_label(lang: Lang, n: usize) -> String {
 fn short_timestamp(label: &str) -> String {
     if let Some((date, time)) = label.split_once('T') {
         let day = date.get(5..).unwrap_or(date);
-        let time = time
-            .trim_end_matches('Z')
-            .split('.')
-            .next()
-            .unwrap_or(time);
+        let time = time.trim_end_matches('Z').split('.').next().unwrap_or(time);
         return format!("{day} {time}");
     }
     label.to_owned()
@@ -11670,11 +11592,17 @@ fn table_cell(ui: &mut Ui, width: f32, right: bool, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn table_cell_text(ui: &mut Ui, width: f32, right: bool, text: &str, size: f32, color: egui::Color32) {
+fn table_cell_text(
+    ui: &mut Ui,
+    width: f32,
+    right: bool,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+) {
     table_cell(ui, width, right, |ui| {
         ui.add(
-            egui::Label::new(RichText::new(text).size(size).monospace().color(color))
-                .truncate(),
+            egui::Label::new(RichText::new(text).size(size).monospace().color(color)).truncate(),
         )
         .on_hover_text(text);
     });
@@ -11700,7 +11628,9 @@ fn provider_card(
     width: f32,
     clicked: &mut Option<String>,
 ) {
-    let height = 128.0;
+    // 140 px: the 128 px card put the health bar under the footer baseline,
+    // so the green bar read as a strike-through on "N запросов · M ошибок".
+    let height = 140.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(
         egui::Id::new(("provider-card-hover", provider.name.as_str())),
@@ -11747,17 +11677,31 @@ fn provider_card(
         format!("провайдер {}", provider.name),
     );
 
-    let inner = rect.shrink2(egui::vec2(10.0, 8.0));
+    let inner = egui::Rect::from_min_max(
+        rect.min + egui::vec2(14.0, 12.0),
+        rect.max - egui::vec2(20.0, 12.0),
+    );
     let icon = egui::Rect::from_min_size(inner.left_top(), egui::vec2(28.0, 28.0));
-    ui.painter().rect_filled(icon, CornerRadius::same(8), p.accent.gamma_multiply(0.16));
     ui.painter()
-        .rect_stroke(icon, CornerRadius::same(8), Stroke::new(1.0, p.stroke), egui::StrokeKind::Inside);
+        .rect_filled(icon, CornerRadius::same(8), p.accent.gamma_multiply(0.16));
+    ui.painter().rect_stroke(
+        icon,
+        CornerRadius::same(8),
+        Stroke::new(1.0, p.stroke),
+        egui::StrokeKind::Inside,
+    );
     let initial = provider
         .name
         .chars()
-        .next()
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_owned());
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let initial = if initial.is_empty() {
+        "?".to_owned()
+    } else {
+        initial
+    };
     ui.painter().text(
         icon.center(),
         egui::Align2::CENTER_CENTER,
@@ -11802,14 +11746,14 @@ fn provider_card(
         status_color,
     );
     let pill = egui::Rect::from_min_size(
-        egui::pos2(
-            inner.right() - galley.size().x - 27.0,
-            inner.top() + 6.0,
-        ),
+        egui::pos2(inner.right() - galley.size().x - 27.0, inner.top() + 6.0),
         egui::vec2(galley.size().x + 19.0, 17.0),
     );
-    ui.painter()
-        .rect_filled(pill, CornerRadius::same(9), status_color.gamma_multiply(0.13));
+    ui.painter().rect_filled(
+        pill,
+        CornerRadius::same(9),
+        status_color.gamma_multiply(0.13),
+    );
     ui.painter().circle_filled(
         egui::pos2(pill.left() + 7.0, pill.center().y),
         2.0,
@@ -11835,17 +11779,12 @@ fn provider_card(
     child.set_clip_rect(rect);
     child.horizontal(|ui| {
         if provider.models.is_empty() {
-            provider_pill(
-                ui,
-                p,
-                tr(lang, "wildcard", "wildcard"),
-                p.faint,
-            );
+            provider_pill(ui, p, tr(lang, "wildcard", "wildcard"), p.faint);
         } else {
             // A wide card has room for three pills; the 3-column grid has
             // room for two. Always keep the +N overflow pill visible: the old
             // unconditional take(3) pushed it past the card edge at 1280.
-            let limit = if width >= 420.0 { 3 } else { 2 };
+            let limit = if width >= 560.0 { 3 } else { 2 };
             for model in provider.models.iter().take(limit) {
                 let disabled = provider.disabled_models.contains(model);
                 provider_pill(ui, p, model, if disabled { p.faint } else { p.dim });
@@ -11862,12 +11801,7 @@ fn provider_card(
     });
     child.horizontal(|ui| {
         let keys_word = match lang {
-            Lang::Ru => ru_plural(
-                provider.keys_total as usize,
-                "ключ",
-                "ключа",
-                "ключей",
-            ),
+            Lang::Ru => ru_plural(provider.keys_total as usize, "ключ", "ключа", "ключей"),
             Lang::En if provider.keys_total == 1 => "key",
             Lang::En => "keys",
         };
@@ -11885,7 +11819,13 @@ fn provider_card(
             ui,
             p,
             &format!("{} {}", provider.keys_healthy, live_word),
-            if provider.keys_healthy > 0 { p.ok } else { p.faint },
+            if provider.state == ProviderState::Disabled {
+                p.faint
+            } else if provider.keys_healthy > 0 {
+                p.ok
+            } else {
+                p.faint
+            },
         );
         meta_chip(
             ui,
@@ -11904,19 +11844,23 @@ fn provider_card(
         meta_chip(
             ui,
             p,
-                    &format!("{} {}", compact_int(provider.requests), tr(lang, "зап.", "req")),
+            &format!(
+                "{} {}",
+                compact_int(provider.requests),
+                tr(lang, "зап.", "req")
+            ),
             p.dim,
         );
     });
     child.add_space(2.0);
+    let disabled = provider.state == ProviderState::Disabled;
     let frac = if provider.keys_total == 0 {
         0.0
     } else {
         provider.keys_healthy as f32 / provider.keys_total as f32
     };
     let hw = child.available_width();
-    let (bar_rect, bar_resp) =
-        child.allocate_exact_size(egui::vec2(hw, 4.0), Sense::hover());
+    let (bar_rect, bar_resp) = child.allocate_exact_size(egui::vec2(hw, 4.0), Sense::hover());
     child
         .painter()
         .rect_filled(bar_rect, CornerRadius::same(2), p.bg);
@@ -11930,7 +11874,9 @@ fn provider_card(
                 egui::vec2((bar_rect.width() * frac).max(3.0), bar_rect.height()),
             ),
             CornerRadius::same(2),
-            if frac >= 0.7 {
+            if disabled {
+                p.faint
+            } else if frac >= 0.7 {
                 p.ok
             } else if frac >= 0.35 {
                 p.warn
@@ -11982,7 +11928,7 @@ fn provider_card(
         egui::Align2::RIGHT_BOTTOM,
         pct,
         egui::FontId::new(9.5, egui::FontFamily::Monospace),
-        if provider.keys_total == 0 {
+        if disabled || provider.keys_total == 0 {
             p.faint
         } else if frac >= 0.7 {
             p.ok
@@ -11994,15 +11940,8 @@ fn provider_card(
     );
 }
 
-fn provider_add_tile(
-    ui: &mut Ui,
-    p: &Palette,
-    lang: Lang,
-    width: f32,
-    open_add: &mut bool,
-) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 128.0), Sense::click());
+fn provider_add_tile(ui: &mut Ui, p: &Palette, lang: Lang, width: f32, open_add: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 140.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
         egui::Id::new("provider-add-hover"),
         response.hovered(),
@@ -12048,30 +11987,36 @@ fn provider_pill(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
         .show(ui, |ui| {
             let text = truncate_text(text, 26);
             ui.add(
-                Label::new(RichText::new(text.clone()).size(10.5).monospace().color(color))
-                    .truncate(),
+                Label::new(
+                    RichText::new(text.clone())
+                        .size(10.5)
+                        .monospace()
+                        .color(color),
+                )
+                .truncate(),
             )
             .on_hover_text(text);
         });
 }
 
 fn meta_chip(ui: &mut Ui, p: &Palette, text: &str, color: Color32) {
-    Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, p.stroke))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                dot(ui, color, 2.0);
-                ui.label(
-                    RichText::new(text)
-                        .size(10.0)
-                        .monospace()
-                        .color(p.dim),
-                );
-            });
-        });
+    ui.allocate_ui_with_layout(
+        egui::vec2(76.0, 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, p.stroke))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        dot(ui, color, 2.0);
+                        ui.label(RichText::new(text).size(10.0).monospace().color(p.dim));
+                    });
+                });
+        },
+    );
 }
 
 fn provider_state_chip(ui: &mut Ui, p: &Palette, lang: Lang, state: ProviderState) {
@@ -12230,15 +12175,11 @@ fn key_state_chip(ui: &mut Ui, p: &Palette, lang: Lang, key: &KeyView) {
     };
     // Fixed height: the old Frame grew to the grid row height and produced a
     // 52 px vertical stripe instead of a compact state badge.
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(84.0, 22.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 22.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(9), color.gamma_multiply(0.13));
-    ui.painter().circle_filled(
-        egui::pos2(rect.left() + 9.0, rect.center().y),
-        2.0,
-        color,
-    );
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 9.0, rect.center().y), 2.0, color);
     ui.painter().text(
         egui::pos2(rect.left() + 16.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -12270,17 +12211,17 @@ fn log_row(ui: &mut Ui, p: &Palette, entry: &LogEntry, row_h: f32) {
             [118.0, row_h],
             Label::new(mono(&entry.target, 10.5, p.dim)).truncate(),
         );
-    let row = ui.add(
-        Label::new(mono(&entry.message, 11.0, p.text))
-            .truncate()
-            .sense(Sense::hover()),
-    );
-    // Screenshot evidence must not bake a hover tooltip into the row: the
-    // offscreen capture keeps the last pointer position, and the full message
-    // then doubles the row text in the PNG.
-    if std::env::var_os("RR_PANEL_SHOT").is_none() {
-        row.on_hover_text(&entry.message);
-    }
+        let row = ui.add(
+            Label::new(mono(&entry.message, 11.0, p.text))
+                .truncate()
+                .sense(Sense::hover()),
+        );
+        // Screenshot evidence must not bake a hover tooltip into the row: the
+        // offscreen capture keeps the last pointer position, and the full message
+        // then doubles the row text in the PNG.
+        if std::env::var_os("RR_PANEL_SHOT").is_none() {
+            row.on_hover_text(&entry.message);
+        }
     });
 }
 
@@ -12361,9 +12302,7 @@ fn maybe_capture_window(ui: &egui::Ui) {
         return;
     };
     let id = egui::Id::unique("rr_panel_shot_frame");
-    let frame = ui
-        .ctx()
-        .data(|data| data.get_temp::<u64>(id).unwrap_or(0));
+    let frame = ui.ctx().data(|data| data.get_temp::<u64>(id).unwrap_or(0));
     if frame >= 1000 {
         return;
     }

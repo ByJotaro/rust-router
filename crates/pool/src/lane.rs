@@ -174,6 +174,13 @@ impl Lane {
         !self.draining && !self.retired && self.state == LaneState::Up
     }
 
+    /// The gate refused this lane (429) and no probe has admitted it since.
+    /// A refused lane may still be transport-healthy, but it must not be
+    /// handed to a user turn.
+    pub fn gate_refused(&self) -> bool {
+        self.gate_status == 429
+    }
+
     /// A lane can serve traffic when it is up. A cooled-down lane is not
     /// eligible until `health_tick` has re-probed it (fresh handshake).
     pub fn is_available(&self) -> bool {
@@ -252,6 +259,7 @@ impl Lane {
             score: self.score,
             last_ok_ms: self.last_ok_ms,
             last_error: self.last_error.clone(),
+            gate_status: self.gate_status.max(0) as u16,
         }
     }
 }

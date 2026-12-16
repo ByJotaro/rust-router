@@ -13,9 +13,9 @@ use egui::text::LayoutJob;
 
 use crate::api::ApiMode;
 use crate::app::headline;
-use crate::i18n::{Lang, tr};
-use crate::model::{UsageDay, UsageModel, compact_int, money};
-use crate::theme::{Palette, bold_sans, italic_font, semibold};
+use crate::i18n::{tr, Lang};
+use crate::model::{compact_int, money, UsageDay, UsageModel};
+use crate::theme::{bold_sans, italic_font, semibold, Palette};
 
 /// Everything the overview needs from the snapshot. Kept flat so the drawing
 /// code never borrows the app (and can be exercised without a window).
@@ -143,7 +143,10 @@ fn paint_shell_background(ui: &Ui, p: &Palette) {
 
 /// Soft red bloom in the top-right corner, matching `.main`'s radial wash.
 fn paint_glow(painter: &egui::Painter, rect: Rect, accent: Color32) {
-    let center = Pos2::new(rect.left() + rect.width() * 0.80, rect.top() - rect.height() * 0.06);
+    let center = Pos2::new(
+        rect.left() + rect.width() * 0.80,
+        rect.top() - rect.height() * 0.06,
+    );
     let radius = (rect.width() * 0.72).clamp(320.0, 900.0);
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(center, with_alpha(accent, 0.075));
@@ -168,10 +171,7 @@ fn header(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
     // Absolute placement: the Go header is a 61.3 px bar with fixed 10/20 px
     // padding, and egui's line metrics otherwise let a single frame of the
     // LIVE pill stretch the whole bar.
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 61.3),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 61.3), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect_filled(rect, CornerRadius::ZERO, p.paper);
 
@@ -342,11 +342,7 @@ fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {
         (
             tr(v.lang, "Ошибки в журнале", "Errors in the journal"),
             compact_int(v.error_logs as u64),
-            format!(
-                "{}: {}",
-                tr(v.lang, "паузы", "breakers"),
-                v.open_breakers
-            ),
+            format!("{}: {}", tr(v.lang, "паузы", "breakers"), v.open_breakers),
             if v.error_logs > 0 { p.err } else { p.ok },
         ),
     ];
@@ -393,7 +389,11 @@ fn kpi_card(
         1.5,
     )));
     child.add_space(2.0);
-    child.label(RichText::new(value).font(FontId::monospace(28.0)).color(value_color));
+    child.label(
+        RichText::new(value)
+            .font(FontId::monospace(28.0))
+            .color(value_color),
+    );
     if !sub.is_empty() {
         child.add_space(0.0);
         child.label(
@@ -478,17 +478,19 @@ fn section_head(ui: &mut Ui, p: &Palette, title: &str, hint: &str, action: &str)
         // The action belongs on the column's right rail. The old fixed 28 px
         // offset left it floating under the title and made the accent hint
         // read as a second heading.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::new(RichText::new(action).size(10.5).monospace().color(p.dim))
-                        .frame(false),
-                )
-                .clicked()
-            {
-                clicked = true;
-            }
-        });
+        if !action.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        Button::new(RichText::new(action).size(10.5).monospace().color(p.dim))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        }
     });
     ui.add_space(12.0);
     let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
@@ -605,8 +607,8 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
     // the ceiling to a 1/2/2.5/5 × 10^n step and label 0 / half / max only.
     let max = nice_axis_max(raw_max);
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 46.0, rect.top() + 46.0),
-        Pos2::new(rect.right() - 8.0, rect.top() + 220.0),
+        Pos2::new(rect.left() + 54.0, rect.top() + 46.0),
+        Pos2::new(rect.right() - 16.0, rect.top() + 220.0),
     );
     for tick in 0..=2 {
         let frac = tick as f32 / 2.0;
@@ -616,7 +618,7 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
             Stroke::new(1.0, p.stroke.gamma_multiply(0.42)),
         );
         painter.text(
-            Pos2::new(rect.left() + 6.0, y),
+            Pos2::new(rect.left() + 12.0, y),
             egui::Align2::LEFT_CENTER,
             compact_int((max * frac as f64) as u64),
             FontId::monospace(10.0),
@@ -647,10 +649,8 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
         mesh.add_triangle(base + 1, base + 3, base + 2);
     }
     let edge = plot.left() + slot * values.len() as f32 * reveal.clamp(0.0, 1.0);
-    let revealed = painter.with_clip_rect(Rect::from_min_max(
-        rect.min,
-        Pos2::new(edge, rect.bottom()),
-    ));
+    let revealed =
+        painter.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(edge, rect.bottom())));
     revealed.add(egui::Shape::mesh(mesh));
     revealed.add(egui::Shape::line(
         points.clone(),
@@ -694,32 +694,37 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
             }
         }
     }
+    if reveal > 0.98 {
+        if let Some(last) = points.last() {
+            painter.circle_stroke(*last, 6.2, Stroke::new(1.0, p.accent.gamma_multiply(0.38)));
+        }
+    }
     if reveal > 0.85 {
         if let Some(point) = points.get(max_index) {
-        let text = format!("max {}", compact_int(max as u64));
-        let width = text.chars().count() as f32 * 5.6 + 13.0;
-        let height = 18.0;
-        let x = (point.x - width * 0.5).clamp(rect.left() + 5.0, rect.right() - width - 5.0);
-        let y = if point.y > rect.top() + 48.0 {
-            point.y - height - 9.0
-        } else {
-            point.y + 9.0
-        };
-        let badge = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height));
-        painter.rect_filled(badge, CornerRadius::same(9), p.canvas);
-        painter.rect_stroke(
-            badge,
-            CornerRadius::same(9),
-            Stroke::new(1.0, p.accent),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            badge.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            FontId::monospace(9.5),
-            p.text,
-        );
+            let text = format!("max {}", compact_int(max as u64));
+            let width = text.chars().count() as f32 * 5.6 + 13.0;
+            let height = 18.0;
+            let x = (point.x - width * 0.5).clamp(rect.left() + 5.0, rect.right() - width - 5.0);
+            let y = if point.y > rect.top() + 48.0 {
+                point.y - height - 9.0
+            } else {
+                point.y + 9.0
+            };
+            let badge = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height));
+            painter.rect_filled(badge, CornerRadius::same(9), p.canvas);
+            painter.rect_stroke(
+                badge,
+                CornerRadius::same(9),
+                Stroke::new(1.0, p.accent),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                FontId::monospace(9.5),
+                p.text,
+            );
         }
     }
 
@@ -732,7 +737,10 @@ fn chart(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, reveal: f32) {
         let (x, align) = if last {
             (plot.right(), egui::Align2::RIGHT_TOP)
         } else {
-            (points[index].x - short.chars().count() as f32 * 3.0, egui::Align2::LEFT_TOP)
+            (
+                points[index].x - short.chars().count() as f32 * 3.0,
+                egui::Align2::LEFT_TOP,
+            )
         };
         painter.text(
             Pos2::new(x, plot.bottom() + 8.0),
@@ -903,7 +911,7 @@ fn calendar(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
             tr(v.lang, "МЕСЯЦЕВ", "MONTHS")
         ),
         tr(v.lang, "ТОКЕНЫ ПО ДНЯМ", "TOKENS BY DAY"),
-        &format!("{} →", tr(v.lang, "год", "year")),
+        "",
     ) {
         *open_usage = true;
     }
@@ -1153,7 +1161,7 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         ui,
         p,
         tr(v.lang, "ТОП-3 МОДЕЛИ", "TOP-3 MODELS"),
-        tr(v.lang, "90 ДН · КЛИК - ИСПОЛЬЗОВАНИЕ", "90D · CLICK - USAGE"),
+        tr(v.lang, "90 ДН", "90D"),
         &format!("{} →", tr(v.lang, "все", "all")),
     ) {
         *open_usage = true;
@@ -1179,81 +1187,93 @@ fn tops(ui: &mut Ui, p: &Palette, v: &HomeView<'_>, open_usage: &mut bool) {
         .max()
         .unwrap_or(1)
         .max(1);
-    for (index, row) in ranked.into_iter().take(3).enumerate() {
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 69.0), Sense::click());
-        let painter = ui.painter_at(rect);
-        if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(p.panel_alt, 0.32));
-        }
-        let share = (row.total.max(0) as f32 / top_total as f32).clamp(0.0, 1.0);
-        let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 8.0, rect.top() + 52.0),
-            Pos2::new(rect.right() - 8.0, rect.top() + 56.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), p.bg);
-        painter.rect_filled(
-            Rect::from_min_size(bar.min, Vec2::new(bar.width() * share, bar.height())),
-            CornerRadius::same(2),
-            p.accent.gamma_multiply(0.72),
-        );
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .id_salt(("home-top", index))
-                .max_rect(rect.shrink2(Vec2::new(8.0, 6.0)))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.spacing_mut().item_spacing.y = 2.0;
-        child.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            ui.label(
-                RichText::new(format!("{:02}", index + 1))
-                    .font(italic_font(13.0))
-                    .color(p.accent),
-            );
-            ui.label(
-                RichText::new(shorten(&row.model, 32))
-                    .font(semibold(13.0))
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(compact_int(row.total.max(0) as u64))
-                        .font(FontId::monospace(13.0))
-                        .color(p.text),
+    Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.stroke))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The outer column already owns the rhythm; default item spacing
+            // added 16 px between rows and pushed the third card past the
+            // heatmap's bottom edge.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, row) in ranked.into_iter().take(3).enumerate() {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                let painter = ui.painter_at(rect);
+                if response.hovered() {
+                    painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(p.panel_alt, 0.32));
+                }
+                let share = (row.total.max(0) as f32 / top_total as f32).clamp(0.0, 1.0);
+                let bar = Rect::from_min_max(
+                    Pos2::new(rect.left() + 6.0, rect.top() + 40.0),
+                    Pos2::new(rect.right() - 10.0, rect.top() + 44.0),
                 );
-            });
+                painter.rect_filled(bar, CornerRadius::same(2), p.bg);
+                painter.rect_filled(
+                    Rect::from_min_size(bar.min, Vec2::new(bar.width() * share, bar.height())),
+                    CornerRadius::same(2),
+                    p.accent.gamma_multiply(0.72),
+                );
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("home-top", index))
+                        .max_rect(rect.shrink2(Vec2::new(8.0, 6.0)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                child.spacing_mut().item_spacing.y = 2.0;
+                child.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.label(
+                        RichText::new(format!("{:02}", index + 1))
+                            .font(italic_font(13.0))
+                            .color(p.accent),
+                    );
+                    ui.label(
+                        RichText::new(shorten(&row.model, 32))
+                            .font(semibold(13.0))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(compact_int(row.total.max(0) as u64))
+                                .font(FontId::monospace(13.0))
+                                .color(p.text),
+                        );
+                    });
+                });
+                child.horizontal(|ui| {
+                    ui.add_space(27.0);
+                    ui.label(
+                        RichText::new(shorten(
+                            &format!(
+                                "{} · {} {} · {} {}",
+                                if row.provider.is_empty() {
+                                    "—"
+                                } else {
+                                    row.provider.as_str()
+                                },
+                                compact_int(row.requests.max(0) as u64),
+                                tr(v.lang, "запр", "req"),
+                                compact_int(row.errors.max(0) as u64),
+                                tr(v.lang, "ош", "err")
+                            ),
+                            46,
+                        ))
+                        .size(11.0)
+                        .color(p.dim),
+                    );
+                });
+                let (line, _) =
+                    ui.allocate_exact_size(Vec2::new(rect.width(), 1.0), Sense::hover());
+                painter.rect_filled(line, CornerRadius::ZERO, p.stroke.gamma_multiply(0.8));
+                if response.clicked() {
+                    *open_usage = true;
+                }
+            }
         });
-        child.horizontal(|ui| {
-            ui.add_space(27.0);
-            ui.label(
-                RichText::new(shorten(
-                    &format!(
-                        "{} · {} {} · {} {}",
-                        if row.provider.is_empty() {
-                            "—"
-                        } else {
-                            row.provider.as_str()
-                        },
-                        compact_int(row.requests.max(0) as u64),
-                        tr(v.lang, "запр", "req"),
-                        compact_int(row.errors.max(0) as u64),
-                        tr(v.lang, "ош", "err")
-                    ),
-                    46,
-                ))
-                .size(11.0)
-                .color(p.dim),
-            );
-        });
-        let (line, _) = ui.allocate_exact_size(Vec2::new(rect.width(), 1.0), Sense::hover());
-        painter.rect_filled(line, CornerRadius::ZERO, p.stroke.gamma_multiply(0.8));
-        if response.clicked() {
-            *open_usage = true;
-        }
-    }
 }
-
 
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = y as i64;
@@ -1314,4 +1334,3 @@ fn month_short(lang: Lang, month: u32) -> &'static str {
         Lang::En => EN[(month - 1) as usize],
     }
 }
-

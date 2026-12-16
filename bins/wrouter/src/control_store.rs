@@ -91,13 +91,54 @@ impl WrouterPersistence {
                 write_state_file(&self.state_path, &settings)?;
             }
             None => {
-                if self
-                    .store
-                    .settings()
-                    .map_err(|err| format!("read wrouter state: {err}"))?
-                    .is_some()
-                {
-                    write_state_file(&self.state_path, &settings)?;
+                // No `state.json`: the account registry may still have a real
+                // selection in SQLite that must survive a crash which lost the
+                // JSON mirror. Recreate only those fields. The pool fields are
+                // not written unless the operator actually set them: account
+                // selection creates a default row (pool_enabled=0, size=0),
+                // and copying that row would silently disable a configured
+                // pool on the next boot. The pool manager persists the
+                // effective pool settings when it starts.
+                let has_account = !settings.active_account_id.is_empty()
+                    || settings.rotate_mode != "manual"
+                    || settings.rotate_interval_s > 0
+                    || !settings.mode.is_empty();
+                let has_pool = settings.pool_enabled
+                    || settings.pool_size > 0
+                    || !settings.pool_rotation.is_empty()
+                    || !settings.pool_countries.is_empty();
+                if has_account || has_pool {
+                    let mut object = serde_json::Map::new();
+                    object.insert(
+                        "active_account_id".to_string(),
+                        json!(settings.active_account_id),
+                    );
+                    object.insert("rotate_mode".to_string(), json!(settings.rotate_mode));
+                    object.insert(
+                        "rotate_interval_s".to_string(),
+                        json!(settings.rotate_interval_s.max(0)),
+                    );
+                    if !settings.mode.is_empty() {
+                        object.insert("mode".to_string(), json!(settings.mode));
+                    }
+                    if has_pool {
+                        object.insert("pool_enabled".to_string(), json!(settings.pool_enabled));
+                        object.insert("pool_size".to_string(), json!(settings.pool_size));
+                        if !settings.pool_countries.is_empty() {
+                            object.insert(
+                                "pool_countries".to_string(),
+                                json!(settings.pool_countries),
+                            );
+                        }
+                        let mut pool = serde_json::Map::new();
+                        pool.insert("enabled".to_string(), json!(settings.pool_enabled));
+                        pool.insert("size".to_string(), json!(settings.pool_size));
+                        if !settings.pool_rotation.is_empty() {
+                            pool.insert("rotation".to_string(), json!(settings.pool_rotation));
+                        }
+                        object.insert("pool".to_string(), Value::Object(pool));
+                    }
+                    write_json_atomic(&self.state_path, &Value::Object(object))?;
                 }
             }
         }

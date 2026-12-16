@@ -364,7 +364,10 @@ impl WarpApp {
     }
 
     fn active_accounts(&self) -> usize {
-        self.accounts().iter().filter(|account| account.active).count()
+        self.accounts()
+            .iter()
+            .filter(|account| account.active)
+            .count()
     }
 }
 
@@ -434,12 +437,10 @@ impl WarpApp {
                         egui::pos2(mark.left(), mark.top() + 4.5),
                         Vec2::splat(25.0),
                     );
-                    ui.painter().rect_filled(logo, CornerRadius::same(7), p.accent);
-                    ui.painter().circle_stroke(
-                        logo.center(),
-                        6.2,
-                        Stroke::new(2.4, p.panel),
-                    );
+                    ui.painter()
+                        .rect_filled(logo, CornerRadius::same(7), p.accent);
+                    ui.painter()
+                        .circle_stroke(logo.center(), 6.2, Stroke::new(2.4, p.panel));
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -460,16 +461,22 @@ impl WarpApp {
                 ui.add_space(22.0);
                 for (screen, label) in SCREENS {
                     let selected = self.screen == screen;
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
                     if selected {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(6),
-                            p.accent.gamma_multiply(0.14),
+                            p.accent.gamma_multiply(0.20),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, p.accent.gamma_multiply(0.35)),
+                            egui::StrokeKind::Inside,
                         );
                         ui.painter().rect_filled(
-                            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+                            egui::Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height())),
                             CornerRadius::same(1),
                             p.accent,
                         );
@@ -484,12 +491,17 @@ impl WarpApp {
                     } else {
                         p.dim
                     };
-                    nav_icon(ui.painter(), rect, screen, if selected { p.accent } else { p.faint });
+                    nav_icon(
+                        ui.painter(),
+                        rect,
+                        screen,
+                        if selected { p.accent } else { p.faint },
+                    );
                     ui.painter().text(
                         egui::pos2(rect.left() + 38.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         label,
-                        FontId::new(12.0, FontFamily::Proportional),
+                        FontId::new(12.5, FontFamily::Proportional),
                         color,
                     );
                     if response.clicked() {
@@ -500,30 +512,29 @@ impl WarpApp {
                 ui.add_space(14.0);
                 ui.label(
                     RichText::new("СОСТОЯНИЕ ПУЛА")
-                        .size(8.0)
+                        .size(9.0)
                         .monospace()
                         .color(p.accent),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} / {}", self.up(), self.total()))
-                            .size(18.0)
+                        RichText::new(format!("живых {} / {}", self.up(), self.total()))
+                            .size(19.0)
                             .monospace()
                             .strong()
-                            .color(p.text),
+                            .color(if self.up() == 0 {
+                                p.err
+                            } else if self.up() < self.total() {
+                                p.warn
+                            } else {
+                                p.ok
+                            }),
                     );
-                    ui.label(
-                        RichText::new("линий")
-                            .size(8.5)
-                            .monospace()
-                            .color(p.faint),
-                    );
+                    ui.label(RichText::new("линий").size(9.0).monospace().color(p.faint));
                 });
-                let (meter, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 4.0),
-                    Sense::hover(),
-                );
+                let (meter, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().rect_filled(meter, 2.0, p.stroke);
                 let total = self.total().max(1);
                 let alive = self.up().min(total);
@@ -541,14 +552,14 @@ impl WarpApp {
                 let status = self.status().cloned();
                 ui.label(
                     RichText::new(format!(
-                        "{} /64 · {} ms",
+                        "{} префиксов · {} ms",
                         self.unique_prefixes(),
                         status
                             .as_ref()
                             .map(|s| s.latency_ms.to_string())
                             .unwrap_or_else(|| "—".to_owned())
                     ))
-                    .size(8.5)
+                    .size(9.0)
                     .monospace()
                     .color(p.faint),
                 );
@@ -560,7 +571,7 @@ impl WarpApp {
                             rotation_text(&status.pool_rotation),
                             status.rotate_interval_s
                         ))
-                        .size(8.5)
+                        .size(9.0)
                         .monospace()
                         .color(p.faint),
                     );
@@ -623,63 +634,57 @@ impl WarpApp {
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(9, 8))
             .show(ui, |ui| {
-                ui.set_width(150.0);
-                ui.label(
-                    RichText::new("АКТИВНЫЙ ВЫХОД")
-                        .size(8.0)
-                        .color(p.faint),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(prefix64(&status.public_ip))
-                        .size(9.0)
-                        .monospace()
-                        .color(p.text),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("host …{}", ip_tail(&status.public_ip, 10)))
-                        .size(8.5)
-                        .monospace()
-                        .color(p.faint),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                // The sidebar footer is laid out bottom-up; a Frame otherwise
+                // inherits that direction and paints "АКТИВНЫЙ ВЫХОД" after
+                // the address instead of above it.
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(150.0);
+                    ui.label(RichText::new("АКТИВНЫЙ ВЫХОД").size(8.8).color(p.faint));
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new(dash(&status.colo))
-                            .size(8.5)
+                        RichText::new(prefix64(&status.public_ip))
+                            .size(9.5)
                             .monospace()
-                            .color(p.accent),
+                            .color(p.text),
                     );
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!("· {}", mode_text(&status.mode)))
+                        RichText::new(format!("socks · {}", dash(&status.socks_addr)))
                             .size(8.5)
                             .monospace()
                             .color(p.faint),
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(dash(&status.colo))
+                                .size(8.5)
+                                .monospace()
+                                .color(p.accent),
+                        );
+                        ui.label(
+                            RichText::new(format!("· {}", mode_text(&status.mode)))
+                                .size(8.5)
+                                .monospace()
+                                .color(p.faint),
+                        );
+                    });
                 });
             });
     }
 
-    fn header(
-        &self,
-        ui: &mut Ui,
-        p: &Palette,
-        section: &str,
-        title: &str,
-        sub: &str,
-    ) {
+    fn header(&self, ui: &mut Ui, p: &Palette, section: &str, title: &str, sub: &str) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(format!("WARP EGRESS · {section}"))
-                        .size(9.0)
+                        .size(9.5)
                         .color(p.accent),
                 );
                 ui.add_space(1.0);
-                ui.label(RichText::new(title).size(20.0).strong().color(p.text));
+                ui.label(RichText::new(title).size(22.0).strong().color(p.text));
                 ui.add_space(1.0);
-                ui.label(RichText::new(sub).size(10.5).color(p.faint));
+                ui.label(RichText::new(sub).size(11.0).color(p.faint));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (text, color) = self.conn_badge();
@@ -783,18 +788,13 @@ impl WarpApp {
                                 p,
                                 "КАРТА ВЫХОДОВ",
                                 &format!(
-                                    "{} линий · {} /64 · {} регионов",
+                                    "{} линий · {} префиксов /64 · {} регионов",
                                     self.up(),
                                     self.unique_prefixes(),
                                     colo_counts(self.backends()).len()
                                 ),
                             );
-                            radar(
-                                ui,
-                                p,
-                                self.backends(),
-                                self.started.elapsed().as_secs_f32(),
-                            );
+                            radar(ui, p, self.backends(), self.started.elapsed().as_secs_f32());
                             state_stack(ui, p, self.backends());
                         },
                     );
@@ -922,13 +922,7 @@ impl WarpApp {
                                 .as_ref()
                                 .map(|snap| snap.active_account.clone())
                                 .unwrap_or_default();
-                            kvw(
-                                ui,
-                                p,
-                                "Протокол",
-                                "MASQUE · WARP",
-                                62.0,
-                            );
+                            kvw(ui, p, "Протокол", "MASQUE · WARP", 62.0);
                             kvw(
                                 ui,
                                 p,
@@ -940,31 +934,33 @@ impl WarpApp {
                                 },
                                 62.0,
                             );
-                            // Pin the actions to the bottom with an explicit
-                            // pad: the old 300 px fixed column had the last KV
-                            // row and the footer painting over each other.
-                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "аккаунтов: {} · {} /64 · {}",
-                                        self.accounts().len(),
-                                        self.unique_prefixes(),
-                                        dash(&status.version)
-                                    ))
-                                    .size(8.4)
-                                    .monospace()
-                                    .color(p.faint),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if text_button(ui, p, "↻ Ротация") {
-                                        self.act(PoolAction::RotatePool);
-                                    }
-                                    if text_button(ui, p, "+ Новый туннель") {
-                                        self.act(PoolAction::RetunnelPool);
-                                    }
-                                });
+                            // Keep the caption and the actions in normal
+                            // top-down order and push them to the bottom of
+                            // the column with a computed spacer. A bottom_up
+                            // layout painted the buttons over the account KV
+                            // row and clipped the caption against the border.
+                            let footer_top = ui.max_rect().bottom() - 50.0;
+                            if ui.cursor().top() < footer_top {
+                                ui.add_space(footer_top - ui.cursor().top());
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "аккаунтов: {} · {} префиксов /64",
+                                    self.accounts().len(),
+                                    self.unique_prefixes()
+                                ))
+                                .size(8.4)
+                                .monospace()
+                                .color(p.faint),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if text_button(ui, p, "Ротация") {
+                                    self.act(PoolAction::RotatePool);
+                                }
+                                if text_button(ui, p, "+ Новый туннель") {
+                                    self.act(PoolAction::RetunnelPool);
+                                }
                             });
                         },
                     );
@@ -979,76 +975,85 @@ impl WarpApp {
     }
 
     fn bottom_split(&mut self, ui: &mut Ui, p: &Palette) {
-        surface(ui, p, |ui| {
-            let width = ui.available_width();
-            let left_w = (width - 22.0) * 0.58;
-            let mut go_lanes = false;
-            let mut go_journal = false;
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 226.0),
-                Layout::left_to_right(Align::Min),
-                |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 226.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            let shown = 8;
-                            let visible = self.up().min(shown);
-                            section_row(
-                                ui,
-                                p,
-                                "ЛИНИИ",
-                                &format!("{visible} из {} живых · {} всего", self.up(), self.total()),
-                            );
-                            let mut lanes: Vec<&PoolBackend> =
-                                self.backends().iter().filter(|lane| lane.up()).collect();
-                            lanes.sort_by_key(|lane| lane.latency_ms);
-                            if lanes.is_empty() {
-                                empty_line(ui, p, "живых линий нет");
+        // The Go home page keeps the lower half as two unboxed columns:
+        // section captions with a hairline, rows directly on the graphite
+        // surface. A second card around these rows made the panel feel like a
+        // dashboard of cards instead of one instrument.
+        let width = ui.available_width();
+        let left_w = (width - 22.0) * 0.58;
+        let mut go_lanes = false;
+        let mut go_journal = false;
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 226.0),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 226.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        let shown = 8;
+                        let visible = self.up().min(shown);
+                        stripe_head(
+                            ui,
+                            p,
+                            "ЛИНИИ",
+                            &format!(
+                                "показано {visible} · живых {} · {} всего",
+                                self.up(),
+                                self.total()
+                            ),
+                        );
+                        let mut lanes: Vec<&PoolBackend> =
+                            self.backends().iter().filter(|lane| lane.up()).collect();
+                        lanes.sort_by_key(|lane| lane.latency_ms);
+                        if lanes.is_empty() {
+                            empty_line(ui, p, "живых линий нет");
+                        }
+                        // Eight 18 px rows at the default 4 px gap plus the
+                        // section and the "all lanes" button overflow the
+                        // 226 px card by 10 px, which painted the button on
+                        // top of the eighth row. Two px keeps the row airy
+                        // and leaves the button its own line.
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for lane in lanes.iter().take(shown) {
+                                mini_lane(ui, p, lane);
                             }
-                            // Eight 18 px rows at the default 4 px gap plus the
-                            // section and the "all lanes" button overflow the
-                            // 226 px card by 10 px, which painted the button on
-                            // top of the eighth row. Two px keeps the row airy
-                            // and leaves the button its own line.
-                            ui.scope(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                for lane in lanes.iter().take(shown) {
-                                    mini_lane(ui, p, lane);
-                                }
-                            });
-                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                if text_button(ui, p, "все линии →") {
-                                    go_lanes = true;
-                                }
-                            });
-                        },
-                    );
-                    let sep_x = ui.cursor().left() + 6.0;
-                    ui.add_space(12.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 226.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            let errors = self
-                                .snap
-                                .as_ref()
-                                .map(|snap| snap.activity.iter().filter(|row| !row.ok).count())
-                                .unwrap_or(0);
-                            section_row(
-                                ui,
-                                p,
-                                "СОБЫТИЯ",
-                                &format!("{errors} {}", error_word(errors)),
-                            );
-                            let rows: Vec<_> = self
-                                .snap
-                                .as_ref()
-                                .map(|snap| snap.activity.iter().rev().take(7).collect())
-                                .unwrap_or_default();
-                            if rows.is_empty() {
-                                empty_line(ui, p, "активности пока нет");
+                        });
+                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                            if text_button(ui, p, "все линии →") {
+                                go_lanes = true;
                             }
+                        });
+                    },
+                );
+                let sep_x = ui.cursor().left() + 6.0;
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 226.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        let errors = self
+                            .snap
+                            .as_ref()
+                            .map(|snap| snap.activity.iter().filter(|row| !row.ok).count())
+                            .unwrap_or(0);
+                        stripe_head(
+                            ui,
+                            p,
+                            "СОБЫТИЯ",
+                            &format!("{errors} {}", error_word(errors)),
+                        );
+                        let rows: Vec<_> = self
+                            .snap
+                            .as_ref()
+                            .map(|snap| snap.activity.iter().rev().take(7).collect())
+                            .unwrap_or_default();
+                        if rows.is_empty() {
+                            empty_line(ui, p, "активности пока нет");
+                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             for entry in rows {
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 18.0),
@@ -1060,14 +1065,7 @@ impl WarpApp {
                                     2.2,
                                     if entry.ok { p.ok } else { p.err },
                                 );
-                                draw_text(
-                                    ui,
-                                    rect,
-                                    66.0,
-                                    &truncate(&entry.action, 18),
-                                    8.8,
-                                    p.dim,
-                                );
+                                draw_text(ui, rect, 66.0, &truncate(&entry.action, 18), 8.8, p.dim);
                                 draw_text(
                                     ui,
                                     rect,
@@ -1087,27 +1085,27 @@ impl WarpApp {
                                     );
                                 }
                             }
-                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                if text_button(ui, p, "журнал →") {
-                                    go_journal = true;
-                                }
-                            });
-                        },
-                    );
-                    ui.painter().vline(
-                        sep_x,
-                        egui::Rangef::new(ui.max_rect().top() + 2.0, ui.max_rect().bottom() - 2.0),
-                        Stroke::new(1.0, p.stroke),
-                    );
-                },
-            );
-            if go_lanes {
-                self.set_screen(WScreen::Lanes);
-            }
-            if go_journal {
-                self.set_screen(WScreen::Journal);
-            }
-        });
+                        });
+                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                            if text_button(ui, p, "журнал →") {
+                                go_journal = true;
+                            }
+                        });
+                    },
+                );
+                ui.painter().vline(
+                    sep_x,
+                    egui::Rangef::new(ui.max_rect().top() + 2.0, ui.max_rect().bottom() - 2.0),
+                    Stroke::new(1.0, p.stroke),
+                );
+            },
+        );
+        if go_lanes {
+            self.set_screen(WScreen::Lanes);
+        }
+        if go_journal {
+            self.set_screen(WScreen::Journal);
+        }
     }
 
     fn lanes(&mut self, ui: &mut Ui, p: &Palette) {
@@ -1134,7 +1132,8 @@ impl WarpApp {
                 (
                     LaneFilter::Down,
                     "мертвых",
-                    self.total() - self.up()
+                    self.total()
+                        - self.up()
                         - self
                             .backends()
                             .iter()
@@ -1154,11 +1153,11 @@ impl WarpApp {
                     .desired_width(210.0),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if text_button(ui, p, "↻ все") {
+                if text_button(ui, p, "Ротация пула") {
                     self.act(PoolAction::RotatePool);
                 }
                 ui.label(
-                    RichText::new(format!("{} / {}", self.up(), self.total()))
+                    RichText::new(format!("живых {} / {}", self.up(), self.total()))
                         .size(9.0)
                         .monospace()
                         .color(p.faint),
@@ -1175,9 +1174,7 @@ impl WarpApp {
                     LaneFilter::All => true,
                     LaneFilter::Up => lane.up(),
                     LaneFilter::Starting => lane.state.eq_ignore_ascii_case("starting"),
-                    LaneFilter::Down => {
-                        !lane.up() && !lane.state.eq_ignore_ascii_case("starting")
-                    }
+                    LaneFilter::Down => !lane.up() && !lane.state.eq_ignore_ascii_case("starting"),
                 };
                 let text_match = q.is_empty()
                     || lane.public_ip.to_ascii_lowercase().contains(&q)
@@ -1205,7 +1202,9 @@ impl WarpApp {
                     }
                     for (index, lane) in backends.iter().enumerate() {
                         if lane_row(ui, p, index, lane) {
-                            self.act(PoolAction::RedrawLane { id: lane.id.clone() });
+                            self.act(PoolAction::RedrawLane {
+                                id: lane.id.clone(),
+                            });
                         }
                     }
                 });
@@ -1242,51 +1241,68 @@ impl WarpApp {
                 let divider_left = ui.cursor().left();
                 let divider_width = ui.available_width();
                 let col_w = divider_width / columns as f32;
-                let (header, _) = ui.allocate_exact_size(
-                    Vec2::new(divider_width, 14.0),
-                    Sense::hover(),
-                );
+                let (header, _) =
+                    ui.allocate_exact_size(Vec2::new(divider_width, 14.0), Sense::hover());
                 for column in 0..columns {
-                    let left = column as f32 * col_w;
+                    let left = column as f32 * col_w + 6.0;
+                    let right = left + col_w - 12.0;
                     ui.painter().text(
-                        egui::pos2(header.left() + left + 2.0, header.center().y),
+                        egui::pos2(header.left() + left, header.center().y),
                         Align2::LEFT_CENTER,
                         "ПРЕФИКС",
                         FontId::new(8.8, FontFamily::Monospace),
                         p.dim,
                     );
-                    ui.painter().text(
-                        egui::pos2(header.left() + left + col_w - 8.0, header.center().y),
-                        Align2::RIGHT_CENTER,
-                        "ЛИНИЙ · ЖИВ · ЛУЧШИЙ",
-                        FontId::new(8.8, FontFamily::Monospace),
-                        p.dim,
-                    );
+                    for (text, x) in [
+                        ("ЛИН", right - 96.0),
+                        ("ЖИВ", right - 64.0),
+                        ("ЛУЧШИЙ", right),
+                    ] {
+                        ui.painter().text(
+                            egui::pos2(header.left() + x, header.center().y),
+                            Align2::RIGHT_CENTER,
+                            text,
+                            FontId::new(8.8, FontFamily::Monospace),
+                            p.dim,
+                        );
+                    }
                 }
                 for row in 0..per_column {
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(divider_width, 17.0),
-                        Sense::hover(),
-                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(divider_width, 17.0), Sense::hover());
                     for index in 0..columns {
-                        let left = index as f32 * col_w;
+                        let left = index as f32 * col_w + 6.0;
+                        let right = left + col_w - 12.0;
                         let group = index * per_column + row;
                         let Some((prefix, total, up, best)) = groups.get(group) else {
                             continue;
                         };
-                        draw_text(ui, rect, left + 2.0, prefix, 8.6, p.text);
-                        let tail = if *best > 0 {
-                            format!("{}× · {} · {} ms", total, up, best)
-                        } else {
-                            format!("{}× · {} · —", total, up)
-                        };
-                        ui.painter().text(
-                            egui::pos2(rect.left() + left + col_w - 8.0, rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            tail,
-                            FontId::new(8.5, FontFamily::Monospace),
-                            if *up == 0 { p.err } else { p.faint },
-                        );
+                        draw_text(ui, rect, left, prefix, 8.6, p.text);
+                        for (text, x, color) in [
+                            (format!("{total}×"), right - 96.0, p.faint),
+                            (
+                                up.to_string(),
+                                right - 64.0,
+                                if *up == 0 { p.err } else { p.ok },
+                            ),
+                            (
+                                if *best > 0 {
+                                    format!("{best} ms")
+                                } else {
+                                    "—".to_owned()
+                                },
+                                right,
+                                if *best > 0 { p.text } else { p.faint },
+                            ),
+                        ] {
+                            ui.painter().text(
+                                egui::pos2(rect.left() + x, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                text,
+                                FontId::new(8.5, FontFamily::Monospace),
+                                color,
+                            );
+                        }
                     }
                 }
                 for column in 1..columns {
@@ -1337,7 +1353,12 @@ impl WarpApp {
                 });
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("КОЛИЧЕСТВО").size(8.5).monospace().color(p.faint));
+            ui.label(
+                RichText::new("КОЛИЧЕСТВО")
+                    .size(8.5)
+                    .monospace()
+                    .color(p.faint),
+            );
             ui.add(
                 egui::DragValue::new(&mut self.account_count)
                     .range(1..=20)
@@ -1417,22 +1438,21 @@ impl WarpApp {
                         &mut columns[0],
                         p,
                         "Аккаунт",
-                        active_account.map(|account| account.id.as_str()).unwrap_or(active.as_str()),
+                        active_account
+                            .map(|account| account.id.as_str())
+                            .unwrap_or(active.as_str()),
                     );
                     kv(
                         &mut columns[0],
                         p,
                         "Виртуальный IP",
-                        active_account.map(|account| account.virtual_ip.as_str()).unwrap_or("—"),
+                        active_account
+                            .map(|account| account.virtual_ip.as_str())
+                            .unwrap_or("—"),
                     );
                     kv_atom(&mut columns[0], p, "Состояние", "АКТИВЕН", p.ok);
                     kv(&mut columns[1], p, "IP WARP", &status.public_ip);
-                    kv(
-                        &mut columns[1],
-                        p,
-                        "Сеть /64",
-                        &prefix64(&status.public_ip),
-                    );
+                    kv(&mut columns[1], p, "Сеть /64", &prefix64(&status.public_ip));
                     kv(
                         &mut columns[1],
                         p,
@@ -1467,10 +1487,8 @@ impl WarpApp {
                     })
                     .unwrap_or_default();
                 for entry in rows {
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 20.0),
-                        Sense::hover(),
-                    );
+                    let (rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                     draw_text(ui, rect, 2.0, &clock_time(&entry.time), 8.6, p.faint);
                     ui.painter().circle_filled(
                         egui::pos2(rect.left() + 76.0, rect.center().y),
@@ -1478,14 +1496,7 @@ impl WarpApp {
                         if entry.ok { p.ok } else { p.err },
                     );
                     draw_text(ui, rect, 88.0, &entry.action, 8.8, p.text);
-                    draw_text(
-                        ui,
-                        rect,
-                        300.0,
-                        &truncate(&entry.detail, 96),
-                        8.6,
-                        p.dim,
-                    );
+                    draw_text(ui, rect, 300.0, &truncate(&entry.detail, 96), 8.6, p.dim);
                     draw_text_right(
                         ui,
                         rect,
@@ -1509,19 +1520,11 @@ impl WarpApp {
                         p.info,
                         "смена IP пересоздаёт туннель, старый /64 уходит из пула",
                     ),
-                    (
-                        p.warn,
-                        "удаление аккаунта возвращает его линии в общий пул",
-                    ),
+                    (p.warn, "удаление аккаунта возвращает его линии в общий пул"),
                 ] {
                     ui.horizontal(|ui| {
                         dot(ui, color, 2.4);
-                        ui.label(
-                            RichText::new(text)
-                                .size(9.0)
-                                .monospace()
-                                .color(p.dim),
-                        );
+                        ui.label(RichText::new(text).size(9.0).monospace().color(p.dim));
                     });
                 }
             });
@@ -1604,13 +1607,7 @@ impl WarpApp {
                             .iter()
                             .filter(|lane| lane.endpoint == server.addr)
                             .count();
-                        if server_row(
-                            ui,
-                            p,
-                            server,
-                            server.addr == selected_addr,
-                            lines,
-                        ) {
+                        if server_row(ui, p, server, server.addr == selected_addr, lines) {
                             self.act(PoolAction::SelectServer {
                                 addr: server.addr.clone(),
                             });
@@ -1653,7 +1650,12 @@ impl WarpApp {
                             format!("{} ms", server.rtt_ms)
                         },
                     );
-                    kv(&mut columns[1], p, "Состояние", if server.dead { "МЁРТВ" } else { "ОК" });
+                    kv(
+                        &mut columns[1],
+                        p,
+                        "Состояние",
+                        if server.dead { "МЁРТВ" } else { "ОК" },
+                    );
                     kv(&mut columns[1], p, "Ошибки", &server.fail_count.to_string());
                     let probe_at = if !server.last_probe.is_empty() {
                         server.last_probe.as_str()
@@ -1715,21 +1717,11 @@ impl WarpApp {
                 .unwrap_or(0);
             ui.add_space(8.0);
             ui.separator();
-            ui.label(
-                RichText::new("ФИЛЬТР")
-                    .size(8.4)
-                    .monospace()
-                    .color(p.faint),
-            );
+            ui.label(RichText::new("ФИЛЬТР").size(8.4).monospace().color(p.faint));
             if chip(ui, p, "Все", !self.journal_errors_only) {
                 self.journal_errors_only = false;
             }
-            if chip(
-                ui,
-                p,
-                &format!("Ошибки {errors}"),
-                self.journal_errors_only,
-            ) {
+            if chip(ui, p, &format!("Ошибки {errors}"), self.journal_errors_only) {
                 self.journal_errors_only = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1761,11 +1753,9 @@ impl WarpApp {
             });
         });
         ui.add_space(6.0);
-        surface(ui, p, |ui| {
+        ui.scope(|ui| {
             match self.journal_tab {
                 JournalTab::Activity => {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    journal_header(ui, p);
                     let rows: Vec<_> = self
                         .snap
                         .as_ref()
@@ -1777,25 +1767,27 @@ impl WarpApp {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    stripe_head(ui, p, "ЛЕНТА СОБЫТИЙ", "события · по времени");
+                    journal_ribbon(ui, p, &rows);
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    journal_header(ui, p);
                     if rows.is_empty() {
                         ui.add_space(8.0);
                         empty_line(ui, p, "activity пуст");
                     }
-                    for (row_index, entry) in rows.into_iter().enumerate() {
+                    for entry in rows.iter().copied() {
                         let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 28.0),
+                            Vec2::new(ui.available_width(), 26.0),
                             Sense::hover(),
                         );
-                        // Zebra rows span the full card, so the wide gap
-                        // between detail and the right-hand error column reads
-                        // as part of the table rather than an empty strip.
-                        if row_index % 2 == 1 {
-                            ui.painter().rect_filled(
-                                rect,
-                                0.0,
-                                p.panel_alt.gamma_multiply(0.32),
-                            );
-                        }
+                        // The Go journal separates rows with hairlines rather
+                        // than painting a second card or zebra background.
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            Stroke::new(1.0, p.stroke.gamma_multiply(0.42)),
+                        );
                         draw_text(ui, rect, 8.0, &clock_time(&entry.time), 9.0, p.dim);
                         ui.painter().circle_filled(
                             egui::pos2(rect.left() + 154.0, rect.center().y),
@@ -1803,73 +1795,63 @@ impl WarpApp {
                             if entry.ok { p.ok } else { p.err },
                         );
                         draw_text(ui, rect, 168.0, &entry.action, 9.2, p.text);
-                        draw_text(
-                            ui,
-                            rect,
-                            350.0,
-                            &truncate(&entry.detail, 64),
-                            9.0,
-                            p.dim,
-                        );
+                        draw_text(ui, rect, 350.0, &truncate(&entry.detail, 64), 9.0, p.dim);
                         if !entry.err.is_empty() {
-                            draw_text(
-                                ui,
-                                rect,
-                                780.0,
-                                &truncate(&entry.err, 72),
-                                8.8,
-                                p.err,
-                            );
+                            draw_text(ui, rect, 780.0, &truncate(&entry.err, 72), 8.8, p.err);
                         }
                     }
-                    if let Some(entry) = self
-                        .snap
-                        .as_ref()
-                        .and_then(|snap| snap.activity.last())
-                    {
-                        ui.add_space(8.0);
-                        ui.painter().hline(
-                            ui.max_rect().x_range(),
-                            ui.cursor().top(),
-                            Stroke::new(1.0, p.stroke.gamma_multiply(0.7)),
-                        );
-                        ui.add_space(6.0);
-                        section_row(ui, p, "ПОСЛЕДНЕЕ СОБЫТИЕ", "live");
-                        ui.columns(5, |columns| {
-                            let error_text = if entry.err.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                truncate(&entry.err, 28)
-                            };
-                            for (index, (label, value, color)) in [
-                                ("ВРЕМЯ", clock_time(&entry.time), p.dim),
-                                ("ДЕЙСТВИЕ", entry.action.clone(), p.text),
-                                (
-                                    "СОСТОЯНИЕ",
-                                    if entry.ok { "ок".to_owned() } else { "ошибка".to_owned() },
-                                    if entry.ok { p.ok } else { p.err },
-                                ),
-                                ("ДЕТАЛИ", truncate(&entry.detail, 28), p.dim),
-                                ("ОШИБКА", error_text, p.faint),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                let column = &mut columns[index];
-                                column.label(
-                                    RichText::new(label)
-                                        .size(8.2)
-                                        .monospace()
-                                        .color(p.faint),
-                                );
-                                column.label(
-                                    RichText::new(value)
-                                        .size(9.4)
-                                        .monospace()
-                                        .color(color),
-                                );
-                            }
-                        });
+                    if let Some(entry) = self.snap.as_ref().and_then(|snap| snap.activity.last()) {
+                        // The block needs ~120 px; when the table already reaches
+                        // the footer, drawing it pushed the footer below the clip
+                        // rect (a one-line sliver at the bottom). Show it only
+                        // when it genuinely fits; otherwise the table itself is
+                        // the page.
+                        if ui.available_height() >= 150.0 {
+                            // Push the last-event block to the bottom instead of
+                            // leaving dead graphite after the rows.
+                            let gap = (ui.available_height() - 136.0).max(8.0);
+                            ui.add_space(gap);
+                            ui.painter().hline(
+                                ui.max_rect().x_range(),
+                                ui.cursor().top(),
+                                Stroke::new(1.0, p.stroke.gamma_multiply(0.7)),
+                            );
+                            ui.add_space(6.0);
+                            stripe_head(ui, p, "ПОСЛЕДНЕЕ СОБЫТИЕ", "live");
+                            ui.columns(5, |columns| {
+                                let error_text = if entry.err.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    truncate(&entry.err, 28)
+                                };
+                                for (index, (label, value, color)) in [
+                                    ("ВРЕМЯ", clock_time(&entry.time), p.dim),
+                                    ("ДЕЙСТВИЕ", entry.action.clone(), p.text),
+                                    (
+                                        "СОСТОЯНИЕ",
+                                        if entry.ok {
+                                            "ок".to_owned()
+                                        } else {
+                                            "ошибка".to_owned()
+                                        },
+                                        if entry.ok { p.ok } else { p.err },
+                                    ),
+                                    ("ДЕТАЛИ", truncate(&entry.detail, 28), p.dim),
+                                    ("ОШИБКА", error_text, p.faint),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let column = &mut columns[index];
+                                    column.label(
+                                        RichText::new(label).size(8.2).monospace().color(p.faint),
+                                    );
+                                    column.label(
+                                        RichText::new(value).size(9.4).monospace().color(color),
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
                 JournalTab::Daemon => {
@@ -1878,6 +1860,7 @@ impl WarpApp {
                         .as_ref()
                         .map(|snap| snap.logs.as_slice())
                         .unwrap_or(&[]);
+                    stripe_head(ui, p, "STDOUT WROUTER", "демон");
                     if logs.is_empty() {
                         empty_line(ui, p, "лог демона пуст или недоступен");
                     } else {
@@ -1888,10 +1871,7 @@ impl WarpApp {
                             .show(ui, |ui| {
                                 for line in logs.iter().rev().take(1400) {
                                     ui.label(
-                                        RichText::new(line)
-                                            .size(9.0)
-                                            .monospace()
-                                            .color(p.dim),
+                                        RichText::new(line).size(9.0).monospace().color(p.dim),
                                     );
                                 }
                             });
@@ -2272,9 +2252,7 @@ fn maybe_capture_window(ui: &Ui) {
         return;
     };
     let id = egui::Id::unique("rr_wpanel_shot_frame");
-    let frame = ui
-        .ctx()
-        .data(|data| data.get_temp::<u64>(id).unwrap_or(0));
+    let frame = ui.ctx().data(|data| data.get_temp::<u64>(id).unwrap_or(0));
     if frame >= 1000 {
         return;
     }
@@ -2351,7 +2329,9 @@ fn surface<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn page_footer_bottom(ui: &mut Ui, p: &Palette, app: &WarpApp) {
-    let rest = (ui.available_height() - 24.0).max(0.0);
+    // The footer is a 7 px gap plus one 13 px row; 24 px left the baseline
+    // clipped to a one-pixel sliver at the bottom of the journal page.
+    let rest = (ui.available_height() - 48.0).max(0.0);
     ui.add_space(rest);
     page_footer(ui, p, app);
 }
@@ -2390,6 +2370,19 @@ fn stat_strip(app: &WarpApp, ui: &mut Ui, p: &Palette) {
         .status()
         .map(|status| status.latency_ms)
         .filter(|ms| *ms > 0);
+    let lane_color = if app.total() == 0 || app.up() == 0 {
+        p.err
+    } else if app.up() < app.total() {
+        p.warn
+    } else {
+        p.ok
+    };
+    let latency_color = match latency {
+        Some(ms) if ms <= 150 => p.ok,
+        Some(ms) if ms <= 400 => p.warn,
+        Some(_) => p.err,
+        None => p.faint,
+    };
     let account_value = if app.accounts().is_empty() {
         "—".to_owned()
     } else {
@@ -2410,22 +2403,27 @@ fn stat_strip(app: &WarpApp, ui: &mut Ui, p: &Palette) {
                     app.up(),
                     app.total().saturating_sub(app.up())
                 ),
-                p.ok,
+                lane_color,
             ),
             (
                 "ПРЕФИКСЫ /64",
                 app.unique_prefixes().to_string(),
                 "разных адресов в пуле".to_owned(),
-                p.accent,
+                p.info,
             ),
-            ("АККАУНТ", account_value, "активный аккаунт".to_owned(), p.info),
+            (
+                "АККАУНТ",
+                account_value,
+                "активный аккаунт".to_owned(),
+                p.info,
+            ),
             (
                 "ЗАДЕРЖКА",
                 latency
                     .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| "—".to_owned()),
                 "последняя проверка".to_owned(),
-                p.warn,
+                latency_color,
             ),
         ]
         .into_iter()
@@ -2450,12 +2448,12 @@ fn stat_strip(app: &WarpApp, ui: &mut Ui, p: &Palette) {
             );
             child.label(RichText::new(label).size(9.0).color(p.faint));
             child.add_space(1.0);
-            child.label(RichText::new(value).size(18.0).strong().color(p.text));
+            child.label(RichText::new(value).size(19.0).strong().color(color));
             child.add_space(1.0);
             child.label(
                 RichText::new(sub)
                     .size(9.0)
-                    .color(color.gamma_multiply(0.78)),
+                    .color(color.gamma_multiply(0.88)),
             );
         }
     });
@@ -2463,21 +2461,28 @@ fn stat_strip(app: &WarpApp, ui: &mut Ui, p: &Palette) {
 
 fn section_row(ui: &mut Ui, p: &Palette, title: &str, right: &str) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(8.5)
-                .monospace()
-                .color(p.accent),
-        );
+        ui.label(RichText::new(title).size(9.0).monospace().color(p.accent));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(right)
-                    .size(8.5)
-                    .monospace()
-                    .color(p.faint),
-            );
+            ui.label(RichText::new(right).size(9.0).monospace().color(p.faint));
         });
     });
+}
+
+/// Section caption used outside a card: caption, right-aligned hint, then a
+/// single hairline. Mirrors the Go panel's `section-head` rhythm and keeps
+/// unboxed content from floating in the middle of the page.
+fn stripe_head(ui: &mut Ui, p: &Palette, title: &str, right: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(9.5).monospace().color(p.dim));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(right).size(9.0).monospace().color(p.faint));
+        });
+    });
+    ui.add_space(4.0);
+    let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line, 0.0, p.stroke.gamma_multiply(0.7));
+    ui.add_space(5.0);
 }
 
 fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool {
@@ -2505,15 +2510,10 @@ fn chip(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool {
 
 fn text_button(ui: &mut Ui, p: &Palette, label: &str) -> bool {
     ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size(9.0)
-                .monospace()
-                .color(p.dim),
-        )
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, p.stroke))
-        .min_size(Vec2::new(0.0, 21.0)),
+        egui::Button::new(RichText::new(label).size(9.0).monospace().color(p.dim))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, p.stroke))
+            .min_size(Vec2::new(0.0, 21.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()
@@ -2557,14 +2557,13 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, screen: WScreen, color: C
         WScreen::Lanes => {
             for (i, dy) in [-4.0, 0.0, 4.0].iter().enumerate() {
                 painter.line_segment(
-                    [egui::pos2(c.x - 5.0, c.y + dy), egui::pos2(c.x + 5.0, c.y + dy)],
+                    [
+                        egui::pos2(c.x - 5.0, c.y + dy),
+                        egui::pos2(c.x + 5.0, c.y + dy),
+                    ],
                     stroke,
                 );
-                painter.circle_filled(
-                    egui::pos2(c.x + [-3.0, 2.0, -1.0][i], c.y + dy),
-                    1.3,
-                    color,
-                );
+                painter.circle_filled(egui::pos2(c.x + [-3.0, 2.0, -1.0][i], c.y + dy), 1.3, color);
             }
         }
         WScreen::Accounts => {
@@ -2606,10 +2605,7 @@ fn nav_icon(painter: &egui::Painter, rect: egui::Rect, screen: WScreen, color: C
         }
         WScreen::Journal => {
             painter.rect_stroke(
-                egui::Rect::from_min_size(
-                    egui::pos2(c.x - 4.5, c.y - 5.0),
-                    Vec2::new(9.0, 10.0),
-                ),
+                egui::Rect::from_min_size(egui::pos2(c.x - 4.5, c.y - 5.0), Vec2::new(9.0, 10.0)),
                 CornerRadius::same(1),
                 stroke,
                 egui::StrokeKind::Inside,
@@ -2649,16 +2645,9 @@ fn state_stack(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend]) {
         .count();
     let down = lanes.len().saturating_sub(up + starting);
     let total = lanes.len().max(1);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 4.0),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
     let mut x = rect.left();
-    for (count, color) in [
-        (up, p.ok),
-        (starting, p.info),
-        (down, p.err),
-    ] {
+    for (count, color) in [(up, p.ok), (starting, p.info), (down, p.err)] {
         if count == 0 {
             continue;
         }
@@ -2679,7 +2668,7 @@ fn state_stack(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend]) {
         legend(ui, p, p.err, &format!("мертвых {down}"));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{} /64", unique_prefix_count(lanes)))
+                RichText::new(format!("{} префиксов /64", unique_prefix_count(lanes)))
                     .size(8.5)
                     .monospace()
                     .color(p.faint),
@@ -2690,6 +2679,11 @@ fn state_stack(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend]) {
 
 fn mini_lane(ui: &mut Ui, p: &Palette, lane: &PoolBackend) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(1.0, p.stroke.gamma_multiply(0.42)),
+    );
     ui.painter().circle_filled(
         egui::pos2(rect.left() + 3.0, rect.center().y),
         2.2,
@@ -2710,6 +2704,109 @@ fn mini_lane(ui: &mut Ui, p: &Palette, lane: &PoolBackend) {
         FontId::new(8.5, FontFamily::Monospace),
         p.faint,
     );
+}
+
+/// Thin status strip plus a small event-count histogram. This is the same
+/// visual grammar as the Go journal: a ribbon you can scan in one pass, then
+/// a quiet chart, then the unboxed table.
+fn journal_ribbon(ui: &mut Ui, p: &Palette, rows: &[&rr_ui::pool_api::ActivityEntry]) {
+    if rows.is_empty() {
+        return;
+    }
+    let ordered: Vec<&rr_ui::pool_api::ActivityEntry> = rows.iter().rev().copied().collect();
+    let width = ui.available_width();
+    let secs: Vec<u64> = ordered
+        .iter()
+        .filter_map(|entry| clock_secs(&entry.time))
+        .collect();
+    let (first, last) = match (secs.first(), secs.last()) {
+        (Some(a), Some(b)) => (*a, *b),
+        _ => (0, 0),
+    };
+    let (chart, _) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::hover());
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(chart.left() + 8.0, chart.top() + 13.0),
+        egui::pos2(chart.right() - 8.0, chart.bottom() - 13.0),
+    );
+    ui.painter().hline(
+        plot.x_range(),
+        plot.bottom(),
+        Stroke::new(1.0, p.stroke.gamma_multiply(0.55)),
+    );
+    if secs.len() >= 2 && last > first {
+        // One tick per event, placed on the real time axis and coloured by
+        // outcome. This is an event strip, not a frequency histogram: every
+        // bar has the same height, so nothing here claims a count scale.
+        let span = (last - first) as f32;
+        for (index, entry) in ordered.iter().enumerate() {
+            let Some(sec) = clock_secs(&entry.time) else {
+                continue;
+            };
+            let x0 = plot.left() + (sec.saturating_sub(first) as f32 / span) * plot.width();
+            let next = ordered
+                .get(index + 1)
+                .and_then(|next| clock_secs(&next.time));
+            let x1 = match next {
+                Some(next) if next > sec => {
+                    plot.left() + (next.saturating_sub(first) as f32 / span) * plot.width()
+                }
+                _ => (x0 + 18.0).min(plot.right()),
+            };
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x0 + 1.0, plot.top()),
+                egui::pos2((x1 - 2.0).max(x0 + 3.0), plot.bottom()),
+            );
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(1),
+                if entry.ok { p.ok } else { p.err },
+            );
+        }
+        ui.painter().text(
+            egui::pos2(plot.left(), chart.bottom() - 9.0),
+            Align2::LEFT_TOP,
+            clock_time(&ordered.first().map(|e| e.time.as_str()).unwrap_or("")),
+            FontId::new(8.2, FontFamily::Monospace),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(plot.right(), chart.bottom() - 9.0),
+            Align2::RIGHT_TOP,
+            clock_time(&ordered.last().map(|e| e.time.as_str()).unwrap_or("")),
+            FontId::new(8.2, FontFamily::Monospace),
+            p.faint,
+        );
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let errors = ordered.iter().filter(|entry| !entry.ok).count();
+        ui.label(
+            RichText::new(format!(
+                "{} ок · {} {} · {} событий",
+                ordered.len().saturating_sub(errors),
+                errors,
+                error_word(errors),
+                ordered.len()
+            ))
+            .size(8.8)
+            .monospace()
+            .color(p.dim),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            dot(ui, p.err, 2.2);
+            ui.label(RichText::new("ошибка").size(8.4).monospace().color(p.faint));
+            dot(ui, p.ok, 2.2);
+            ui.label(RichText::new("ок").size(8.4).monospace().color(p.faint));
+        });
+    });
+}
+
+fn clock_secs(raw: &str) -> Option<u64> {
+    let mut parts = raw.split(':');
+    let h = parts.next()?.parse::<u64>().ok()?;
+    let m = parts.next()?.parse::<u64>().ok()?;
+    let s = parts.next()?.parse::<u64>().ok()?;
+    Some(h * 3600 + m * 60 + s)
 }
 
 fn journal_header(ui: &mut Ui, p: &Palette) {
@@ -2741,8 +2838,7 @@ fn lane_columns(w: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
 
 fn lane_header(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) =
-        lane_columns(rect.width());
+    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) = lane_columns(rect.width());
     for (text, x, right) in [
         ("СТАТУС", 8.0, false),
         ("ПУБЛИЧНЫЙ IP", x_ip, false),
@@ -2778,7 +2874,8 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(4), p.panel_alt);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.panel_alt);
     } else if index % 2 == 1 {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, p.panel.gamma_multiply(0.34));
@@ -2790,10 +2887,12 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     } else {
         p.err
     };
-    ui.painter()
-        .circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 2.6, state_color);
-    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) =
-        lane_columns(rect.width());
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        2.6,
+        state_color,
+    );
+    let (x_ip, x_prefix, x_colo, x_ms, x_front, x_endpoint, x_route) = lane_columns(rect.width());
     let state_label = if lane.up() {
         "ОК"
     } else if lane.state.eq_ignore_ascii_case("starting") {
@@ -2803,7 +2902,14 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     };
     draw_text(ui, rect, 22.0, state_label, 9.0, state_color);
     draw_text(ui, rect, x_ip, &truncate(&lane.public_ip, 30), 9.0, p.text);
-    draw_text(ui, rect, x_prefix, &truncate(&prefix64(&lane.public_ip), 24), 8.6, p.faint);
+    draw_text(
+        ui,
+        rect,
+        x_prefix,
+        &truncate(&prefix64(&lane.public_ip), 24),
+        8.6,
+        p.faint,
+    );
     draw_text(ui, rect, x_colo, dash(&lane.colo), 9.0, p.dim);
     ui.painter().text(
         egui::pos2(rect.left() + x_ms, rect.center().y),
@@ -2814,9 +2920,20 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
             "—".to_owned()
         },
         FontId::new(9.0, FontFamily::Monospace),
-        if lane.latency_ms > 1000 { p.warn } else { p.dim },
+        if lane.latency_ms > 1000 {
+            p.warn
+        } else {
+            p.dim
+        },
     );
-    draw_text(ui, rect, x_front, &truncate(&lane.http_addr, 15), 8.5, p.faint);
+    draw_text(
+        ui,
+        rect,
+        x_front,
+        &truncate(&lane.http_addr, 15),
+        8.5,
+        p.faint,
+    );
     draw_text(
         ui,
         rect,
@@ -2863,13 +2980,9 @@ fn lane_row(ui: &mut Ui, p: &Palette, index: usize, lane: &PoolBackend) -> bool 
     ui.painter().text(
         action.center(),
         Align2::CENTER_CENTER,
-        "↻",
+        "⟳",
         FontId::new(10.5, FontFamily::Proportional),
-        if response.hovered() {
-            p.text
-        } else {
-            p.dim
-        },
+        if response.hovered() { p.text } else { p.dim },
     );
     response.clicked()
 }
@@ -2915,11 +3028,8 @@ fn account_row(
 ) -> AccountAction {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
     if active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(4),
-            p.accent.gamma_multiply(0.06),
-        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.accent.gamma_multiply(0.06));
     }
     let color = if active { p.ok } else { p.faint };
     draw_text(ui, rect, 8.0, &truncate(&account.id, 26), 9.0, p.text);
@@ -2938,7 +3048,11 @@ fn account_row(
         ui,
         rect,
         500.0,
-        if active { "АКТИВЕН" } else { "СВОБОДЕН" },
+        if active {
+            "АКТИВЕН"
+        } else {
+            "СВОБОДЕН"
+        },
         9.0,
         color,
     );
@@ -3002,7 +3116,8 @@ fn server_row(
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(4), p.panel_alt);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.panel_alt);
     }
     if selected {
         ui.painter()
@@ -3030,12 +3145,13 @@ fn server_row(
         9.0,
         p.dim,
     );
-    let (state, color) = if server.dead { ("МЁРТВ", p.err) } else { ("ОК", p.ok) };
-    ui.painter().circle_filled(
-        egui::pos2(rect.left() + 421.0, rect.center().y),
-        2.3,
-        color,
-    );
+    let (state, color) = if server.dead {
+        ("МЁРТВ", p.err)
+    } else {
+        ("ОК", p.ok)
+    };
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 421.0, rect.center().y), 2.3, color);
     draw_text(ui, rect, 430.0, state, 9.0, color);
     draw_text(
         ui,
@@ -3043,7 +3159,11 @@ fn server_row(
         490.0,
         &server.fail_count.to_string(),
         9.0,
-        if server.fail_count > 0 { p.warn } else { p.faint },
+        if server.fail_count > 0 {
+            p.warn
+        } else {
+            p.faint
+        },
     );
     draw_text(
         ui,
@@ -3141,14 +3261,7 @@ fn draw_text(ui: &Ui, rect: egui::Rect, x: f32, text: &str, size: f32, color: Co
     );
 }
 
-fn draw_text_right(
-    ui: &Ui,
-    rect: egui::Rect,
-    inset: f32,
-    text: &str,
-    size: f32,
-    color: Color32,
-) {
+fn draw_text_right(ui: &Ui, rect: egui::Rect, inset: f32, text: &str, size: f32, color: Color32) {
     ui.painter().text(
         egui::pos2(rect.right() - inset, rect.center().y),
         Align2::RIGHT_CENTER,
@@ -3276,10 +3389,7 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 fn clock_time(value: &str) -> String {
-    let tail = value
-        .split_once('T')
-        .map(|(_, tail)| tail)
-        .unwrap_or(value);
+    let tail = value.split_once('T').map(|(_, tail)| tail).unwrap_or(value);
     tail.chars().take(8).collect()
 }
 
@@ -3325,7 +3435,9 @@ fn prefix_groups(backends: &[PoolBackend]) -> Vec<(String, usize, usize, u64)> {
         }
         let entry = map.entry(prefix64(&lane.public_ip)).or_insert((0, 0, 0));
         entry.0 += 1;
-        if lane.up() {
+        // "starting" is not serving: counting it as live made the prefix
+        // table show 1 live / no best latency next to a START lane row.
+        if lane.state.eq_ignore_ascii_case("up") {
             entry.1 += 1;
             if lane.latency_ms > 0 {
                 entry.2 = if entry.2 == 0 {
@@ -3395,25 +3507,19 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
         ],
         Stroke::new(0.5, p.stroke.gamma_multiply(0.55)),
     );
+    // One thin radial line, not a 26-segment fan: the fan read as an
+    // unexplained translucent wedge on top of the map.
     let sweep = time * 0.62;
-    for step in 0..26 {
-        let angle = sweep - step as f32 * 0.019;
-        let alpha = (22.0 - step as f32 * 0.8).max(0.0) / 255.0;
-        let inner = 0.06;
-        ui.painter().line_segment(
-            [
-                egui::pos2(
-                    center.x + rx * inner * angle.cos(),
-                    center.y + ry * inner * angle.sin(),
-                ),
-                egui::pos2(
-                    center.x + rx * angle.cos(),
-                    center.y + ry * angle.sin(),
-                ),
-            ],
-            Stroke::new(1.7, p.accent.gamma_multiply(alpha)),
-        );
-    }
+    ui.painter().line_segment(
+        [
+            egui::pos2(
+                center.x + rx * 0.06 * sweep.cos(),
+                center.y + ry * 0.06 * sweep.sin(),
+            ),
+            egui::pos2(center.x + rx * sweep.cos(), center.y + ry * sweep.sin()),
+        ],
+        Stroke::new(1.0, p.accent.gamma_multiply(0.08)),
+    );
     if lanes.is_empty() {
         ui.painter().text(
             center,
@@ -3430,11 +3536,11 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
         .max()
         .unwrap_or(1000)
         .max(250);
+    let mut colo_points: BTreeMap<String, (egui::Pos2, usize)> = BTreeMap::new();
     for lane in lanes {
         let hash = fnv(&lane.public_ip);
         let angle = (hash % 10_000) as f32 / 10_000.0 * std::f32::consts::TAU;
-        let r = 0.30
-            + 0.66 * (lane.latency_ms.clamp(0, max_latency) as f32 / max_latency as f32);
+        let r = 0.30 + 0.66 * (lane.latency_ms.clamp(0, max_latency) as f32 / max_latency as f32);
         let pos = egui::pos2(
             center.x + rx * r * angle.cos(),
             center.y + ry * r * angle.sin(),
@@ -3451,29 +3557,47 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
             .circle_filled(pos, 5.2, color.gamma_multiply(0.07 * pulse));
         ui.painter().circle_filled(pos, 2.1, color);
         if lane.up() && !lane.colo.is_empty() {
-            ui.painter().text(
-                pos + Vec2::new(4.5, -4.0),
-                Align2::LEFT_BOTTOM,
-                &lane.colo,
-                FontId::new(7.0, FontFamily::Monospace),
-                p.faint,
-            );
+            let entry = colo_points.entry(lane.colo.clone()).or_insert((pos, 0));
+            entry.0.x = (entry.0.x + pos.x) * 0.5;
+            entry.0.y = (entry.0.y + pos.y) * 0.5;
+            entry.1 += 1;
         }
     }
     ui.painter().circle_filled(center, 1.8, p.accent);
+    let mut placed: Vec<egui::Pos2> = Vec::new();
+    for (colo, (anchor, count)) in colo_points {
+        let label = if count > 1 {
+            format!("{colo} {count}")
+        } else {
+            colo
+        };
+        let mut pos = anchor + Vec2::new(5.0, -5.0);
+        for _ in 0..6 {
+            if placed.iter().all(|other| other.distance(pos) > 24.0) {
+                break;
+            }
+            pos.y += 11.0;
+        }
+        placed.push(pos);
+        ui.painter().text(
+            pos,
+            Align2::LEFT_BOTTOM,
+            label,
+            FontId::new(7.0, FontFamily::Monospace),
+            p.faint,
+        );
+    }
     let mut legend_x = rect.right() - 6.0;
-    for (label, color) in [("мёртвые", p.err), ("запуск", p.info), ("живые", p.ok)] {
+    for (label, color) in [("мёртвые", p.err), ("запуск", p.info), ("живые", p.ok)]
+    {
         let galley = ui.painter().layout_no_wrap(
             label.to_owned(),
             FontId::new(7.5, FontFamily::Monospace),
             p.faint,
         );
         legend_x -= galley.size().x + 7.0;
-        ui.painter().circle_filled(
-            egui::pos2(legend_x, rect.bottom() - 9.0),
-            2.0,
-            color,
-        );
+        ui.painter()
+            .circle_filled(egui::pos2(legend_x, rect.bottom() - 9.0), 2.0, color);
         ui.painter().galley(
             egui::pos2(legend_x + 4.0, rect.bottom() - 13.0),
             galley,
@@ -3489,7 +3613,12 @@ fn radar(ui: &mut Ui, p: &Palette, lanes: &[PoolBackend], time: f32) {
             lanes.len(),
             plural(lanes.len(), "линия", "линии", "линий"),
             unique_prefix_count(lanes),
-            plural(unique_prefix_count(lanes), "префикс", "префикса", "префиксов")
+            plural(
+                unique_prefix_count(lanes),
+                "префикс",
+                "префикса",
+                "префиксов"
+            )
         ),
         FontId::new(8.0, FontFamily::Monospace),
         p.faint,
@@ -3564,12 +3693,7 @@ fn backdrop(ui: &mut Ui, p: &Palette) {
         ui.painter().circle_filled(
             glow,
             radius,
-            Color32::from_rgba_unmultiplied(
-                p.accent.r(),
-                p.accent.g(),
-                p.accent.b(),
-                alpha,
-            ),
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
         );
     }
 }
@@ -3745,111 +3869,111 @@ fn demo_snapshot() -> PoolSnapshot {
         servers,
         activity: {
             let mut rows = vec![
-            ActivityEntry {
-                time: "04:31:12".to_owned(),
-                action: "pool.rotate".to_owned(),
-                detail: "respawned=6".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:29:48".to_owned(),
-                action: "accounts.swap_ip".to_owned(),
-                detail: "active=acct-0000".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:27:03".to_owned(),
-                action: "servers.scan".to_owned(),
-                detail: "found=42".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:24:51".to_owned(),
-                action: "pool.redraw".to_owned(),
-                detail: "slot=4".to_owned(),
-                ok: false,
-                err: "handshake timeout".to_owned(),
-            },
-            ActivityEntry {
-                time: "04:21:18".to_owned(),
-                action: "pool.start".to_owned(),
-                detail: "lanes=12".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:19:02".to_owned(),
-                action: "accounts.register".to_owned(),
-                detail: "acct-0002".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:16:40".to_owned(),
-                action: "pool.redraw".to_owned(),
-                detail: "slot=7".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:14:22".to_owned(),
-                action: "accounts.swap_ip".to_owned(),
-                detail: "active=acct-0001".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:11:08".to_owned(),
-                action: "pool.rotate".to_owned(),
-                detail: "respawned=4".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:08:55".to_owned(),
-                action: "pool.redraw".to_owned(),
-                detail: "slot=9".to_owned(),
-                ok: false,
-                err: "handshake timeout".to_owned(),
-            },
-            ActivityEntry {
-                time: "04:05:31".to_owned(),
-                action: "servers.scan".to_owned(),
-                detail: "found=42".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "04:02:14".to_owned(),
-                action: "pool.start".to_owned(),
-                detail: "lanes=12".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "03:58:40".to_owned(),
-                action: "accounts.register".to_owned(),
-                detail: "acct-0001".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "03:55:02".to_owned(),
-                action: "pool.redraw".to_owned(),
-                detail: "slot=2".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
-            ActivityEntry {
-                time: "03:51:37".to_owned(),
-                action: "accounts.register".to_owned(),
-                detail: "acct-0000".to_owned(),
-                ok: true,
-                err: String::new(),
-            },
+                ActivityEntry {
+                    time: "04:31:12".to_owned(),
+                    action: "pool.rotate".to_owned(),
+                    detail: "respawned=6".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:29:48".to_owned(),
+                    action: "accounts.swap_ip".to_owned(),
+                    detail: "active=acct-0000".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:27:03".to_owned(),
+                    action: "servers.scan".to_owned(),
+                    detail: "found=42".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:24:51".to_owned(),
+                    action: "pool.redraw".to_owned(),
+                    detail: "slot=4".to_owned(),
+                    ok: false,
+                    err: "handshake timeout".to_owned(),
+                },
+                ActivityEntry {
+                    time: "04:21:18".to_owned(),
+                    action: "pool.start".to_owned(),
+                    detail: "lanes=12".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:19:02".to_owned(),
+                    action: "accounts.register".to_owned(),
+                    detail: "acct-0002".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:16:40".to_owned(),
+                    action: "pool.redraw".to_owned(),
+                    detail: "slot=7".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:14:22".to_owned(),
+                    action: "accounts.swap_ip".to_owned(),
+                    detail: "active=acct-0001".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:11:08".to_owned(),
+                    action: "pool.rotate".to_owned(),
+                    detail: "respawned=4".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:08:55".to_owned(),
+                    action: "pool.redraw".to_owned(),
+                    detail: "slot=9".to_owned(),
+                    ok: false,
+                    err: "handshake timeout".to_owned(),
+                },
+                ActivityEntry {
+                    time: "04:05:31".to_owned(),
+                    action: "servers.scan".to_owned(),
+                    detail: "found=42".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "04:02:14".to_owned(),
+                    action: "pool.start".to_owned(),
+                    detail: "lanes=12".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "03:58:40".to_owned(),
+                    action: "accounts.register".to_owned(),
+                    detail: "acct-0001".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "03:55:02".to_owned(),
+                    action: "pool.redraw".to_owned(),
+                    detail: "slot=2".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
+                ActivityEntry {
+                    time: "03:51:37".to_owned(),
+                    action: "accounts.register".to_owned(),
+                    detail: "acct-0000".to_owned(),
+                    ok: true,
+                    err: String::new(),
+                },
             ];
             rows.reverse();
             rows

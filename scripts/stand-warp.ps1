@@ -145,8 +145,9 @@ ui_token: $UiToken
 data_root: $(& $yamlQuote (Join-Path $DataRoot "data"))
 ledger: sqlite
 mock: false
-pool_url: http://127.0.0.1:$WrouterPort
-pool_token: $PoolToken
+ pool_url: http://127.0.0.1:$WrouterPort
+ pool_token: $PoolToken
+ pool_api: v2
 
 providers:
   - name: opencode

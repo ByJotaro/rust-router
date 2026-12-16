@@ -6,10 +6,11 @@
 //! Snapshot reads feed the panel; when no pool is configured the caller keeps
 //! its direct/mock path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -29,6 +30,9 @@ type HttpClient = Client<HttpConnector, Full<Bytes>>;
 #[derive(Clone, Debug, Default)]
 pub struct RedrawOutcome {
     pub lane_id: String,
+    /// HTTP CONNECT front of the lane the redraw actually bound. A redraw of
+    /// a busy lane returns the replacement's proxy, not the old one.
+    pub proxy_url: String,
     pub state: String,
     pub public_ip: String,
 }
@@ -67,6 +71,10 @@ pub struct PoolClient {
     /// control-plane call on v1.
     api: String,
     client: HttpClient,
+    /// One keep-alive task per v2 lease. A turn can outlive the lease TTL
+    /// (measured OMP turns above five minutes); without a heartbeat the pool
+    /// would hand the same lane to a second turn while the first still streams.
+    heartbeats: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl PoolClient {
@@ -100,6 +108,7 @@ impl PoolClient {
                 "v1".into()
             },
             client: Client::builder(TokioExecutor::new()).build_http(),
+            heartbeats: Mutex::new(HashMap::new()),
         })
     }
 
@@ -353,8 +362,8 @@ impl PoolClient {
             #[serde(default)]
             state: String,
         }
-        let list: Listing = serde_json::from_slice(&body)
-            .map_err(|e| format!("pool list is not JSON: {e}"))?;
+        let list: Listing =
+            serde_json::from_slice(&body).map_err(|e| format!("pool list is not JSON: {e}"))?;
         let up: Vec<ListedBackend> = list
             .backends
             .into_iter()
@@ -446,6 +455,7 @@ impl PoolClient {
         } else {
             lease.backend_id
         };
+        self.start_heartbeat(&lease.lease_id);
         Ok(PoolLane {
             id,
             lease_id: lease.lease_id,
@@ -461,6 +471,14 @@ impl PoolClient {
     pub async fn release(&self, lease_id: &str) -> Result<(), String> {
         if self.listing.load(Ordering::Relaxed) || lease_id.starts_with("listing:") {
             return Ok(());
+        }
+        if let Some(handle) = self
+            .heartbeats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(lease_id)
+        {
+            handle.abort();
         }
         if self.api == "v2" {
             let body = Bytes::from(json!({"lease_ids": [lease_id]}).to_string());
@@ -487,6 +505,64 @@ impl PoolClient {
                 String::from_utf8_lossy(&resp)
             ))
         }
+    }
+
+    /// Keep a v2 lease alive while the turn is in flight. The pool's default
+    /// TTL is 300 s; a heartbeat every minute renews it without holding any
+    /// lock across an await.
+    fn start_heartbeat(&self, lease_id: &str) {
+        if self.api != "v2" || lease_id.is_empty() {
+            return;
+        }
+        let base = self.base.clone();
+        let token = self.token.clone();
+        let lease = lease_id.to_string();
+        let handle = tokio::spawn(async move {
+            let client: HttpClient = Client::builder(TokioExecutor::new()).build_http();
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            let mut failures = 0u32;
+            loop {
+                ticker.tick().await;
+                let body = Bytes::from(
+                    json!({"lease_ids": [lease.clone()], "ttl_s": 300}).to_string(),
+                );
+                let mut builder = http::Request::builder()
+                    .method("POST")
+                    .uri(format!("{base}/api/v2/pool/heartbeat"))
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(token) = token.as_ref() {
+                    builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let request = match builder.body(Full::new(body)) {
+                    Ok(request) => request,
+                    Err(_) => break,
+                };
+                match client.request(request).await {
+                    Ok(response) if response.status().is_success() => failures = 0,
+                    Ok(response) => {
+                        failures = failures.saturating_add(1);
+                        tracing::debug!(
+                            lease = %lease,
+                            status = %response.status(),
+                            "lease heartbeat refused"
+                        );
+                    }
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        tracing::debug!(lease = %lease, error = %error, "lease heartbeat failed");
+                    }
+                }
+                if failures >= 3 {
+                    break;
+                }
+            }
+        });
+        self.heartbeats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(lease_id.to_string(), handle);
     }
 
     pub async fn rotate(&self) -> Result<(), String> {
@@ -538,6 +614,7 @@ impl PoolClient {
             }
             return Ok(RedrawOutcome {
                 lane_id: id.unwrap_or_default().to_string(),
+                proxy_url: String::new(),
                 state: String::new(),
                 public_ip: String::new(),
             });
@@ -565,16 +642,64 @@ impl PoolClient {
             #[serde(default)]
             id: String,
             #[serde(default)]
+            http_addr: String,
+            #[serde(default)]
             state: String,
             #[serde(default)]
             public_ip: String,
         }
         let reply: RedrawReply = serde_json::from_slice(&resp).unwrap_or_default();
+        let proxy_url = if reply.http_addr.trim().is_empty() {
+            String::new()
+        } else if reply.http_addr.starts_with("http://") || reply.http_addr.starts_with("https://")
+        {
+            reply.http_addr.clone()
+        } else {
+            format!("http://{}", reply.http_addr)
+        };
         Ok(RedrawOutcome {
             lane_id: reply.id,
+            proxy_url,
             state: reply.state,
             public_ip: reply.public_ip,
         })
+    }
+
+    /// Remove a lane from the serving set after a gate 429. The pool keeps
+    /// the worker alive; only [`mark_gate_ok`] can admit it again.
+    pub async fn mark_gate_refused(&self, lane_id: &str) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let body = Bytes::from(json!({"lane_id": lane_id, "mark": "gate_429"}).to_string());
+        let (status, resp) = self.call("POST", "/api/v2/pool/mark", Some(body)).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "mark gate_429 HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
+    }
+
+    /// Admit a lane only after its shaped gate probe answered 200.
+    pub async fn mark_gate_ok(&self, lane_id: &str, public_ip: &str) -> Result<(), String> {
+        if self.listing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let body = Bytes::from(
+            json!({"lane_id": lane_id, "mark": "gate_ok", "public_ip": public_ip}).to_string(),
+        );
+        let (status, resp) = self.call("POST", "/api/v2/pool/mark", Some(body)).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "mark gate_ok HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ))
+        }
     }
 
     /// Mark a lane recovered after its gate probe answered 200. `public_ip`
@@ -699,6 +824,7 @@ impl PoolClient {
                     last_ok_ms: lane.last_ok_ms,
                     last_error: lane.last_error.unwrap_or_default(),
                     requests,
+                    gate_status: lane.gate_status,
                 }
             })
             .collect();
@@ -744,8 +870,8 @@ impl PoolClient {
             #[serde(default)]
             state: String,
         }
-        let list: Listing = serde_json::from_slice(&body)
-            .map_err(|e| format!("pool list is not JSON: {e}"))?;
+        let list: Listing =
+            serde_json::from_slice(&body).map_err(|e| format!("pool list is not JSON: {e}"))?;
         let mut up = 0usize;
         let mut groups = HashSet::new();
         let lanes: Vec<LaneView> = list
@@ -760,8 +886,7 @@ impl PoolClient {
                 if state == rr_common::LaneState::Up {
                     up += 1;
                 }
-                let group64 =
-                    crate::router::ipv6_group64(&backend.public_ip).unwrap_or_default();
+                let group64 = crate::router::ipv6_group64(&backend.public_ip).unwrap_or_default();
                 if !group64.is_empty() {
                     groups.insert(group64.clone());
                 }
@@ -785,6 +910,7 @@ impl PoolClient {
                     last_ok_ms: None,
                     last_error: String::new(),
                     requests: 0,
+                    gate_status: 0,
                 }
             })
             .collect();
@@ -824,6 +950,7 @@ impl PoolClient {
                 last_ok_ms: None,
                 last_error: String::new(),
                 requests: 0,
+                gate_status: 0,
             })
             .collect();
         let total = lanes.len();

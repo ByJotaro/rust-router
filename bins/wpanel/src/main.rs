@@ -32,9 +32,7 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--api" => {
-                args.api = iter
-                    .next()
-                    .ok_or_else(|| "--api needs a URL".to_owned())?;
+                args.api = iter.next().ok_or_else(|| "--api needs a URL".to_owned())?;
             }
             "--token" => {
                 args.token = iter
@@ -57,9 +55,7 @@ fn parse_args() -> Result<Args, String> {
                 });
             }
             "--size" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--size needs WxH".to_owned())?;
+                let value = iter.next().ok_or_else(|| "--size needs WxH".to_owned())?;
                 let (w, h) = value
                     .split_once('x')
                     .ok_or_else(|| "--size needs WxH".to_owned())?;
@@ -81,7 +77,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!(
-                     "wpanel [--api URL] [--token TOKEN] [--demo] \
+                    "wpanel [--api URL] [--token TOKEN] [--demo] \
                      [--screen overview|lanes|accounts|servers|journal|settings] \
                      [--size WxH] [--headless N] [--tray-selftest]"
                 );

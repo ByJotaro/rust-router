@@ -120,6 +120,8 @@ pub struct LaneView {
     pub last_ok_ms: Option<i64>,
     pub last_error: String,
     pub requests: u64,
+    /// See `rr_common::Lane::gate_status`.
+    pub gate_status: u16,
 }
 
 impl Default for LaneView {
@@ -134,6 +136,7 @@ impl Default for LaneView {
             last_ok_ms: None,
             last_error: String::new(),
             requests: 0,
+            gate_status: 0,
         }
     }
 }
@@ -4695,6 +4698,7 @@ pub(crate) fn lane_view_to_common(lane: &LaneView) -> rr_common::Lane {
         score: lane.score,
         last_ok_ms: lane.last_ok_ms,
         last_error: (!lane.last_error.is_empty()).then(|| lane.last_error.clone()),
+        gate_status: lane.gate_status,
     }
 }
 

@@ -737,6 +737,7 @@ Start-Process -FilePath $arouter -WindowStyle Hidden `
         '--data-root', $aiState,
         '--pool-url', 'http://127.0.0.1:8787',
         '--pool-token', $poolToken,
+        '--pool-api', 'v2',
         '--no-mock'
     )
 

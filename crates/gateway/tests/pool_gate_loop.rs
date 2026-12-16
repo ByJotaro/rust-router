@@ -41,6 +41,9 @@ struct PoolMock {
     lane2: String,
     marks: Mutex<Vec<(String, u64)>>,
     oks: Mutex<Vec<String>>,
+    gate_marks: Mutex<Vec<String>>,
+    gate_oks: Mutex<Vec<String>>,
+    failures: Mutex<Vec<String>>,
     acquire_fail_after: AtomicUsize,
     lanes: Vec<(String, String, String)>,
 }
@@ -105,16 +108,31 @@ async fn pool_mark(State(st): State<Arc<PoolMock>>, headers: HeaderMap, body: By
     }
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let lane = value["lane_id"].as_str().unwrap_or("").to_string();
-    if value["mark"].as_str() == Some("ok") {
-        st.oks.lock().unwrap().push(lane.clone());
-        st.events.lock().unwrap().push(format!("markok:{lane}"));
-    } else {
-        let retry_after = value["retry_after_s"].as_u64().unwrap_or(0);
-        st.marks.lock().unwrap().push((lane.clone(), retry_after));
-        st.events
-            .lock()
-            .unwrap()
-            .push(format!("mark429:{lane}:{retry_after}"));
+    match value["mark"].as_str() {
+        Some("ok") => {
+            st.oks.lock().unwrap().push(lane.clone());
+            st.events.lock().unwrap().push(format!("markok:{lane}"));
+        }
+        Some("gate_429") => {
+            st.gate_marks.lock().unwrap().push(lane.clone());
+            st.events.lock().unwrap().push(format!("gate429:{lane}"));
+        }
+        Some("gate_ok") => {
+            st.gate_oks.lock().unwrap().push(lane.clone());
+            st.events.lock().unwrap().push(format!("gateok:{lane}"));
+        }
+        Some("error") | Some("down") => {
+            st.failures.lock().unwrap().push(lane.clone());
+            st.events.lock().unwrap().push(format!("failure:{lane}"));
+        }
+        _ => {
+            let retry_after = value["retry_after_s"].as_u64().unwrap_or(0);
+            st.marks.lock().unwrap().push((lane.clone(), retry_after));
+            st.events
+                .lock()
+                .unwrap()
+                .push(format!("mark429:{lane}:{retry_after}"));
+        }
     }
     axum::Json(json!({"marked": true})).into_response()
 }
@@ -151,6 +169,7 @@ struct UpstreamMock {
     terminal_403: bool,
     terminal_400: bool,
     short_429: bool,
+    model_unavailable_first: bool,
     fail_first: AtomicU32,
 }
 
@@ -181,6 +200,13 @@ async fn upstream_chat(
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": {"message": "invalid tool schema"}})),
+        )
+            .into_response();
+    }
+    if st.model_unavailable_first && call == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {"message": "Model is unavailable"}})),
         )
             .into_response();
     }
@@ -423,21 +449,30 @@ async fn day_scale_429_releases_repairs_and_retries_the_same_body() {
         pool_state.marks.lock().unwrap().is_empty(),
         "a day-scale 429 never parks/cools the lane through the pool; the recovery pool holds it until its probe answers 200"
     );
+    assert!(
+        pool_state
+            .gate_marks
+            .lock()
+            .unwrap()
+            .contains(&"lane-1".to_string()),
+        "the refused lane is withheld from user leases while it is probed: {:?}",
+        pool_state.gate_marks.lock().unwrap()
+    );
 
     // The recovery probe returns the lane on a 200. Wait for it instead of
     // depending on when the background task gets scheduled.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while pool_state.oks.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+    while pool_state.gate_oks.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(
         pool_state
-            .oks
+            .gate_oks
             .lock()
             .unwrap()
             .contains(&"lane-1".to_string()),
         "the recovery probe must return the lane: {:?}",
-        pool_state.oks.lock().unwrap()
+        pool_state.gate_oks.lock().unwrap()
     );
     assert!(
         pool_state
@@ -519,6 +554,10 @@ async fn exhausted_lanes_return_the_gate_429_not_a_synthetic_503() {
     assert!(
         marks.is_empty(),
         "a 429 never parks a lane via the pool: recovery redraws/probes instead: {marks:?}"
+    );
+    assert!(
+        !pool_state.gate_marks.lock().unwrap().is_empty(),
+        "every refused lane must be withheld from user leases until its probe"
     );
 }
 
@@ -810,11 +849,11 @@ async fn virtual_key_first_100_burst_is_fully_admitted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A short Retry-After (1..10 s) is a rolling window on the SAME lease:
-/// sleep the named seconds, retry the same lane, never release/re-acquire,
-/// never mark or redraw.
+/// A short Retry-After (1..10 s) is a rolling window, not an egress burn.
+/// Operator policy: never sleep or pin a refused lane; release it for this
+/// sweep and walk to the next serving lane immediately, without redraw/mark.
 #[tokio::test]
-async fn short_window_429_retries_the_same_lease() {
+async fn short_window_429_walks_to_the_next_lane_without_marking() {
     let upstream_state = Arc::new(UpstreamMock {
         short_429: true,
         ..Default::default()
@@ -826,15 +865,20 @@ async fn short_window_429_retries_the_same_lease() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
     assert_eq!(
         pool_state.acquires.load(Ordering::SeqCst),
-        1,
-        "the short window must not acquire another lease: {:?}",
+        2,
+        "the short window must walk to the next lane immediately: {:?}",
         pool_state.events.lock().unwrap()
     );
     let events = pool_state.events.lock().unwrap().clone();
     assert_eq!(
         events,
-        vec!["acquire-0".to_string(), "release:lease-1".to_string()],
-        "one acquire, the same-lease retry, then the normal turn-end release"
+        vec![
+            "acquire-0".to_string(),
+            "release:lease-1".to_string(),
+            "acquire-1".to_string(),
+            "release:lease-2".to_string()
+        ],
+        "refused lease released, next lane leased, then the winner released"
     );
     assert!(
         !events.iter().any(|event| event == "redraw"),
@@ -846,8 +890,54 @@ async fn short_window_429_retries_the_same_lease() {
         pool_state.marks.lock().unwrap()
     );
     let bodies = upstream_state.bodies.lock().unwrap().clone();
-    assert_eq!(bodies.len(), 2, "the same lane answers the retry");
-    assert_eq!(bodies[0], bodies[1], "the retry replays the same body");
+    assert_eq!(bodies.len(), 2, "one refused lane then the serving lane");
+    assert_eq!(bodies[0], bodies[1], "the next lane receives the same body");
+}
+
+/// The free gate intermittently answers 400 "Model is unavailable" on one
+/// lane for a body that the next lane serves. That verdict is per lane:
+/// release it, walk immediately, and redraw/probe it in recovery. A terminal
+/// 400 (e.g. invalid tool schema) stays a one-attempt client error above.
+#[tokio::test]
+async fn model_unavailable_400_walks_to_the_next_lane() {
+    let upstream_state = Arc::new(UpstreamMock {
+        model_unavailable_first: true,
+        ..Default::default()
+    });
+    let (gateway_addr, pool_state) = spawn_gate_stack(upstream_state.clone(), 0).await;
+    let body =
+        br#"{"model":"gate-test","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+    let (status, response) = post_chat(gateway_addr, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(
+        pool_state.acquires.load(Ordering::SeqCst),
+        2,
+        "the per-lane 400 must walk to the next lane: {:?}",
+        pool_state.events.lock().unwrap()
+    );
+    let bodies = upstream_state.bodies.lock().unwrap().clone();
+    assert!(bodies.len() >= 2, "{bodies:?}");
+    assert_eq!(bodies[0], bodies[1], "the next lane receives the same body");
+    assert!(
+        pool_state.marks.lock().unwrap().is_empty(),
+        "400 is not a 429 park: {:?}",
+        pool_state.marks.lock().unwrap()
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        let events = pool_state.events.lock().unwrap().clone();
+        if events.iter().any(|event| event == "redraw")
+            && events.iter().any(|event| event == "gateok:lane-1")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refused lane was not redrawn/probed: {events:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 /// The refusal sweep is bounded by elapsed time, not by an attempt cap: a

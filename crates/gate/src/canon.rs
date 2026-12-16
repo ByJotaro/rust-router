@@ -93,9 +93,31 @@ pub fn broken_canon_marker() -> String {
     }
 }
 
+/// The plain persona sentence (no zero-width spaces) that opencode 1.x/2.x
+/// CLIs send. Go treats this as the persona marker too, so a client system
+/// that opens with it is a copy and must be dropped.
+pub const CANON_SYSTEM_MARKER_PLAIN: &str =
+    "You are opencode, an interactive CLI tool that helps users with software engineering tasks.";
+
+/// The official title-generation prompt opens with this sentence. The gate
+/// admits a tool-less title turn carrying exactly this prompt, so the body
+/// must not get an env head or injected tools.
+pub const TITLE_SYSTEM_PREFIX: &str = "You are a title generator.";
+
+fn starts_with_persona(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(CANON_SYSTEM_MARKER) || text.starts_with(CANON_SYSTEM_MARKER_PLAIN)
+}
+
+fn contains_persona(text: &str) -> bool {
+    text.contains(CANON_SYSTEM_MARKER) || text.contains(CANON_SYSTEM_MARKER_PLAIN)
+}
+
 /// Break every verbatim sentinel in `text`.
 pub fn break_canon_marker_in_text(text: &str) -> String {
-    text.replace(CANON_SYSTEM_MARKER, &broken_canon_marker())
+    let broken = broken_canon_marker();
+    text.replace(CANON_SYSTEM_MARKER, &broken)
+        .replace(CANON_SYSTEM_MARKER_PLAIN, &broken)
 }
 
 /// Does this model id sit behind the free-tier shape gate? The bare id wins:
@@ -169,14 +191,14 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
         let Some(text) = content_text(content) else {
             continue;
         };
-        let persona_copy = text.trim_start().starts_with(CANON_SYSTEM_MARKER);
+        let persona_copy = starts_with_persona(&text);
         if first_system {
             first_system = false;
             if !persona_copy && has_canonical_head(&text) {
                 have_head = true;
             }
         }
-        if !text.contains(CANON_SYSTEM_MARKER) {
+        if !contains_persona(&text) {
             continue;
         }
         if persona_copy {
@@ -330,8 +352,10 @@ fn content_text_ref(v: &Value) -> Option<String> {
 fn break_marker_in_value(value: &mut Value, broken: &str) -> bool {
     match value {
         Value::String(s) => {
-            if s.contains(CANON_SYSTEM_MARKER) {
-                *s = s.replace(CANON_SYSTEM_MARKER, broken);
+            if contains_persona(s) {
+                *s = s
+                    .replace(CANON_SYSTEM_MARKER, broken)
+                    .replace(CANON_SYSTEM_MARKER_PLAIN, broken);
                 true
             } else {
                 false
@@ -341,8 +365,10 @@ fn break_marker_in_value(value: &mut Value, broken: &str) -> bool {
             let mut changed = false;
             for part in parts {
                 if let Some(Value::String(text)) = part.get_mut("text") {
-                    if text.contains(CANON_SYSTEM_MARKER) {
-                        *text = text.replace(CANON_SYSTEM_MARKER, broken);
+                    if contains_persona(text) {
+                        *text = text
+                            .replace(CANON_SYSTEM_MARKER, broken)
+                            .replace(CANON_SYSTEM_MARKER_PLAIN, broken);
                         changed = true;
                     }
                 }
@@ -356,6 +382,9 @@ fn break_marker_in_value(value: &mut Value, broken: &str) -> bool {
 fn contains_marker_bytes(body: &[u8]) -> bool {
     body.windows(CANON_SYSTEM_MARKER.len())
         .any(|w| w == CANON_SYSTEM_MARKER.as_bytes())
+        || body
+            .windows(CANON_SYSTEM_MARKER_PLAIN.len())
+            .any(|w| w == CANON_SYSTEM_MARKER_PLAIN.as_bytes())
 }
 
 /// Go's `time.Now().Format("Mon Jan 2 2006")`: day without a leading zero.
@@ -397,22 +426,12 @@ pub const GATE_TOOL_NAMES: [&str; 2] = ["read", "bash"];
 
 /// Two tiny tool definitions. The gate accepts arbitrary definitions but
 /// requires at least two entries; probes run on a timer, so size is quota.
+/// The gate rejects bare one-word descriptions, empty parameter schemas and a
+/// missing `strict` flag, so the probe pair is the full canonical CLI pair
+/// (read+bash, strict:false) taken from the Go router's canonical toolset.
 pub fn gate_probe_tools() -> serde_json::Value {
-    serde_json::Value::Array(
-        GATE_TOOL_NAMES
-            .iter()
-            .map(|name| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": format!("{name} tool"),
-                        "parameters": {"type": "object", "properties": {}},
-                    }
-                })
-            })
-            .collect(),
-    )
+    serde_json::from_str(include_str!("canon_probe_tools.json"))
+        .expect("canon_probe_tools.json must be valid JSON")
 }
 
 /// The cheapest body that still satisfies every measured gate requirement:

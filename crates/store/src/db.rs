@@ -922,6 +922,7 @@ impl Store {
                 score: r.get(5)?,
                 last_ok_ms: r.get(6)?,
                 last_error: r.get(7)?,
+                gate_status: 0,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()

@@ -1734,6 +1734,10 @@ async fn v2_mark(State(state): State<AppState>, body: Bytes) -> Response {
             },
         ),
         "429" => state.pool.mark_429(&req.lane_id, req.retry_after_s),
+        // Gate verdicts are separate from transport health: a 429 removes the
+        // lane from normal acquire, and only a shaped probe 200 restores it.
+        "gate_429" => state.pool.mark_gate_refused(&req.lane_id),
+        "gate_ok" => state.pool.mark_gate_ok(&req.lane_id, &req.public_ip),
         "error" | "down" => state.pool.mark_failure(
             &req.lane_id,
             if req.message.is_empty() {
@@ -2128,6 +2132,105 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(released["released"].as_array().unwrap().len(), 1);
+    }
+
+    /// Gate verdicts are not transport health: `gate_429` must remove the
+    /// lane from user leases until `gate_ok` admits it again.
+    #[tokio::test]
+    async fn v2_gate_marks_park_and_admit_a_lane() {
+        let (app, _) = test_app();
+        let (_, snap) = call(
+            &app,
+            "GET",
+            "/api/v2/pool/snapshot",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        let lane_id = snap["lanes"][0]["id"].as_str().unwrap().to_string();
+
+        let (status, marked) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/mark",
+            Some("test-token"),
+            Some(&format!("{{\"lane_id\":\"{lane_id}\",\"mark\":\"gate_429\"}}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(marked["ok"], true);
+
+        let mut leased = Vec::new();
+        for _ in 0..8 {
+            let (status, acquired) = call(
+                &app,
+                "POST",
+                "/api/v2/pool/acquire",
+                Some("test-token"),
+                Some("{\"n\":1,\"ttl_s\":30}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let lease = &acquired["leases"][0];
+            assert_ne!(
+                lease["backend_id"].as_str().unwrap(),
+                lane_id,
+                "gate-refused lane was leased to a user turn"
+            );
+            leased.push(lease["lease_id"].as_str().unwrap().to_string());
+        }
+        let body = format!("{{\"lease_ids\":{leased:?}}}");
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/release",
+            Some("test-token"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, marked) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/mark",
+            Some("test-token"),
+            Some(&format!(
+                "{{\"lane_id\":\"{lane_id}\",\"mark\":\"gate_ok\",\"public_ip\":\"\"}}"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(marked["ok"], true);
+
+        let mut seen = false;
+        for _ in 0..8 {
+            let (_, acquired) = call(
+                &app,
+                "POST",
+                "/api/v2/pool/acquire",
+                Some("test-token"),
+                Some("{\"n\":1,\"ttl_s\":30}"),
+            )
+            .await;
+            let lease = &acquired["leases"][0];
+            if lease["backend_id"].as_str() == Some(lane_id.as_str()) {
+                seen = true;
+            }
+            let body = format!(
+                "{{\"lease_ids\":[\"{}\"]}}",
+                lease["lease_id"].as_str().unwrap()
+            );
+            let _ = call(
+                &app,
+                "POST",
+                "/api/v2/pool/release",
+                Some("test-token"),
+                Some(&body),
+            )
+            .await;
+        }
+        assert!(seen, "gate_ok must return the lane to the lease set");
     }
 
     /// Go wire shape: `rotated` is boolean true, `respawned` is the count.

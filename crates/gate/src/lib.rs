@@ -17,7 +17,7 @@ pub use canon::{
     break_canon_marker_in_text, break_canon_marker_outside_system, canon_env_block,
     canon_env_block_now, canonicalize_body, gate_probe_body, gate_probe_body_with,
     gate_probe_tools, gated_shape_complete, has_canonical_head, is_gated_free_model,
-    with_canonical_system, CANON_SYSTEM_MARKER, GATE_TOOL_NAMES,
+    with_canonical_system, CANON_SYSTEM_MARKER, GATE_TOOL_NAMES, TITLE_SYSTEM_PREFIX,
 };
 pub use classify::{
     classify, classify_response, is_free_usage_limit, parse_retry_after_secs, Classified, Refusal,
