@@ -5089,6 +5089,13 @@ fn gate_target(provider: &ProviderConfig) -> Result<(String, u16, String), Strin
 /// and response phases keep the client's own generous bounds: cutting the
 /// response head to 3 s aborted ~1 MB uploads (measured: 41
 /// "response head timed out after 3s" in one hour while the lane was alive).
+fn is_static_lane_redraw_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("static backend")
+        || lower.contains("externally rotated")
+        || lower.contains("static lane")
+}
+ 
 fn gate_attempt_timeouts(
     client: &rr_gate::GateClient,
     day_scale: bool,
@@ -5172,6 +5179,10 @@ impl GateRecoveryJob {
         // redraw actually returned, never the old drained one.
         let mut probe_lane_id = self.lane_id.clone();
         let mut probe_proxy = self.proxy.clone();
+        // Static fronts (mihomo/VPN) have no worker to redraw: the pool
+        // answers HTTP 409 STATIC_LANE. Probe them in place on a backoff
+        // instead of treating the 409 as "already restarting" and spinning.
+        let mut static_lane = self.lane_id.starts_with("static-");
         // Close the pool pick set before the first redraw: a user turn must
         // not acquire this lane between the 429 and the recovery task.
         if let Err(e) = self.pool.mark_gate_refused(&probe_lane_id).await {
@@ -5234,7 +5245,7 @@ impl GateRecoveryJob {
                     // redraw: retrying its old id can never succeed and a
                     // stuck job would hold a recovery slot forever. The
                     // replacement lane is already serving; end this job.
-                    if e.contains("draining after replacement")
+                    } else if e.contains("draining after replacement")
                         || e.contains("is retired")
                         || e.contains("unknown lane")
                         || e.contains("slot not found")
@@ -5245,9 +5256,10 @@ impl GateRecoveryJob {
                             "gate recovery: lane was replaced/retired; ending recovery"
                         );
                         return;
+                    } else {
+                        fail_rot = fail_rot.saturating_add(1);
+                        tracing::warn!(lane = %probe_lane_id, error = %e, "gate recovery: redraw failed");
                     }
-                    fail_rot = fail_rot.saturating_add(1);
-                    tracing::warn!(lane = %probe_lane_id, error = %e, "gate recovery: redraw failed");
                 }
             }
             if !rotated {
@@ -5394,8 +5406,13 @@ mod tests {
             gate_conversation_key(&first, "m"),
             gate_conversation_key(&other, "m")
         );
+    fn static_redraw_conflict_is_not_treated_as_already_restarting() {
+        let error = "redraw HTTP 409: {\"error\":{\"code\":\"STATIC_LANE\",\"message\":\"slot 3 is a static backend (externally rotated by the fleet; no worker to redraw)\"}}";
+        assert!(is_static_lane_redraw_error(error));
+        assert!(!is_static_lane_redraw_error("redraw HTTP 409: lane is already restarting"));
     }
 
+ 
     #[test]
     fn space_shift_only_rewrites_word_gaps_inside_strings() {
         let input =

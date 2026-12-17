@@ -145,27 +145,6 @@ pub fn chunk_has_data(chunk: &[u8]) -> bool {
 /// calls) before it is treated as wedged.
 pub const REASONING_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// First SSE event must arrive within this window. Headers alone are not an
-/// answer; a silent 200 is retried on another lane.
-pub fn first_event_timeout() -> Duration {
-    let ms = std::env::var("RR_GATE_FIRST_EVENT_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(45_000)
-        .clamp(1_000, 120_000);
-    Duration::from_millis(ms)
-}
-
-/// When upstream sends only comment keepalives, allow a longer first-event
-/// window (default 60 s) instead of cutting a slow reasoning model.
-pub fn first_event_keepalive_timeout() -> Duration {
-    let ms = std::env::var("RR_GATE_FIRST_EVENT_KEEPALIVE_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(60_000)
-        .clamp(1_000, 180_000);
-    Duration::from_millis(ms)
-}
 
 const THINK_BUFFER_LIMIT: usize = 2 << 20;
 const CALL_BUFFER_LIMIT: usize = 8 << 20;
@@ -294,11 +273,6 @@ pub struct RelayOptions<'a> {
     pub allowed_tools: Option<&'a HashSet<String>>,
     /// A retry after a reasoning-only first attempt must not replay reasoning.
     pub suppress_reasoning: bool,
-    /// Gate streams: no first SSE data event within this window means the
-    /// caller may retry on a fresh lane. `None` disables the check.
-    pub first_event_timeout: Option<Duration>,
-    /// Longer first-event window after upstream comment keepalives.
-    pub first_event_keepalive_timeout: Option<Duration>,
 }
 
 impl Default for RelayOptions<'_> {
@@ -308,8 +282,6 @@ impl Default for RelayOptions<'_> {
             reasoning_as_answer: false,
             allowed_tools: None,
             suppress_reasoning: false,
-            first_event_timeout: None,
-            first_event_keepalive_timeout: None,
         }
     }
 }
@@ -320,9 +292,6 @@ pub struct RelayOutcome {
     /// Nothing the client can use was produced; the caller may retry on a
     /// fresh lease. Only ever set on a non-final attempt.
     pub think_only: bool,
-    /// No SSE data event arrived within the gate first-event window (or the
-    /// stream closed before one); the caller may retry on a fresh lane.
-    pub first_event_timed_out: bool,
 }
 
 /// Relay one upstream SSE byte stream into `sink`.
@@ -356,7 +325,7 @@ where
         // synthesise a close-out into a dead socket.
         Err(_) => RelayOutcome {
             usage: relay.usage,
-            think_only: false, first_event_timed_out: false,
+            think_only: false,
         },
     }
 }
@@ -556,97 +525,37 @@ impl<'a> SseRelay<'a> {
         let mut pending: Vec<u8> = Vec::new();
         let mut scan_err: Option<String> = None;
         let mut stall_start = Instant::now();
-        let first_event_start = Instant::now();
-        let mut first_event_seen = self.opts.first_event_timeout.is_none();
-        let mut first_event_deadline = self
-            .opts
-            .first_event_timeout
-            .map(|limit| first_event_start + limit);
         let keepalive_interval = Duration::from_secs(5);
 
         'read: loop {
-            if !first_event_seen
-                && first_event_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return Ok(RelayOutcome {
-                    usage: self.usage,
-                    think_only: false,
-                    first_event_timed_out: true,
-                });
-            }
-            let mut wait = self.watchdog.wait_timeout();
-            if !first_event_seen {
-                if let Some(deadline) = first_event_deadline {
-                    let remaining = deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(1));
-                    wait = Some(wait.map_or(remaining, |limit| limit.min(remaining)));
+            // Headers are already with the client. While the upstream is
+            // silent, keep the hop alive and let the watchdog (not a
+            // first-event deadline) decide when the attempt is dead.
+            let wait = self
+                .watchdog
+                .wait_timeout()
+                .map_or(keepalive_interval, |limit| limit.min(keepalive_interval));
+            let next = match tokio::time::timeout(wait, upstream.next()).await {
+                Err(_) => {
+                    if self.watchdog.expired() {
+                        scan_err = Some(if self.watchdog.absolute_expired() {
+                            "upstream absolute stream cap reached".to_string()
+                        } else {
+                            "upstream idle timeout".to_string()
+                        });
+                        break 'read;
+                    }
+                    sink.keepalive()?;
+                    self.keepalive_start = Instant::now();
+                    continue;
                 }
-                let keepalive_wait = keepalive_interval
-                    .saturating_sub(self.keepalive_start.elapsed())
-                    .max(Duration::from_millis(1));
-                wait = Some(wait.map_or(keepalive_wait, |limit| limit.min(keepalive_wait)));
-            }
-            let next = match wait {
-                Some(limit) => match tokio::time::timeout(limit, upstream.next()).await {
-                    Err(_) => {
-                        if !first_event_seen
-                            && first_event_deadline
-                                .is_some_and(|deadline| Instant::now() >= deadline)
-                        {
-                            return Ok(RelayOutcome {
-                                usage: self.usage,
-                                think_only: false,
-                                first_event_timed_out: true,
-                            });
-                        }
-                        if self.watchdog.expired() {
-                            scan_err = Some(if self.watchdog.absolute_expired() {
-                                "upstream absolute stream cap reached".to_string()
-                            } else {
-                                "upstream idle timeout".to_string()
-                            });
-                            break 'read;
-                        }
-                        // Headers are already with the client; keep the hop
-                        // alive while the model is still silent.
-                        sink.keepalive()?;
-                        self.keepalive_start = Instant::now();
-                        continue;
-                    }
-                    Ok(None) => break 'read,
-                    Ok(Some(Err(e))) => {
-                        scan_err = Some(e.to_string());
-                        break 'read;
-                    }
-                    Ok(Some(Ok(bytes))) => bytes,
-                },
-                None => match upstream.next().await {
-                    None => break 'read,
-                    Some(Err(e)) => {
-                        scan_err = Some(e.to_string());
-                        break 'read;
-                    }
-                    Some(Ok(bytes)) => bytes,
-                },
+                Ok(None) => break 'read,
+                Ok(Some(Err(e))) => {
+                    scan_err = Some(e.to_string());
+                    break 'read;
+                }
+                Ok(Some(Ok(bytes))) => bytes,
             };
-            if !first_event_seen {
-                if chunk_has_data(&next) {
-                    first_event_seen = true;
-                    first_event_deadline = None;
-                } else if let (Some(limit), Some(keepalive_limit)) = (
-                    self.opts.first_event_timeout,
-                    self.opts.first_event_keepalive_timeout,
-                ) {
-                    // An upstream keepalive proves the lane is alive; allow
-                    // the longer keepalive window for the first real event.
-                    let _ = limit;
-                    let extended = first_event_start + keepalive_limit;
-                    if first_event_deadline.is_none_or(|deadline| deadline < extended) {
-                        first_event_deadline = Some(extended);
-                    }
-                }
-            }
             // Go's gateway writer advances the watchdog only for real data:
             // `: keepalive` proves the hop is alive, not that the model is
             // producing, so it must not extend the idle window.
@@ -677,7 +586,7 @@ impl<'a> SseRelay<'a> {
                         if !self.opts.final_attempt {
                             return Ok(RelayOutcome {
                                 usage: self.usage,
-                                think_only: true, first_event_timed_out: false,
+                                think_only: true,
                             });
                         }
                         break 'read;
@@ -686,13 +595,6 @@ impl<'a> SseRelay<'a> {
             }
         }
 
-        if !first_event_seen && self.opts.first_event_timeout.is_some() {
-            return Ok(RelayOutcome {
-                usage: self.usage,
-                think_only: false,
-                first_event_timed_out: true,
-            });
-        }
 
         // A final line without a trailing newline still counts.
         if !pending.is_empty() {
@@ -716,13 +618,13 @@ impl<'a> SseRelay<'a> {
                 if !self.st.content && !self.calls_flushed {
                     return Ok(RelayOutcome {
                         usage: self.usage,
-                        think_only: true, first_event_timed_out: false,
+                        think_only: true,
                     });
                 }
                 if !self.flushed_any {
                     return Ok(RelayOutcome {
                         usage: self.usage,
-                        think_only: true, first_event_timed_out: false,
+                        think_only: true,
                     });
                 }
             }
@@ -737,7 +639,7 @@ impl<'a> SseRelay<'a> {
             if !self.opts.final_attempt {
                 return Ok(RelayOutcome {
                     usage: self.usage,
-                    think_only: true, first_event_timed_out: false,
+                    think_only: true,
                 });
             }
             self.flush_held(sink)?;
@@ -746,7 +648,7 @@ impl<'a> SseRelay<'a> {
             sink.event(b"[DONE]")?;
             return Ok(RelayOutcome {
                 usage: self.usage,
-                think_only: false, first_event_timed_out: false,
+                think_only: false,
             });
         }
 
@@ -759,12 +661,12 @@ impl<'a> SseRelay<'a> {
                     sink.event(b"[DONE]")?;
                     return Ok(RelayOutcome {
                         usage: self.usage,
-                        think_only: false, first_event_timed_out: false,
+                        think_only: false,
                     });
                 }
                 return Ok(RelayOutcome {
                     usage: self.usage,
-                    think_only: true, first_event_timed_out: false,
+                    think_only: true,
                 });
             }
             if self.opts.reasoning_as_answer {
@@ -781,7 +683,7 @@ impl<'a> SseRelay<'a> {
             sink.event(b"[DONE]")?;
             return Ok(RelayOutcome {
                 usage: self.usage,
-                think_only: false, first_event_timed_out: false,
+                think_only: false,
             });
         }
 
@@ -789,7 +691,7 @@ impl<'a> SseRelay<'a> {
             if !self.opts.final_attempt {
                 return Ok(RelayOutcome {
                     usage: self.usage,
-                    think_only: true, first_event_timed_out: false,
+                    think_only: true,
                 });
             }
             if !self.st.finish_reason && self.st.error_event.is_empty() {
@@ -801,7 +703,7 @@ impl<'a> SseRelay<'a> {
                 sink.event(b"[DONE]")?;
                 return Ok(RelayOutcome {
                     usage: self.usage,
-                    think_only: false, first_event_timed_out: false,
+                    think_only: false,
                 });
             }
         }
@@ -827,7 +729,7 @@ impl<'a> SseRelay<'a> {
         sink.event(b"[DONE]")?;
         Ok(RelayOutcome {
             usage: self.usage,
-            think_only: false, first_event_timed_out: false,
+            think_only: false,
         })
     }
 
@@ -1717,7 +1619,7 @@ pub fn relay_non_sse(
             if sink.event(&chunk).is_err() {
                 return RelayOutcome {
                     usage,
-                    think_only: false, first_event_timed_out: false,
+                    think_only: false,
                 };
             }
         }
@@ -1725,7 +1627,7 @@ pub fn relay_non_sse(
     let _ = sink.event(b"[DONE]");
     RelayOutcome {
         usage,
-        think_only: false, first_event_timed_out: false,
+        think_only: false,
     }
 }
 
@@ -1792,8 +1694,6 @@ mod tests {
                 reasoning_as_answer: false,
                 allowed_tools: allowed.as_ref(),
                 suppress_reasoning: suppress,
-                first_event_timeout: None,
-                first_event_keepalive_timeout: None,
             },
         )
         .await;
@@ -2293,8 +2193,6 @@ mod tests {
                 reasoning_as_answer: false,
                 allowed_tools: None,
                 suppress_reasoning: false,
-                first_event_timeout: None,
-                first_event_keepalive_timeout: None,
             },
             StreamWatchdog::new(Duration::from_millis(120), Duration::from_secs(10)),
         )
@@ -2329,8 +2227,6 @@ mod tests {
                 reasoning_as_answer: false,
                 allowed_tools: None,
                 suppress_reasoning: false,
-                first_event_timeout: None,
-                first_event_keepalive_timeout: None,
             },
             StreamWatchdog::new(Duration::from_millis(120), Duration::from_secs(10)),
         )
@@ -2364,8 +2260,6 @@ mod tests {
                 reasoning_as_answer: false,
                 allowed_tools: None,
                 suppress_reasoning: false,
-                first_event_timeout: None,
-                first_event_keepalive_timeout: None,
             },
             StreamWatchdog::new(Duration::from_secs(10), Duration::from_millis(150)),
         )

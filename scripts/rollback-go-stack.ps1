@@ -23,11 +23,12 @@ function Listening([int]$port) {
 
 if (-not $KeepRust) {
     $runtimeRoot = if ($env:RR_HOME) { $env:RR_HOME } else { 'D:\rust-router' }
-    $roots = @($runtimeRoot, 'D:\rust-router') | Select-Object -Unique
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $roots = @($runtimeRoot, 'D:\rust-router', $repoRoot) | Select-Object -Unique
     $targets = Get-CimInstance Win32_Process |
         Where-Object {
             $cmd = [string]$_.CommandLine
-            $_.Name -in @('wrouter.exe', 'arouter.exe', 'panel.exe') -and
+            $_.Name -in @('wrouter.exe', 'arouter.exe', 'panel.exe', 'wpanel.exe') -and
             $cmd -and
             ($roots | Where-Object { $cmd -like "*$_*" })
         }
@@ -76,7 +77,21 @@ $arCfg = Join-Path $env:LOCALAPPDATA 'ai-router\config.yaml'
 $logs = Join-Path $runtimeHome 'logs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
+# The Go ai-router is a CGO build that imports libstdc++-6.dll and
+# libwinpthread-1.dll from the MSYS2 UCRT64 runtime. A hidden Start-Process
+# from a service/bash context inherits a narrow PATH and dies with
+# 0xC0000135 (STATUS_DLL_NOT_FOUND); prepend the runtime explicitly.
+$env:PATH = 'C:\msys64\ucrt64\bin;' + $env:PATH
 $env:STORAGE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')
+# Match the canonical start-ar.cmd environment: harvested session ids are
+# spent, hedge stays evidence-armed at 2, and the dead fleet variables stay
+# empty.
+$env:AI_ROUTER_SESSION_DB = 'off'
+$env:AI_ROUTER_CLI_HEDGE = '2'
+$env:AI_ROUTER_FLEET_BASE = ''
+$env:AI_ROUTER_FLEET_GROUPS = ''
+$env:AI_ROUTER_FLEET_PER = ''
+$env:AI_ROUTER_CLI_HEDGE_FORCE = '0'
 
 if (Listening 8787) {
     Write-Host 'warp-router already listening on 8787; leaving it alone'
@@ -92,9 +107,10 @@ if (Listening 8787) {
 if (Listening 9001) {
     Write-Host 'ai-router already listening on 9001; leaving it alone'
 } else {
-    Write-Host "starting $arExe serve --config $arCfg --minimized"
+    Write-Host "starting $arExe serve --config $arCfg"
     if (-not $WhatIf) {
-        Start-Process -FilePath $arExe -ArgumentList @('serve', '--config', $arCfg, '--minimized') `
+        Start-Process -FilePath $arExe -ArgumentList @('serve', '--config', $arCfg) `
+            -WorkingDirectory (Split-Path $arExe -Parent) `
             -WindowStyle Hidden `
             -RedirectStandardOutput (Join-Path $logs 'go-ai.out.log') `
             -RedirectStandardError (Join-Path $logs 'go-ai.err.log')

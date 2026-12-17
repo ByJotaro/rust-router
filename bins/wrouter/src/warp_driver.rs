@@ -57,12 +57,27 @@ impl WarpPoolDriver {
         paths: Vec<TransportPath>,
         path_policy: PathPolicy,
     ) -> Result<Self, String> {
+        // One Tokio runtime carries every lane's boringtun+smoltcp stack and
+        // SS/SOCKS5 UDP transport. Two worker threads saturated with 500+
+        // lanes and caused queueing/timeouts and proxy resets. Scale with the
+        // host, bounded to a sane band; RR_WARP_WORKER_THREADS overrides.
+        let worker_threads = std::env::var("RR_WARP_WORKER_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(4, 8)
+            });
         let cfg = WarpDriverConfig {
             accounts_dir,
             endpoint: preferred.filter(|value| !value.trim().is_empty()),
             endpoints,
             paths,
             path_policy,
+            worker_threads,
             ..WarpDriverConfig::default()
         };
         let inner = WarpDriver::new(cfg)?;
@@ -168,6 +183,13 @@ impl LaneDriver for WarpPoolDriver {
                         .map(info)
                         .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
                 }
+            } else if lane.avoid_account {
+                // Rotation/redraw: fresh identity AND next SS path. Keeping
+                // either axis pinned reuses the burned /64.
+                self.inner
+                    .start_avoiding_rotating_path(lane.slot, socks, http, avoid.as_deref())
+                    .map(info)
+                    .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
             } else {
                 self.inner
                     .start_avoiding(lane.slot, socks, http, avoid.as_deref())

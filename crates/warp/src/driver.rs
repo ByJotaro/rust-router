@@ -294,6 +294,23 @@ impl WarpDriver {
         )
     }
 
+    /// Start a lane on a free WARP identity (never `avoid`) and on the next
+    /// SS/SOCKS5 path. A redraw that kept the account and/or path landed on
+    /// the same burned /64 almost every time; both axes move here so a fresh
+    /// identity reaches a different colo and a fresh /64.
+    pub fn start_avoiding_rotating_path(
+        &self,
+        slot: usize,
+        socks: SocketAddr,
+        http: SocketAddr,
+        avoid: Option<&Path>,
+    ) -> Result<EgressInfo, String> {
+        if let Some(selector) = &self.path_selector {
+            selector.rotate_away(&format!("slot-{slot}"));
+        }
+        self.start_avoiding(slot, socks, http, avoid)
+    }
+
     fn start_inner(
         &self,
         slot: usize,

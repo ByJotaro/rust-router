@@ -244,6 +244,28 @@ pub fn list_accounts(dir: impl AsRef<Path>) -> io::Result<Vec<AccountInfo>> {
         if !path.is_dir() || !path.join("reg.json").is_file() || !path.join("conf.json").is_file() {
             continue;
         }
+        // Skip poisoned/abandoned directories: a key that is not a raw 32-byte
+        // X25519 secret (for example a `.broken-cli-format` leftover with an
+        // EC public key) used to be picked as a free account on every retry
+        // and failed the whole lane start. Validate before publishing it.
+        let Ok(reg_raw) = fs::read(path.join("reg.json")) else {
+            continue;
+        };
+        let Ok(reg) = serde_json::from_slice::<RegFile>(&reg_raw) else {
+            continue;
+        };
+        if decode_key32(&reg.private_key).is_err() {
+            continue;
+        }
+        let Ok(conf_raw) = fs::read(path.join("conf.json")) else {
+            continue;
+        };
+        let Ok(conf) = serde_json::from_slice::<ConfFile>(&conf_raw) else {
+            continue;
+        };
+        if conf.config.peers.is_empty() {
+            continue;
+        }
         let id = path
             .file_name()
             .and_then(|s| s.to_str())

@@ -528,11 +528,29 @@ if ([IO.Path]::GetFullPath($warpConfig) -ne [IO.Path]::GetFullPath($runtimeWarp)
     Copy-Item -Force $warpConfig $runtimeWarp
 }
 $warpText = Get-Content -LiteralPath $runtimeWarp -Raw
+$warpChanged = $false
 if ($warpText -notmatch '(?m)^driver:') {
-    Add-Content -Path $runtimeWarp -Value 'driver: warp'
+    $warpText = $warpText.TrimEnd() + "`ndriver: warp`n"
+    $warpChanged = $true
 }
 if ($warpText -notmatch '(?m)^accounts_dir:') {
-    Add-Content -Path $runtimeWarp -Value "accounts_dir: '$($accounts -replace '\\', '/')'"
+    $warpText = $warpText.TrimEnd() + "`naccounts_dir: '$($accounts -replace '\\', '/')'`n"
+    $warpChanged = $true
+}
+# Static mihomo fronts are external egresses: the Rust pool manager probes
+# and balances them alongside managed WARP lanes, but cannot redraw them.
+# Add the repo fleet file when the copied config has no static entries.
+$staticFile = Join-Path $repo 'deploy\static_mihomo_live.txt'
+if ((Test-Path -LiteralPath $staticFile) -and ($warpText -notmatch '(?m)^\s+static(_file)?:')) {
+    if ($warpText -notmatch '(?m)^pool:\s*\r?$') {
+        throw "cannot wire static_file: pool: section not found in $runtimeWarp"
+    }
+    $staticLine = "  static_file: '" + ($staticFile -replace '\\', '/') + "'"
+    $warpText = [regex]::Replace($warpText, '(?m)^(pool:\s*\r?)$', '${1}' + "`n" + $staticLine, 1)
+    $warpChanged = $true
+}
+if ($warpChanged) {
+    [IO.File]::WriteAllText($runtimeWarp, $warpText, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Get-Token([string]$path, [string]$pattern) {
@@ -680,6 +698,36 @@ if (-not $StopLegacy) {
     }
     if ($runAi) {
         throw "HKCU Run still starts ai-router; rerun with -StopLegacy -TakeOver"
+    }
+}
+
+# The static pool is fed by the external mihomo MASQUE/VPN/SS fleet. If the
+# fleet is not running, all static fronts stay `starting` and the pool only
+# has WARP lanes; ensure it is up before wrouter probes the static list.
+if ($warpText -match '(?m)^\s+static(_file)?:') {
+    if (-not (Get-Process mihomo -ErrorAction SilentlyContinue)) {
+        $mihomoExe = if ($env:RR_MIHOMO_EXE) { $env:RR_MIHOMO_EXE } else { 'D:\omp_watch\vpnpool\mihomo.exe' }
+        $mihomoCfg = if ($env:RR_MIHOMO_CONFIG) { $env:RR_MIHOMO_CONFIG } else { 'D:\omp_watch\masque-fleet\mihomo-probe-v6.yaml' }
+        $mihomoData = if ($env:RR_MIHOMO_DATA) { $env:RR_MIHOMO_DATA } else { 'D:\С_PROJECTS\warp-router\.worktrees\impl\fleet\mihomo-masque' }
+        if ((Test-Path -LiteralPath $mihomoExe) -and (Test-Path -LiteralPath $mihomoCfg)) {
+            New-Item -ItemType Directory -Force -Path $mihomoData | Out-Null
+            Write-Host "starting mihomo static fleet: $mihomoCfg"
+            Start-Process -FilePath $mihomoExe -ArgumentList @('-f', $mihomoCfg, '-d', $mihomoData) -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $logs 'mihomo.out.log') `
+                -RedirectStandardError (Join-Path $logs 'mihomo.err.log') | Out-Null
+            $mihomoReady = $false
+            for ($i = 0; $i -lt 20; $i++) {
+                Start-Sleep -Milliseconds 500
+                $c = New-Object Net.Sockets.TcpClient
+                try {
+                    $t = $c.ConnectAsync('127.0.0.1', 21000)
+                    if ($t.Wait(300) -and $c.Connected) { $mihomoReady = $true; break }
+                } catch { } finally { $c.Dispose() }
+            }
+            if (-not $mihomoReady) { Write-Warning 'mihomo started but static listener 21000 is not up yet' }
+        } else {
+            Write-Warning "static pool configured but mihomo is not running and $mihomoExe / $mihomoCfg is missing"
+        }
     }
 }
 
