@@ -6,23 +6,50 @@
 mod http;
 mod socks5;
 
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::netstack::DialFn;
 
-pub(crate) fn spawn_socks5(listener: TcpListener, dial: DialFn) -> JoinHandle<()> {
+/// Run `fut`, returning `None` when the lane is cancelled. Dropping the
+/// future on cancellation closes any streams/connections it owns.
+pub(crate) async fn cancel_or<T, F: Future<Output = T>>(
+    cancel: &CancellationToken,
+    fut: F,
+) -> Option<T> {
+    tokio::select! {
+        _ = cancel.cancelled() => None,
+        out = fut => Some(out),
+    }
+}
+
+pub(crate) fn spawn_socks5(
+    listener: TcpListener,
+    dial: DialFn,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            match accepted {
                 Ok((client, peer)) => {
                     let dial = dial.clone();
+                    let handler_cancel = cancel.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = socks5::handle(client, dial).await {
+                        let result = tokio::select! {
+                            _ = handler_cancel.cancelled() => Ok(()),
+                            r = socks5::handle(client, dial, handler_cancel.clone()) => r,
+                        };
+                        if let Err(e) = result {
                             debug!(%peer, error = %e, "socks5 connection ended");
                         }
                     });
@@ -35,21 +62,37 @@ pub(crate) fn spawn_socks5(listener: TcpListener, dial: DialFn) -> JoinHandle<()
                     ) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
             }
         }
     })
 }
 
-pub(crate) fn spawn_http(listener: TcpListener, dial: DialFn) -> JoinHandle<()> {
+pub(crate) fn spawn_http(
+    listener: TcpListener,
+    dial: DialFn,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            match accepted {
                 Ok((client, peer)) => {
                     let dial = dial.clone();
+                    let handler_cancel = cancel.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = http::handle(client, dial).await {
+                        let result = tokio::select! {
+                            _ = handler_cancel.cancelled() => Ok(()),
+                            r = http::handle(client, dial, handler_cancel.clone()) => r,
+                        };
+                        if let Err(e) = result {
                             debug!(%peer, error = %e, "http proxy connection ended");
                         }
                     });
@@ -62,7 +105,10 @@ pub(crate) fn spawn_http(listener: TcpListener, dial: DialFn) -> JoinHandle<()> 
                     ) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
             }
         }
@@ -109,7 +155,7 @@ mod tests {
         let echo = echo_server().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = spawn_socks5(listener, direct_dialer(echo));
+        let task = spawn_socks5(listener, direct_dialer(echo), CancellationToken::new());
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(&[5, 1, 0]).await.unwrap();
         let mut resp = [0u8; 2];
@@ -135,7 +181,7 @@ mod tests {
         let echo = echo_server().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = spawn_http(listener, direct_dialer(echo));
+        let task = spawn_http(listener, direct_dialer(echo), CancellationToken::new());
         let mut client = TcpStream::connect(addr).await.unwrap();
         let req = format!(
             "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -157,6 +203,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_closes_idle_and_dialing_handlers() {
+        let echo = echo_server().await;
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        // A dialer that never resolves: the HTTP handler stays blocked mid-dial.
+        let hanging_dial: DialFn = Arc::new(|_host: String, _port: u16| {
+            Box::pin(async {
+                std::future::pending::<io::Result<crate::netstack::BoxStream>>().await
+            }) as DialFuture
+        });
+        let cancel = CancellationToken::new();
+        let socks_task = spawn_socks5(
+            socks_listener,
+            direct_dialer(echo),
+            cancel.clone(),
+        );
+        let http_task = spawn_http(http_listener, hanging_dial, cancel.clone());
+
+        // SOCKS: connected but never sends the greeting (blocked on read).
+        let mut socks_client = TcpStream::connect(socks_addr).await.unwrap();
+        // HTTP: complete CONNECT head so the handler blocks inside dial.
+        let mut http_client = TcpStream::connect(http_addr).await.unwrap();
+        http_client
+            .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        cancel.cancel();
+        let mut buf = [0u8; 1];
+        let socks_read = tokio::time::timeout(Duration::from_secs(1), socks_client.read(&mut buf))
+            .await
+            .expect("socks handler should close on cancel");
+        assert!(matches!(socks_read, Ok(0) | Err(_)), "{socks_read:?}");
+        let http_read = tokio::time::timeout(Duration::from_secs(1), http_client.read(&mut buf))
+            .await
+            .expect("http handler should close on cancel");
+        assert!(matches!(http_read, Ok(0) | Err(_)), "{http_read:?}");
+        socks_task.abort();
+        http_task.abort();
+    }
+
+    #[tokio::test]
     async fn http_absolute_form_is_rewritten_to_origin_form() {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server.local_addr().unwrap();
@@ -175,7 +266,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = spawn_http(listener, direct_dialer(server_addr));
+        let task = spawn_http(listener, direct_dialer(server_addr), CancellationToken::new());
         let mut client = TcpStream::connect(addr).await.unwrap();
         let req = "GET http://example.test/abc?q=1 HTTP/1.1\r\nHost: example.test\r\nProxy-Connection: keep-alive\r\n\r\n";
         client.write_all(req.as_bytes()).await.unwrap();

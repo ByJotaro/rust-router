@@ -30,8 +30,26 @@ pub const SESSION_HEADER_ALIASES: &[&str] = &[
 /// The official 1.19.6 capture path.
 pub const CHAT_COMPLETIONS_PATH: &str = "/inference/openai/v1/chat/completions";
 
-/// Current official CLI identity (2.x). The gate keys on this tuple.
-pub const OPENCODE_UA_2X: &str = "opencode/latest/2.5.1/cli";
+/// Default CLI identity sent on the free gate.
+///
+/// Measured 2026-12-18 21:5xZ on route64: `opencode/latest/2.5.1/cli` and
+/// `opencode/2.5.1/cli` were refused with 429 on full OMP bodies while the
+/// 1.19.x generation answered 200 5/5; the gate rotates its preferred
+/// generation during the day, so the gateway also walks `CANDIDATES` on a
+/// refusal instead of pinning one magic string forever.
+pub const OPENCODE_UA_2X: &str = "opencode/1.19.7 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4";
+
+/// Fallback identities tried in order when the gate answers 429.
+pub const OPENCODE_UA_CANDIDATES: &[&str] = &[
+    OPENCODE_UA_2X,
+    "opencode/2.4.3/cli",
+    "opencode/1.19.4 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+    "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+    "opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+    "opencode/1.20.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+    "opencode/2.5.1/cli",
+    "opencode/latest/2.5.1/cli",
+];
 
 /// opencode 2.x sends the project as a content hash, not "global"
 /// (MITM capture 2026-12-02, v2.4.3).
@@ -190,7 +208,7 @@ mod tests {
     fn two_x_project_hash_follows_the_ua_generation() {
         let h = opencode_cli_headers(
             "opencode.ai",
-            "opencode/latest/2.5.1/cli",
+            "opencode/2.5.1/cli",
             Some("msg_000000000000AAAAAAAAAAAAAA"),
             Some("ses_000000000000AAAAAAAAAAAAAA"),
             2,

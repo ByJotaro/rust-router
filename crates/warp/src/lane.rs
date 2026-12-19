@@ -14,6 +14,7 @@ use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::account::Identity;
@@ -26,10 +27,12 @@ pub struct LaneConfig {
     pub account_dir: PathBuf,
     pub socks_addr: SocketAddr,
     pub http_addr: SocketAddr,
-    /// Override WARP endpoint (`host:port`). Empty/None uses the registration
-    /// endpoint, then [`LaneConfig::endpoints`], then the built-in anycast
-    /// candidates.
+    /// Operator-pinned WARP endpoint (`host:port`). Authoritative: when set,
+    /// no fallback endpoint is tried.
     pub endpoint: Option<String>,
+    /// Pool-selected preferred endpoint: tried first, then the fallback list
+    /// below. Unlike `endpoint`, a failed handshake continues down fallbacks.
+    pub preferred_endpoint: Option<String>,
     /// Extra candidate endpoints from config/scan results, tried before the
     /// built-in anycast list.
     pub endpoints: Vec<String>,
@@ -76,6 +79,7 @@ impl LaneConfig {
             socks_addr,
             http_addr,
             endpoint: None,
+            preferred_endpoint: None,
             endpoints: Vec::new(),
             mtu: 1280,
             tcp_buffer: 64 * 1024,
@@ -162,10 +166,15 @@ struct LaneRuntime {
     http_addr: SocketAddr,
     stack_task: JoinHandle<()>,
     front_tasks: Vec<JoinHandle<()>>,
+    cancel: CancellationToken,
 }
 
 impl LaneRuntime {
     fn abort(&self) {
+        // Cancel first so detached per-connection handlers (including ones
+        // blocked mid-dial or in a long-lived copy/keepalive) drop their
+        // streams and yield the old stack handle.
+        self.cancel.cancel();
         for task in &self.front_tasks {
             task.abort();
         }
@@ -173,11 +182,105 @@ impl LaneRuntime {
     }
 }
 
+/// A cloneable, lock-free probe handle for one started lane. The driver keeps
+/// this beside the lane mutex so a 15 s network probe never blocks stop,
+/// redraw or rotate on the same lane. `NetStackHandle` is Arc-backed and its
+/// cloned handle observes the same alive flag, so aborting the lane stops an
+/// in-flight probe promptly.
+#[derive(Clone)]
+pub(crate) struct WarpProbe {
+    stack: NetStackHandle,
+    probe_timeout: Duration,
+    require_ipv6: bool,
+    path_label: String,
+    path_direct: bool,
+    last_egress: Arc<Mutex<Option<EgressInfo>>>,
+}
+
+impl WarpProbe {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.stack.is_alive()
+    }
+
+    /// Probe the real egress through the tunnel. Uses Cloudflare's plain-HTTP
+    /// trace page: it returns `ip=`, `colo=`, `loc=` and `warp=on|off` in one
+    /// request, so IPv6 address, colo and mode are measured together.
+    pub(crate) async fn probe(&self) -> Result<EgressInfo> {
+        if !self.stack.is_alive() {
+            return Err(WarpError::Stopped);
+        }
+        let started = Instant::now();
+        // Dial the trace endpoint by IPv6 literal first: no host resolver and
+        // no A-record fallback can stall the health check, and the egress is
+        // guaranteed to be the IPv6 path the pool accounts in /64 units.
+        const TRACE_IP: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let raw = match self
+            .stack
+            .http_get_addr(
+                IpAddr::V6(TRACE_IP),
+                "cloudflare.com",
+                80,
+                "/cdn-cgi/trace",
+                self.probe_timeout,
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(ip_error) => self
+                .stack
+                .http_get(
+                    "www.cloudflare.com",
+                    80,
+                    "/cdn-cgi/trace",
+                    self.probe_timeout,
+                )
+                .await
+                .map_err(|e| WarpError::Probe(format!("trace (ip: {ip_error}; dns: {e})")))?,
+        };
+        let body = http_body(&raw)?;
+        let mut info = parse_trace(&body);
+        if info.public_ip.is_none() {
+            // Fallback: plain IP echo. The address is the finding; colo stays
+            // unknown, which the pool tolerates.
+            let raw = self
+                .stack
+                .http_get("ifconfig.me", 80, "/ip", self.probe_timeout)
+                .await
+                .map_err(|e| WarpError::Probe(format!("ip echo: {e}")))?;
+            let body = http_body(&raw)?;
+            let ip = String::from_utf8_lossy(&body).trim().to_string();
+            if !ip.is_empty() {
+                info.public_ip = Some(ip);
+            }
+        }
+        let public_ip = info
+            .public_ip
+            .clone()
+            .ok_or_else(|| WarpError::Probe("trace had no ip field".into()))?;
+        info.group64 = group64(&public_ip);
+        if self.require_ipv6 && info.group64.is_none() {
+            return Err(WarpError::Probe(format!(
+                "egress {:?} is not IPv6 (no /64 quota unit)",
+                info.public_ip
+            )));
+        }
+        info.endpoint = Some(self.stack.endpoint().to_string());
+        info.path = Some(self.path_label.clone());
+        info.direct = Some(self.path_direct);
+        info.handshake_ms = self.stack.handshake_ms();
+        info.latency_ms = started.elapsed().as_millis() as u64;
+        if let Ok(mut slot) = self.last_egress.lock() {
+            *slot = Some(info.clone());
+        }
+        Ok(info)
+    }
+}
+
 pub struct WarpLane {
     cfg: LaneConfig,
     identity: Arc<Identity>,
     runtime: Option<LaneRuntime>,
-    last_egress: Mutex<Option<EgressInfo>>,
+    last_egress: Arc<Mutex<Option<EgressInfo>>>,
     selector: Option<Arc<PathSelector>>,
     lane_key: String,
     path: PathChoice,
@@ -220,7 +323,7 @@ impl WarpLane {
                         cfg,
                         identity,
                         runtime: Some(runtime),
-                        last_egress: Mutex::new(None),
+                        last_egress: Arc::new(Mutex::new(None)),
                         selector,
                         lane_key,
                         path: choice,
@@ -278,78 +381,26 @@ impl WarpLane {
             .unwrap_or(false)
     }
 
-    /// Probe the real egress through the tunnel. Uses Cloudflare's plain-HTTP
-    /// trace page: it returns `ip=`, `colo=`, `loc=` and `warp=on|off` in one
-    /// request, so IPv6 address, colo and mode are measured together.
+    /// Snapshot everything a probe needs without holding the lane mutex. The
+    /// driver stores this handle in its entry so stop/redraw can take the lane
+    /// lock immediately even while a probe is in flight.
+    pub(crate) fn probe_handle(&self) -> Option<WarpProbe> {
+        let runtime = self.runtime.as_ref()?;
+        Some(WarpProbe {
+            stack: runtime.stack.clone(),
+            probe_timeout: self.cfg.probe_timeout,
+            require_ipv6: self.cfg.require_ipv6,
+            path_label: self.path.label(),
+            path_direct: self.path.is_direct(),
+            last_egress: self.last_egress.clone(),
+        })
+    }
+
+    /// Probe the real egress through the tunnel. Delegates to a lock-free
+    /// snapshot so callers can probe without holding this lane's mutex.
     pub async fn probe(&self) -> Result<EgressInfo> {
-        let runtime = self.runtime.as_ref().ok_or(WarpError::Stopped)?;
-        if !runtime.stack.is_alive() {
-            return Err(WarpError::Stopped);
-        }
-        let started = Instant::now();
-        // Dial the trace endpoint by IPv6 literal first: no host resolver and
-        // no A-record fallback can stall the health check, and the egress is
-        // guaranteed to be the IPv6 path the pool accounts in /64 units.
-        const TRACE_IP: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
-        let raw = match runtime
-            .stack
-            .http_get_addr(
-                IpAddr::V6(TRACE_IP),
-                "cloudflare.com",
-                80,
-                "/cdn-cgi/trace",
-                self.cfg.probe_timeout,
-            )
-            .await
-        {
-            Ok(raw) => raw,
-            Err(ip_error) => runtime
-                .stack
-                .http_get(
-                    "www.cloudflare.com",
-                    80,
-                    "/cdn-cgi/trace",
-                    self.cfg.probe_timeout,
-                )
-                .await
-                .map_err(|e| WarpError::Probe(format!("trace (ip: {ip_error}; dns: {e})")))?,
-        };
-        let body = http_body(&raw)?;
-        let mut info = parse_trace(&body);
-        if info.public_ip.is_none() {
-            // Fallback: plain IP echo. The address is the finding; colo stays
-            // unknown, which the pool tolerates.
-            let raw = runtime
-                .stack
-                .http_get("ifconfig.me", 80, "/ip", self.cfg.probe_timeout)
-                .await
-                .map_err(|e| WarpError::Probe(format!("ip echo: {e}")))?;
-            let body = http_body(&raw)?;
-            let ip = String::from_utf8_lossy(&body).trim().to_string();
-            if !ip.is_empty() {
-                info.public_ip = Some(ip);
-            }
-        }
-        let public_ip = info
-            .public_ip
-            .clone()
-            .ok_or_else(|| WarpError::Probe("trace had no ip field".into()))?;
-        info.group64 = group64(&public_ip);
-        if self.cfg.require_ipv6 && info.group64.is_none() {
-            return Err(WarpError::Probe(format!(
-                "egress {:?} is not IPv6 (no /64 quota unit)",
-                info.public_ip
-            )));
-        }
-        info.endpoint = Some(runtime.stack.endpoint().to_string());
-        info.path = Some(self.path.label());
-        info.direct = Some(self.path.is_direct());
-        info.handshake_ms = runtime.stack.handshake_ms();
-        info.latency_ms = started.elapsed().as_millis() as u64;
-        if let Ok(mut slot) = self.last_egress.lock() {
-            *slot = Some(info.clone());
-        }
-        Ok(info)
+        let handle = self.probe_handle().ok_or(WarpError::Stopped)?;
+        handle.probe().await
     }
 
     pub fn status(&self) -> LaneStatus {
@@ -471,7 +522,9 @@ impl WarpLane {
     /// tunnel is untouched until `rotate`; the scanner cache can therefore be
     /// reloaded before every redraw/retunnel (Go `poolEndpoints(scn.List())`).
     pub fn set_endpoint_candidates(&mut self, primary: Option<String>, fallbacks: Vec<String>) {
-        self.cfg.endpoint = primary;
+        // `cfg.endpoint` is an operator pin and stays authoritative. A pool
+        // choice becomes a preferred candidate with the rest as fallbacks.
+        self.cfg.preferred_endpoint = primary;
         self.cfg.endpoints = fallbacks;
     }
 
@@ -505,6 +558,7 @@ async fn start_runtime(
     let connected = crate::transport::connect_with_path(
         identity,
         cfg.endpoint.as_deref(),
+        cfg.preferred_endpoint.as_deref(),
         &cfg.endpoints,
         cfg.handshake_timeout,
         path,
@@ -551,8 +605,10 @@ async fn start_runtime(
             Box::pin(async move { stack.dial(host, port).await })
         })
     };
-    let socks_task = crate::proxy::spawn_socks5(socks_listener, dial.clone());
-    let http_task = crate::proxy::spawn_http(http_listener, dial);
+    let cancel = CancellationToken::new();
+    let socks_task =
+        crate::proxy::spawn_socks5(socks_listener, dial.clone(), cancel.clone());
+    let http_task = crate::proxy::spawn_http(http_listener, dial, cancel.clone());
 
     info!(socks = %socks_addr, http = %http_addr, "warp lane fronts bound");
     Ok(LaneRuntime {
@@ -561,6 +617,7 @@ async fn start_runtime(
         http_addr,
         stack_task,
         front_tasks: vec![socks_task, http_task],
+        cancel,
     })
 }
 
@@ -574,7 +631,7 @@ fn bind_reuse(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-async fn bind_with_retry(
+pub(crate) async fn bind_with_retry(
     addr: SocketAddr,
     attempts: u32,
     retry_delay: Duration,
@@ -595,7 +652,7 @@ async fn bind_with_retry(
     Err(last.unwrap_or_else(|| std::io::Error::other("bind failed")))
 }
 
-fn http_body(raw: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn http_body(raw: &[u8]) -> Result<Vec<u8>> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -613,7 +670,7 @@ fn http_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(raw[split + 4..].to_vec())
 }
 
-fn parse_trace(body: &[u8]) -> EgressInfo {
+pub(crate) fn parse_trace(body: &[u8]) -> EgressInfo {
     let text = String::from_utf8_lossy(body);
     let mut info = EgressInfo::default();
     for line in text.lines() {

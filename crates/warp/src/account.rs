@@ -495,7 +495,7 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_key32(value: &str) -> std::result::Result<[u8; 32], String> {
+pub(crate) fn decode_key32(value: &str) -> std::result::Result<[u8; 32], String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(value.trim())
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(value.trim()))

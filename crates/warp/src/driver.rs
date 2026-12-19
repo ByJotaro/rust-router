@@ -11,13 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::account::list_accounts;
-use crate::lane::{EgressInfo, LaneConfig, WarpLane};
+use crate::lane::{EgressInfo, LaneConfig, WarpLane, WarpProbe};
 use crate::path::{PathPolicy, PathSelector, TransportPath};
 
 #[derive(Clone, Debug)]
@@ -84,7 +85,14 @@ pub struct DriverLaneStatus {
 #[derive(Clone)]
 struct Entry {
     lane: Arc<Mutex<WarpLane>>,
+    /// Lock-free network-probe handle cloned from the lane at start/rotate.
+    /// Probing through it never holds `lane`, so stop/redraw/rotate take the
+    /// mutex immediately instead of waiting out a 15 s probe.
+    probe: WarpProbe,
     account: PathBuf,
+    /// Cheap liveness flag for the health loop; reading it never waits behind
+    /// a network probe holding the per-lane mutex.
+    alive: Arc<AtomicBool>,
 }
 
 pub struct WarpDriver {
@@ -95,7 +103,7 @@ pub struct WarpDriver {
     /// yet. Without it two parallel starts both pass the "free" check and
     /// bind the same identity, and every later redraw of one slot fails with
     /// "already bound to another lane" (measured on the 8-lane stand).
-    binding: Mutex<HashSet<PathBuf>>,
+    binding: Mutex<HashSet<String>>,
     /// Per-slot start counter. Every respawn advances the endpoint selection
     /// instead of pinning the one that just failed (Go `nextEndpoint`).
     starts: Mutex<HashMap<usize, usize>>,
@@ -106,9 +114,21 @@ pub struct WarpDriver {
     /// `endpoints.json` written by the scanner. Reloaded before every
     /// start/rotate, like Go `poolEndpoints(s.scn.List(), size)`.
     endpoints_cache: PathBuf,
-    /// Live addresses from the last cache read, in pool-spread order.
-    endpoints: Mutex<Vec<String>>,
-    endpoints_mtime: Mutex<Option<SystemTime>>,
+    /// Live addresses from the last cache read, in pool-spread order, plus
+    /// the mtime they were parsed from. One lock keeps the pair consistent
+    /// and removes the old endpoints/mtime lock-order inversion.
+    endpoints: Mutex<EndpointCache>,
+    /// Account directories are expensive to enumerate (each identity reads
+    /// reg/conf/meta JSON). Every lane start used to rescan all accounts under
+    /// the binding mutex, serializing a 193-lane startup behind filesystem IO.
+    /// Cache the canonical identity list for a short window.
+    accounts_cache: Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>,
+}
+
+#[derive(Default)]
+struct EndpointCache {
+    list: Vec<String>,
+    mtime: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -155,8 +175,8 @@ impl WarpDriver {
             starts: Mutex::new(HashMap::new()),
             path_selector,
             endpoints_cache,
-            endpoints: Mutex::new(Vec::new()),
-            endpoints_mtime: Mutex::new(None),
+            endpoints: Mutex::new(EndpointCache::default()),
+            accounts_cache: Mutex::new(None),
         })
     }
 
@@ -168,7 +188,7 @@ impl WarpDriver {
     pub fn current_endpoints(&self) -> Vec<String> {
         self.endpoints
             .lock()
-            .map(|eps| eps.clone())
+            .map(|cache| cache.list.clone())
             .unwrap_or_default()
     }
 
@@ -182,13 +202,13 @@ impl WarpDriver {
         let mtime = std::fs::metadata(&self.endpoints_cache)
             .and_then(|meta| meta.modified())
             .ok();
-        {
-            let last = self
-                .endpoints_mtime
+        if mtime.is_some() {
+            let cache = self
+                .endpoints
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            if mtime.is_some() && *last == mtime {
-                return self.current_endpoints();
+            if cache.mtime == mtime {
+                return cache.list.clone();
             }
         }
         let rows = std::fs::read(&self.endpoints_cache)
@@ -201,16 +221,20 @@ impl WarpDriver {
                 .collect();
             if !alive.is_empty() {
                 let spread = spread_endpoints(&mut alive);
-                let mut current = self
+                let mut cache = self
                     .endpoints
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                *current = spread.clone();
-                let mut last = self
-                    .endpoints_mtime
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                *last = mtime;
+                // A concurrent refresh may have installed a newer snapshot
+                // while this thread was reading the file: never regress to a
+                // stale mtime/list pair.
+                if cache.mtime == mtime
+                    || matches!((cache.mtime, mtime), (Some(last), Some(mine)) if mine < last)
+                {
+                    return cache.list.clone();
+                }
+                cache.list = spread.clone();
+                cache.mtime = mtime;
                 return spread;
             }
         }
@@ -342,14 +366,6 @@ impl WarpDriver {
         // duplicate binding, or two lanes asked for the same identity) is
         // replaced by a free one rather than failing the start.
         let account_dir = self.reserve_account(requested.as_deref(), avoid.as_deref())?;
-        // A redraw that asks for another identity also moves the lane to
-        // another SS/SOCKS5 path: the old path leads to the same WARP colo and
-        // the same burned /64 even under a fresh account.
-        if avoid.is_some() {
-            if let Some(selector) = &self.path_selector {
-                selector.rotate_away(&format!("slot-{slot}"));
-            }
-        }
         let outcome: Result<EgressInfo, String> = (|| {
             // Advance the endpoint on every (re)start of this slot, so a lane
             // that failed on one anycast endpoint does not retry the same one.
@@ -362,13 +378,15 @@ impl WarpDriver {
             };
             let lane = self.rt.block_on(async {
                 let mut cfg = LaneConfig::new(&account_dir, socks, http);
-                cfg.endpoint = self.cfg.endpoint.clone().or_else(|| {
-                    if candidates.is_empty() {
-                        None
-                    } else {
-                        Some(candidates[(slot + start_seq) % candidates.len()].clone())
-                    }
-                });
+                // An operator pin stays authoritative. Without one, the pool
+                // chooses a preferred endpoint for this start but keeps every
+                // scanned endpoint as a fallback instead of hard-pinning one.
+                cfg.endpoint = self.cfg.endpoint.clone();
+                cfg.preferred_endpoint = if self.cfg.endpoint.is_none() && !candidates.is_empty() {
+                    Some(candidates[(slot + start_seq) % candidates.len()].clone())
+                } else {
+                    None
+                };
                 cfg.endpoints = candidates.clone();
                 cfg.mtu = self.cfg.mtu;
                 cfg.tcp_buffer = self.cfg.tcp_buffer;
@@ -383,22 +401,40 @@ impl WarpDriver {
                 cfg.path_policy = self.cfg.path_policy.clone();
                 cfg.path_selector = self.path_selector.clone();
                 cfg.path_lane_id = format!("slot-{slot}");
-                WarpLane::start(cfg).await
+                match tokio::time::timeout(Duration::from_secs(25), WarpLane::start(cfg)).await
+                {
+                    Ok(Ok(lane)) => Ok(lane),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("lane start timed out after 25s".to_string()),
+                }
             })?;
-            let egress = match self.rt.block_on(lane.probe()) {
-                Ok(egress) => egress,
-                Err(e) => {
+            let probe = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), lane.probe()).await
+            });
+            let egress = match probe {
+                Ok(Ok(egress)) => egress,
+                Ok(Err(e)) => {
                     let mut lane = lane;
                     self.rt.block_on(lane.stop());
                     return Err(format!("lane start probe: {e}"));
                 }
+                Err(_) => {
+                    let mut lane = lane;
+                    self.rt.block_on(lane.stop());
+                    return Err("lane start probe timed out after 15s".to_string());
+                }
+            };
+            let Some(probe) = lane.probe_handle() else {
+                return Err("lane started without a runtime probe handle".into());
             };
             let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
             lanes.insert(
                 slot,
                 Entry {
                     lane: Arc::new(Mutex::new(lane)),
+                    probe,
                     account: account_dir.clone(),
+                    alive: Arc::new(AtomicBool::new(true)),
                 },
             );
             drop(lanes);
@@ -410,9 +446,27 @@ impl WarpDriver {
 
     /// Re-check an existing lane. Does not change the egress.
     pub fn probe(&self, slot: usize) -> Result<EgressInfo, String> {
-        let lane = self.lane_for(slot)?;
-        let lane = lane.lock().map_err(|_| "lane lock poisoned")?;
-        Ok(self.rt.block_on(lane.probe())?)
+        let entry = self
+            .lanes
+            .lock()
+            .map_err(|_| "driver lock poisoned")?
+            .get(&slot)
+            .cloned()
+            .ok_or_else(|| format!("lane slot {slot} is not running"))?;
+        // Probe through the cloned handle: no lane mutex is held for the
+        // network round-trip, so stop/redraw/rotate never wait behind it.
+        let outcome = match self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), entry.probe.probe()).await
+        }) {
+            Ok(Ok(egress)) => Ok(egress),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("lane probe timed out after 15s".to_string()),
+        };
+        // A failed HTTP probe is a health verdict, not proof the local runtime
+        // vanished. Keep liveness tied to the stack so health_tick's 2-failure
+        // probe economy is not bypassed by one transient timeout.
+        entry.alive.store(entry.probe.is_alive(), Ordering::Release);
+        outcome
     }
 
     /// Rotate onto a spare account when one is free, otherwise re-handshake
@@ -460,7 +514,8 @@ impl WarpDriver {
         let mut new_reservation: Option<PathBuf> = None;
         if use_spare {
             let used = self.used_accounts();
-            if let Some(candidate) = self.pick_account(&used, Some(&entry.account)) {
+            let avoid_key = path_key(&entry.account);
+            if let Some(candidate) = self.pick_account(&used, Some(avoid_key.as_str())) {
                 // reserve_account re-checks atomically and falls back to a
                 // free identity if a concurrent rotate won the candidate.
                 if let Ok(reserved) = self.reserve_account(Some(&candidate), Some(&entry.account)) {
@@ -472,7 +527,9 @@ impl WarpDriver {
                             slot,
                             Entry {
                                 lane: lane_arc,
+                                probe: entry.probe.clone(),
                                 account: entry.account,
+                                alive: entry.alive,
                             },
                         );
                         if let Some(account) = &new_reservation {
@@ -498,19 +555,32 @@ impl WarpDriver {
                 seq
             };
             let primary = candidates[(slot + seq) % candidates.len()].clone();
-            lane.set_endpoint_candidates(Some(primary), candidates.clone());
+            let preferred = if self.cfg.endpoint.is_none() {
+                Some(primary)
+            } else {
+                None
+            };
+            lane.set_endpoint_candidates(preferred, candidates.clone());
         }
         let result = self.rt.block_on(lane.rotate());
+        let probe_after = lane.probe_handle();
+        let alive_after = lane.is_alive();
         let account = lane.account_dir().to_path_buf();
         drop(lane);
         let outcome = match result {
             Ok(egress) => {
+                let Some(probe) = probe_after else {
+                    entry.alive.store(false, Ordering::Release);
+                    return Err("lane rotate succeeded without a runtime".into());
+                };
                 let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
                 lanes.insert(
                     slot,
                     Entry {
                         lane: lane_arc,
+                        probe,
                         account,
+                        alive: Arc::new(AtomicBool::new(true)),
                     },
                 );
                 Ok(egress)
@@ -518,15 +588,22 @@ impl WarpDriver {
             Err(e) => {
                 // Put the failed lane back only if it is still alive; a dead
                 // lane is better removed so the pool starts a fresh one.
-                let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-                if lane_arc.lock().map(|l| l.is_alive()).unwrap_or(false) {
-                    lanes.insert(
-                        slot,
-                        Entry {
-                            lane: lane_arc,
-                            account,
-                        },
-                    );
+                // Liveness and the probe handle were captured before taking
+                // `lanes`; the map lock never inverts against the lane lock.
+                entry.alive.store(alive_after, Ordering::Release);
+                if alive_after {
+                    if let Some(probe) = probe_after {
+                        let mut lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
+                        lanes.insert(
+                            slot,
+                            Entry {
+                                lane: lane_arc,
+                                probe,
+                                account,
+                                alive: entry.alive,
+                            },
+                        );
+                    }
                 }
                 Err(e.to_string())
             }
@@ -541,11 +618,17 @@ impl WarpDriver {
     }
 
     pub fn stop(&self, slot: usize) {
-        if let Ok(mut lanes) = self.lanes.lock() {
-            if let Some(entry) = lanes.remove(&slot) {
-                if let Ok(mut lane) = entry.lane.lock() {
-                    self.rt.block_on(lane.stop());
-                }
+        // Unregister under the map lock, then stop the lane outside it:
+        // holding `lanes` while blocking on a per-lane mutex inverts the
+        // order used by rotate/start (`lane` -> `lanes`) and deadlocks.
+        let entry = match self.lanes.lock() {
+            Ok(mut lanes) => lanes.remove(&slot),
+            Err(_) => None,
+        };
+        if let Some(entry) = entry {
+            entry.alive.store(false, Ordering::Release);
+            if let Ok(mut lane) = entry.lane.lock() {
+                self.rt.block_on(lane.stop());
             }
         }
     }
@@ -556,6 +639,7 @@ impl WarpDriver {
             Err(_) => Vec::new(),
         };
         for entry in entries {
+            entry.alive.store(false, Ordering::Release);
             if let Ok(mut lane) = entry.lane.lock() {
                 self.rt.block_on(lane.stop());
             }
@@ -604,17 +688,43 @@ impl WarpDriver {
     }
 
     /// Whether a live runtime for `slot` exists (listeners + stack).
+    /// Read the stack's live alive flag through the lock-free probe handle;
+    /// the cached Entry.alive is only refreshed by probes and would report a
+    /// dead stack alive for up to the whole 90 s probe cadence.
     pub fn lane_alive(&self, slot: usize) -> bool {
-        self.status(slot)
-            .map(|status| status.alive)
+        self.lanes
+            .lock()
+            .ok()
+            .and_then(|lanes| lanes.get(&slot).map(|entry| entry.probe.is_alive()))
             .unwrap_or(false)
     }
 
     /// Total registered identities on disk (`reg.json` present).
     pub fn registered_accounts(&self) -> usize {
-        list_accounts(&self.cfg.accounts_dir)
-            .map(|accounts| accounts.len())
-            .unwrap_or(0)
+        self.account_paths().len()
+    }
+
+    fn account_paths(&self) -> Vec<PathBuf> {
+        // Single-flight: hold the cache mutex through the refresh so 32
+        // parallel lane starts do not each re-scan and canonicalize ~1000
+        // account directories (that thundering herd stalled startup for
+        // minutes; a serialized refresh completes in ~1 s).
+        let mut cache = self
+            .accounts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, paths)) = cache.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return paths.clone();
+            }
+        }
+        let paths: Vec<PathBuf> = list_accounts(&self.cfg.accounts_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|account| account.path)
+            .collect();
+        *cache = Some((std::time::Instant::now(), paths.clone()));
+        paths
     }
 
     /// Identities still free to bind: registered minus every live slot.
@@ -633,14 +743,14 @@ impl WarpDriver {
             .ok_or_else(|| format!("lane slot {slot} is not running"))
     }
 
-    fn used_accounts(&self) -> HashSet<PathBuf> {
-        let mut used: HashSet<PathBuf> = self
+    fn used_accounts(&self) -> HashSet<String> {
+        let mut used: HashSet<String> = self
             .lanes
             .lock()
             .map(|lanes| {
                 lanes
                     .values()
-                    .map(|entry| canonical(&entry.account))
+                    .map(|entry| path_key(&entry.account))
                     .collect()
             })
             .unwrap_or_default();
@@ -661,46 +771,43 @@ impl WarpDriver {
     ) -> Result<PathBuf, String> {
         let mut binding = self.binding.lock().map_err(|_| "driver lock poisoned")?;
         let lanes = self.lanes.lock().map_err(|_| "driver lock poisoned")?;
-        let mut used: HashSet<PathBuf> = lanes
+        let mut used: HashSet<String> = lanes
             .values()
-            .map(|entry| canonical(&entry.account))
+            .map(|entry| path_key(&entry.account))
             .collect();
         used.extend(binding.iter().cloned());
         if let Some(requested) = requested {
-            let requested = canonical(requested);
-            if !used.contains(&requested) {
-                binding.insert(requested.clone());
-                return Ok(requested);
+            let key = path_key(requested);
+            if !used.contains(&key) {
+                binding.insert(key);
+                return Ok(requested.to_path_buf());
             }
         }
-        let avoid = avoid.map(canonical);
+        let avoid_key = avoid.map(path_key);
         let chosen = self
-            .pick_account(&used, avoid.as_ref())
+            .pick_account(&used, avoid_key.as_deref())
             .or_else(|| self.pick_account(&used, None))
             .ok_or_else(|| "no free WARP account".to_string())?;
-        let chosen = canonical(&chosen);
-        binding.insert(chosen.clone());
+        binding.insert(path_key(&chosen));
         Ok(chosen)
     }
 
     fn release_reservation(&self, account: &Path) {
         if let Ok(mut binding) = self.binding.lock() {
-            binding.remove(&canonical(account));
+            binding.remove(&path_key(account));
         }
     }
 
-    fn pick_account(&self, used: &HashSet<PathBuf>, avoid: Option<&PathBuf>) -> Option<PathBuf> {
-        let accounts = list_accounts(&self.cfg.accounts_dir).ok()?;
-        let avoid = avoid.map(|p| canonical(p));
-        for account in accounts {
-            let path = canonical(&account.path);
-            if used.contains(&path) {
+    fn pick_account(&self, used: &HashSet<String>, avoid: Option<&str>) -> Option<PathBuf> {
+        for path in self.account_paths() {
+            let key = path_key(&path);
+            if used.contains(&key) {
                 continue;
             }
-            if avoid.as_ref() == Some(&path) {
+            if avoid == Some(key.as_str()) {
                 continue;
             }
-            return Some(account.path);
+            return Some(path);
         }
         None
     }
@@ -708,6 +815,15 @@ impl WarpDriver {
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Case-insensitive path key for duplicate-account checks without touching
+/// the filesystem. Windows canonicalize() opens a handle per path; doing that
+/// for ~1000 accounts inside lane startup stalled parallel starts for minutes.
+fn path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    raw.to_ascii_lowercase()
 }
 
 /// Convenience: parse `127.0.0.1:port` for driver callers.
@@ -817,6 +933,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Regression for the startup deadlock: parallel refresh_endpoints calls
+    /// used to take endpoints_mtime and endpoints in opposite orders, wedging
+    /// every lane start. Many concurrent refreshes must finish quickly and
+    /// converge on the same list.
+    #[test]
+    fn concurrent_refresh_endpoints_does_not_deadlock_and_caches_mtime() {
+        let root = std::env::temp_dir().join(format!(
+            "rr-warp-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let accounts = root.join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let cache = root.join("endpoints.json");
+        std::fs::write(
+            &cache,
+            r#"[{"addr":"198.51.100.4:2408","rtt_ms":5,"colo":"CCC"}]"#,
+        )
+        .unwrap();
+        let driver = Arc::new(
+            WarpDriver::new(WarpDriverConfig {
+                accounts_dir: accounts,
+                ..WarpDriverConfig::default()
+            })
+            .unwrap(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(32));
+        let handles: Vec<_> = (0..32)
+            .map(|_| {
+                let driver = driver.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    driver.refresh_endpoints()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), vec!["198.51.100.4:2408"]);
+        }
+        assert_eq!(driver.current_endpoints(), vec!["198.51.100.4:2408"]);
+        // The cached mtime matches the file, so a second call serves the
+        // cached list without re-parsing.
+        let cached = driver
+            .endpoints
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .mtime;
+        assert_eq!(
+            cached,
+            std::fs::metadata(&cache).unwrap().modified().ok()
+        );
+        assert_eq!(driver.refresh_endpoints(), vec!["198.51.100.4:2408"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn configured_endpoints_are_kept_for_lane_start() {
         let dir = std::env::temp_dir().join(format!("rr-warp-endpoints-{}", std::process::id()));
@@ -850,8 +1025,17 @@ mod tests {
         for name in ["acct-a", "acct-b"] {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("reg.json"), "{}").unwrap();
-            std::fs::write(dir.join("conf.json"), "{}").unwrap();
+            // list_accounts validates the X25519 key and requires a peer.
+            std::fs::write(
+                dir.join("reg.json"),
+                r#"{"registration_id":"reg","token":"tok","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("conf.json"),
+                r#"{"account":{},"config":{"peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}],"interface":{"addresses":{}}}}"#,
+            )
+            .unwrap();
         }
         let driver = Arc::new(
             WarpDriver::new(WarpDriverConfig {

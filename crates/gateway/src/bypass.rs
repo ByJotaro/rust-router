@@ -417,6 +417,20 @@ impl BypassStore {
         if !active.ua.is_empty() && !active.ua.starts_with("opencode/") {
             active.ua.clear();
         }
+        // The free gate now returns FreeUsageLimitError for the old 1.x CLI
+        // UA even on a fresh /64 (measured 2026-12-18: 5/5 429 for 1.19.6,
+        // 5/5 200 for opencode/latest/2.5.1/cli through the same route64
+        // source). A persisted old override must not brick every attempt;
+        // clear it so the active_ua() default (OPENCODE_UA_2X) applies.
+        if active.ua.starts_with("opencode/1.") {
+            active.ua.clear();
+        }
+        // A persisted `opencode/latest/<ver>/cli` identity is now refused
+        // with 429 on full OMP bodies; keep the same version without the
+        // moving `latest` tag so a restart cannot reintroduce the wall.
+        if let Some(rest) = active.ua.strip_prefix("opencode/latest/") {
+            active.ua = format!("opencode/{rest}");
+        }
         if !active.kit_map.is_empty() && !valid_kit_map(&active.kit_map) {
             active.kit.clear();
             active.kit_map.clear();

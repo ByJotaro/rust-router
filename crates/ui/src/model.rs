@@ -311,6 +311,9 @@ pub struct RequestRow {
     pub attempts: i64,
     pub waited_ms: i64,
     pub retry_ms: i64,
+    /// Time to first useful token (reasoning/content/tool delta), milliseconds
+    /// from request start. 0 for older rows or turns that produced no token.
+    pub ttfb_ms: i64,
     pub combo_name: String,
     pub combo_step_id: String,
     pub combo_path: Vec<String>,

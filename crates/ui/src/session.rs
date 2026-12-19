@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -73,33 +73,103 @@ enum SseMsg {
     },
 }
 
+/// Callback invoked whenever the worker queues a message for the panel. The
+/// native shell installs `egui::Context::request_repaint` here so snapshots
+/// and SSE frames render without waiting for a mouse move.
+pub type Wake = Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[derive(Clone)]
+struct Emitter {
+    tx: Sender<LiveMsg>,
+    wake: Arc<Mutex<Option<Wake>>>,
+}
+
+impl Emitter {
+    fn send(&self, message: LiveMsg) -> bool {
+        let sent = self.tx.send(message).is_ok();
+        let wake = self.wake.lock().ok().and_then(|guard| guard.clone());
+        if let Some(wake) = wake {
+            wake();
+        }
+        sent
+    }
+}
+
 pub struct RemoteSession {
     cmd_tx: UnboundedSender<LiveCommand>,
     msg_rx: Receiver<LiveMsg>,
     base: String,
     token_configured: bool,
+    wake: Arc<Mutex<Option<Wake>>>,
+    finalized: Arc<AtomicBool>,
     _worker: Option<thread::JoinHandle<()>>,
 }
 
 impl RemoteSession {
     pub fn spawn(base: String, token: String, refresh_s: u64) -> Result<Self, String> {
+        Self::spawn_with_wake(base, token, refresh_s, None)
+    }
+
+    pub fn spawn_with_wake(
+        base: String,
+        token: String,
+        refresh_s: u64,
+        wake: Option<Wake>,
+    ) -> Result<Self, String> {
         let token_configured = !token.is_empty();
         let http = Arc::new(HttpApi::with_token(base.clone(), token));
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (msg_tx, msg_rx) = channel();
+        let wake_slot: Arc<Mutex<Option<Wake>>> = Arc::new(Mutex::new(wake));
+        let finalized = Arc::new(AtomicBool::new(false));
+        let emitter = Emitter {
+            tx: msg_tx,
+            wake: Arc::clone(&wake_slot),
+        };
         let worker_http = Arc::clone(&http);
         let headline = base.clone();
+        let worker_finalized = Arc::clone(&finalized);
+        let worker_wake = Arc::clone(&wake_slot);
         let worker = thread::Builder::new()
             .name("rr-ui-io".into())
-            .spawn(move || worker_main(worker_http, cmd_rx, msg_tx, refresh_s))
+            .spawn(move || {
+                worker_main(worker_http, cmd_rx, emitter, refresh_s);
+                worker_finalized.store(true, Ordering::SeqCst);
+                let wake = worker_wake.lock().ok().and_then(|guard| guard.clone());
+                if let Some(wake) = wake {
+                    wake();
+                }
+            })
             .map_err(|e| format!("spawn UI IO thread: {e} ({headline})"))?;
         Ok(Self {
             cmd_tx,
             msg_rx,
             base,
             token_configured,
+            wake: wake_slot,
+            finalized,
             _worker: Some(worker),
         })
+    }
+
+    /// Install the egui wake callback. Idempotent; the first install sticks
+    /// unless a later caller replaces it.
+    pub fn set_wake(&self, wake: Wake) {
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(wake);
+        }
+    }
+
+    pub fn has_wake(&self) -> bool {
+        self.wake
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// True once the background IO thread has ended.
+    pub fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::SeqCst)
     }
 
     pub fn mode(&self) -> ApiMode {
@@ -150,7 +220,7 @@ impl Drop for RemoteSession {
 fn worker_main(
     http: Arc<HttpApi>,
     cmd_rx: UnboundedReceiver<LiveCommand>,
-    msg_tx: Sender<LiveMsg>,
+    emitter: Emitter,
     refresh_s: u64,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -161,7 +231,7 @@ fn worker_main(
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            let _ = msg_tx.send(LiveMsg::Connection {
+            emitter.send(LiveMsg::Connection {
                 state: ConnectionState::Stopped,
                 attempt: 0,
                 retry_in_s: 0,
@@ -170,13 +240,13 @@ fn worker_main(
             return;
         }
     };
-    runtime.block_on(run(http, cmd_rx, msg_tx, refresh_s));
+    runtime.block_on(run(http, cmd_rx, emitter, refresh_s));
 }
 
 async fn run(
     http: Arc<HttpApi>,
     mut cmd_rx: UnboundedReceiver<LiveCommand>,
-    msg_tx: Sender<LiveMsg>,
+    emitter: Emitter,
     refresh_s: u64,
 ) {
     let (sse_tx, mut sse_rx) = unbounded_channel::<SseMsg>();
@@ -188,23 +258,23 @@ async fn run(
     let mut paused = false;
     let mut next = tokio::time::Instant::now();
 
-    spawn_snapshot(Arc::clone(&http), msg_tx.clone(), Arc::clone(&inflight));
+    spawn_snapshot(Arc::clone(&http), emitter.clone(), Arc::clone(&inflight));
     loop {
         let sleep = tokio::time::sleep_until(next);
         tokio::select! {
             _ = sleep, if !paused => {
                 next = tokio::time::Instant::now() + Duration::from_secs(interval_s);
-                spawn_snapshot(Arc::clone(&http), msg_tx.clone(), Arc::clone(&inflight));
+                spawn_snapshot(Arc::clone(&http), emitter.clone(), Arc::clone(&inflight));
             }
             command = cmd_rx.recv() => {
                 match command {
                     Some(LiveCommand::Refresh) => {
-                        spawn_snapshot(Arc::clone(&http), msg_tx.clone(), Arc::clone(&inflight));
+                        spawn_snapshot(Arc::clone(&http), emitter.clone(), Arc::clone(&inflight));
                     }
                     Some(LiveCommand::Action(action)) => {
                         spawn_action(
                             Arc::clone(&http),
-                            msg_tx.clone(),
+                            emitter.clone(),
                             Arc::clone(&refresh_notify),
                             action,
                         );
@@ -228,7 +298,7 @@ async fn run(
             _ = refresh_notify.notified() => {
                 spawn_snapshot(
                     Arc::clone(&http),
-                    msg_tx.clone(),
+                    emitter.clone(),
                     Arc::clone(&inflight),
                 );
             }
@@ -239,11 +309,11 @@ async fn run(
                         if matches!(event.event, UiEvent::Gap(_)) {
                             spawn_snapshot(
                                 Arc::clone(&http),
-                                msg_tx.clone(),
+                                emitter.clone(),
                                 Arc::clone(&inflight),
                             );
                         }
-                        let _ = msg_tx.send(LiveMsg::Event(event));
+                        let _ = emitter.send(LiveMsg::Event(event));
                     }
                     Some(SseMsg::Connection {
                         state,
@@ -251,7 +321,7 @@ async fn run(
                         retry_in_s,
                         detail,
                     }) => {
-                        let _ = msg_tx.send(LiveMsg::Connection {
+                        let _ = emitter.send(LiveMsg::Connection {
                             state,
                             attempt,
                             retry_in_s,
@@ -267,7 +337,7 @@ async fn run(
     sse_task.abort();
 }
 
-fn spawn_snapshot(http: Arc<HttpApi>, msg_tx: Sender<LiveMsg>, inflight: Arc<AtomicBool>) {
+fn spawn_snapshot(http: Arc<HttpApi>, emitter: Emitter, inflight: Arc<AtomicBool>) {
     if inflight.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -276,24 +346,19 @@ fn spawn_snapshot(http: Arc<HttpApi>, msg_tx: Sender<LiveMsg>, inflight: Arc<Ato
         inflight.store(false, Ordering::Release);
         match result {
             Ok(Ok(snapshot)) => {
-                let _ = msg_tx.send(LiveMsg::Snapshot(snapshot));
+                let _ = emitter.send(LiveMsg::Snapshot(snapshot));
             }
             Ok(Err(err)) => {
-                let _ = msg_tx.send(LiveMsg::SnapshotError(err.message));
+                let _ = emitter.send(LiveMsg::SnapshotError(err.message));
             }
             Err(err) => {
-                let _ = msg_tx.send(LiveMsg::SnapshotError(format!("snapshot task: {err}")));
+                let _ = emitter.send(LiveMsg::SnapshotError(format!("snapshot task: {err}")));
             }
         }
     });
 }
 
-fn spawn_action(
-    http: Arc<HttpApi>,
-    msg_tx: Sender<LiveMsg>,
-    refresh: Arc<Notify>,
-    action: UiAction,
-) {
+fn spawn_action(http: Arc<HttpApi>, emitter: Emitter, refresh: Arc<Notify>, action: UiAction) {
     tokio::spawn(async move {
         let request = action.clone();
         let result = tokio::task::spawn_blocking(move || http.action(&request)).await;
@@ -302,7 +367,7 @@ fn spawn_action(
             Err(err) => Err(ApiError::new(format!("action task: {err}"))),
         };
         let ok = result.as_ref().map(|value| value.ok).unwrap_or(false);
-        let _ = msg_tx.send(LiveMsg::ActionDone(action, result));
+        let _ = emitter.send(LiveMsg::ActionDone(action, result));
         if ok {
             refresh.notify_one();
         }

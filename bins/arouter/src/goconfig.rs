@@ -40,6 +40,14 @@ pub fn load(path: &std::path::Path) -> Result<Converted, String> {
     Ok(converted)
 }
 
+fn is_placeholder_pool_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("test-only")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+}
+
 pub fn convert(go: &ArouterConfig) -> Converted {
     let mut warnings = Vec::new();
     let listen = format!("{}:{}", go.server.host, go.server.port);
@@ -55,8 +63,20 @@ pub fn convert(go: &ArouterConfig) -> Converted {
             if pool_url.is_none() && !p.transport.api_url.trim().is_empty() {
                 pool_url = Some(p.transport.api_url.clone());
             }
-            if pool_token.is_none() && !p.transport.token.trim().is_empty() {
-                pool_token = Some(p.transport.token.clone());
+            // First non-empty token used to win, and the `opencode` stub
+            // comes before `opencode-temp` in the YAML map, so the
+            // placeholder token masked the real one on a direct start.
+            // Prefer a real token over a placeholder.
+            let token = p.transport.token.trim();
+            if !token.is_empty()
+                && (pool_token.is_none()
+                    || pool_token
+                        .as_deref()
+                        .map(is_placeholder_pool_token)
+                        .unwrap_or(false))
+                && !is_placeholder_pool_token(token)
+            {
+                pool_token = Some(token.to_string());
             }
             if pool_api.is_empty() {
                 pool_api = if p.transport.pool_api.trim().eq_ignore_ascii_case("v2") {
@@ -382,6 +402,37 @@ providers:
                 .map(String::as_str),
             Some("http://127.0.0.1:1080"),
             "the feed's proxy column binds the key by hash"
+        );
+    }
+
+    #[test]
+    fn placeholder_pool_token_does_not_mask_the_real_one() {
+        let yaml = r#"
+providers:
+  opencode:
+    type: openai-compatible
+    base_url: https://opencode.ai
+    api_keys: [public]
+    models: [deepseek-v4.1-flash-free]
+    transport:
+      mode: gate
+      api_url: http://127.0.0.1:18787
+      token: test-only-warp-token
+  opencode-temp:
+    type: openai-compatible
+    base_url: https://opencode.ai
+    api_keys: [public]
+    models: [deepseek-v4.1-flash-free]
+    transport:
+      mode: gate
+      api_url: http://127.0.0.1:18787
+      token: real-pool-token-0123456789
+"#;
+        let go = ArouterConfig::from_yaml(yaml).unwrap();
+        let out = convert(&go);
+        assert_eq!(
+            out.config.pool_token.as_deref(),
+            Some("real-pool-token-0123456789")
         );
     }
 

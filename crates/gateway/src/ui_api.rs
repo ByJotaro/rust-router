@@ -286,6 +286,7 @@ pub struct RequestRow {
     pub waited_ms: i64,
     pub attempts: i64,
     pub retry_ms: i64,
+    pub ttfb_ms: i64,
     pub prompt: u64,
     pub completion: u64,
     pub cache_read: u64,
@@ -2633,6 +2634,7 @@ impl Gateway {
             waited_ms: 0,
             attempts: 0,
             retry_ms: 0,
+            ttfb_ms: 0,
             prompt: usage.prompt_tokens.max(0) as u64,
             completion: usage.completion_tokens.max(0) as u64,
             cache_read: usage.cache_read.max(0) as u64,
@@ -2664,19 +2666,15 @@ impl Gateway {
         self.emit_status_if_changed();
     }
 
-    /// Refresh the cached pool snapshot and persist the lane rows. A failed
-    /// refresh keeps the last good snapshot and marks it stale.
+    /// Refresh the cached pool snapshot. A failed refresh keeps the last good
+    /// snapshot and marks it stale. `PoolState` is the panel's source of
+    /// truth; this runs every few seconds, so it must not touch SQLite.
     pub async fn refresh_pool_view(&self) {
         let Some(pool) = &self.pool else {
             return;
         };
         match pool.snapshot().await {
             Ok(out) => {
-                let lanes: Vec<rr_common::Lane> =
-                    out.view.lanes.iter().map(lane_view_to_common).collect();
-                if let Some(store) = &self.store {
-                    store.replace_lanes(&lanes, 0);
-                }
                 let mut state = lock(&self.pool_state);
                 state.view = out.view;
                 state.warning = out.warning;
@@ -4530,6 +4528,7 @@ fn request_row(row: rr_store::RequestRow) -> RequestRow {
         waited_ms: row.waited_ms,
         attempts: row.attempts,
         retry_ms: row.retry_ms,
+        ttfb_ms: row.ttfb_ms,
         prompt: row.prompt_tokens.max(0) as u64,
         completion: row.completion_tokens.max(0) as u64,
         cache_read: row.cache_read.max(0) as u64,

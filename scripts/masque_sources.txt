@@ -1,0 +1,41 @@
+# =============================================================================
+#  masque_sources.txt -- curated upstream-proxy subscription sources for the
+#  MASQUE fleet refresh builder (scripts/masque_fleet_refresh.py).
+#
+#  One URL per line. Blank lines and lines starting with '#' are ignored.
+#  Bodies may be plain lists, base64-encoded subscriptions, or Clash/YAML
+#  documents with a `proxies:` list; the builder auto-detects all three.
+#  Supported protocols after parsing: ss (aes-128-gcm, aes-256-gcm,
+#  chacha20-ietf-poly1305, aes-128-cfb, aes-256-cfb), trojan, vless
+#  (network tcp|ws, optional TLS, no flow/reality/grpc).
+# =============================================================================
+
+# --- 1) Repos this fleet was originally based on -----------------------------
+# patterniha/Free-Configs
+https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt
+# barry-far/V2ray-Config (mixed + per-protocol splits we can consume;
+# the vmess-only split is intentionally omitted because vmess is unsupported)
+https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt
+https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt
+https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt
+https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/ss.txt
+# ebrasha/free-v2ray-public-list
+https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/main/V2Ray-Config-By-EbraSha-All-Type.txt
+
+# --- 2) Established public aggregators (from the original subs list) ---------
+https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt
+https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
+https://raw.githubusercontent.com/Leon406/SubCrawler/main/sub/share/vless
+https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub
+https://raw.githubusercontent.com/freefq/free/master/v2
+https://raw.githubusercontent.com/ripaojiedian/freenode/main/sub
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/xray/mix
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt
+
+# --- 3) Additional well-known fresh public aggregators -----------------------
+https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Eternity.txt
+https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Sub.txt
+https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2
+https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt
+https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/splitted/mixed
+https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix_base64.txt

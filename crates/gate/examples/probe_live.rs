@@ -15,7 +15,7 @@ use rr_gate::{
 };
 use rr_net::Headers;
 
-const UA: &str = "opencode/latest/2.5.1/cli";
+const UA: &str = "opencode/2.5.1/cli";
 
 fn now_ms() -> i64 {
     SystemTime::now()

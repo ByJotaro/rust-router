@@ -5,7 +5,7 @@
 //! onto `WarpDriver`; it never spawns child processes and never edits the
 //! shared account directories (the driver only reads identities).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,6 +23,10 @@ pub struct WarpPoolDriver {
     /// manager, so without this the first free account is usually the old
     /// one and the same `/64` is handed straight back.
     last: Mutex<HashMap<usize, PathBuf>>,
+    /// Static fronts are external mihomo/proxy listeners, not in-process WARP
+    /// lanes. `inner.lane_alive(slot)` has no entry for them, so without this
+    /// set the health loop would mark every static lane Dead on its first tick.
+    static_slots: Mutex<HashSet<usize>>,
 }
 
 impl WarpPoolDriver {
@@ -85,6 +89,7 @@ impl WarpPoolDriver {
             inner,
             static_driver: StaticDriver::new(),
             last: Mutex::new(HashMap::new()),
+            static_slots: Mutex::new(HashSet::new()),
         })
     }
 
@@ -152,6 +157,10 @@ impl LaneDriver for WarpPoolDriver {
 
     fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
         if !lane.managed {
+            self.static_slots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(lane.slot);
             return self.static_driver.start(lane);
         }
         let socks = parse_addr(&lane.socks, "lane SOCKS")?;
@@ -219,6 +228,10 @@ impl LaneDriver for WarpPoolDriver {
 
     fn stop(&self, lane: &LaneRuntime) {
         if !lane.managed {
+            self.static_slots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&lane.slot);
             self.static_driver.stop(lane);
             return;
         }
@@ -244,6 +257,14 @@ impl LaneDriver for WarpPoolDriver {
     }
 
     fn lane_running(&self, slot: usize) -> bool {
+        if self
+            .static_slots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&slot)
+        {
+            return true;
+        }
         self.inner.lane_alive(slot)
     }
 }

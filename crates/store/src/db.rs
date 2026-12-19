@@ -62,6 +62,7 @@ pub struct NewRequest {
     pub waited_ms: i64,
     pub attempts: i64,
     pub retry_ms: i64,
+    pub ttfb_ms: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cache_read: i64,
@@ -98,6 +99,7 @@ pub struct RequestRow {
     pub waited_ms: i64,
     pub attempts: i64,
     pub retry_ms: i64,
+    pub ttfb_ms: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cache_read: i64,
@@ -373,6 +375,17 @@ impl Store {
         }
         self.conn.execute_batch(SCHEMA)?;
         self.conn.execute_batch(crate::schema::CONTROL_SCHEMA)?;
+        let has_ttfb: bool = self
+            .conn
+            .prepare("PRAGMA table_info(requests)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|name| name.ok())
+            .any(|name| name == "ttfb_ms");
+        if !has_ttfb {
+            self.conn.execute_batch(
+                "ALTER TABLE requests ADD COLUMN ttfb_ms INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -396,10 +409,10 @@ impl Store {
         tx.execute(
             r#"INSERT INTO requests(ts, rid, model, requested_model, provider, account,
                     connection_id, lane_id, group64, public_ip, status, http_status, error, proxy, method, path,
-                    duration_ms, waited_ms, attempts, retry_ms, prompt_tokens, completion_tokens,
+                    duration_ms, waited_ms, attempts, retry_ms, ttfb_ms, prompt_tokens, completion_tokens,
                     cache_read, cache_write, reasoning, compressed, cost_cents, combo_name,
                     combo_step_id, combo_path, external_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
             params![
                 ts,
                 r.rid,
@@ -421,6 +434,7 @@ impl Store {
                 r.waited_ms,
                 r.attempts,
                 r.retry_ms,
+                r.ttfb_ms,
                 r.prompt_tokens,
                 r.completion_tokens,
                 r.cache_read,
@@ -448,10 +462,10 @@ impl Store {
         let changed = self.conn.execute(
             r#"INSERT OR IGNORE INTO requests(ts, rid, model, requested_model, provider, account,
                     connection_id, lane_id, group64, public_ip, status, http_status, error, proxy, method, path,
-                    duration_ms, waited_ms, attempts, retry_ms, prompt_tokens, completion_tokens,
+                    duration_ms, waited_ms, attempts, retry_ms, ttfb_ms, prompt_tokens, completion_tokens,
                     cache_read, cache_write, reasoning, compressed, cost_cents, combo_name,
                     combo_step_id, combo_path, external_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
             params![
                 ts,
                 r.rid,
@@ -473,6 +487,7 @@ impl Store {
                 r.waited_ms,
                 r.attempts,
                 r.retry_ms,
+                r.ttfb_ms,
                 r.prompt_tokens,
                 r.completion_tokens,
                 r.cache_read,
@@ -1204,7 +1219,7 @@ const REQUEST_COLS: &str =
     "id, ts, rid, model, requested_model, provider, account, connection_id, lane_id,
     group64, public_ip, status, http_status, error, proxy, method, path, duration_ms, waited_ms,
     attempts, retry_ms, prompt_tokens, completion_tokens, cache_read, cache_write, reasoning,
-    compressed, cost_cents, combo_name, combo_step_id, combo_path, external_id";
+    compressed, cost_cents, combo_name, combo_step_id, combo_path, external_id, ttfb_ms";
 
 fn map_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     let combo: String = row.get(30)?;
@@ -1230,6 +1245,7 @@ fn map_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         waited_ms: row.get(18)?,
         attempts: row.get(19)?,
         retry_ms: row.get(20)?,
+        ttfb_ms: row.get(32)?,
         prompt_tokens: row.get(21)?,
         completion_tokens: row.get(22)?,
         cache_read: row.get(23)?,

@@ -34,6 +34,16 @@ struct Args {
     migrate_go_state: Option<PathBuf>,
     allow_live_ports: bool,
     dump_config: bool,
+    gui: bool,
+    stack_script: Option<String>,
+}
+
+struct GuiReady {
+    ui_url: String,
+    ui_token: String,
+    pool_url: String,
+    pool_token: String,
+    stack_script: Option<String>,
 }
 
 impl Default for Args {
@@ -56,6 +66,8 @@ impl Default for Args {
             migrate_go_state: None,
             allow_live_ports: false,
             dump_config: false,
+            gui: false,
+            stack_script: std::env::var("RR_STACK_SCRIPT").ok().filter(|s| !s.trim().is_empty()),
         }
     }
 }
@@ -81,6 +93,8 @@ fn parse_args() -> anyhow::Result<Args> {
             "--pool-api" => args.pool_api = Some(next_value(&mut it, "--pool-api")?),
             "--allow-live-ports" => args.allow_live_ports = true,
             "--dump-config" => args.dump_config = true,
+            "--gui" => args.gui = true,
+            "--stack-script" => args.stack_script = Some(next_value(&mut it, "--stack-script")?),
             "--migrate-go-state" => {
                 args.migrate_go_state =
                     Some(PathBuf::from(next_value(&mut it, "--migrate-go-state")?))
@@ -106,7 +120,7 @@ fn usage() -> &'static str {
      [--ui-listen 127.0.0.1:19002] [--no-ui] [--ui-token TOKEN] \
      [--ledger sqlite|jsonl|both|none] [--pool-url URL] [--pool-token TOKEN] \
      [--pool-api v1|v2] \
-     [--migrate-go-state /path/to/state.db] [--allow-live-ports] [--dump-config]"
+     [--migrate-go-state /path/to/state.db] [--allow-live-ports] [--dump-config] [--gui]"
 }
 
 fn print_usage() {
@@ -157,8 +171,7 @@ fn config_snapshot(cfg: &Config, warnings: &[String]) -> serde_json::Value {
     })
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -167,7 +180,74 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let mut args = parse_args()?;
+    let args = parse_args()?;
+    let use_gui = args.gui && args.migrate_go_state.is_none() && !args.dump_config;
+    if !use_gui {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("build async runtime")?;
+        return rt.block_on(run_backend(args, None, None));
+    }
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = std::thread::Builder::new()
+        .name("arouter-backend".to_owned())
+        .spawn(move || -> anyhow::Result<()> {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("build async runtime")?;
+            rt.block_on(run_backend(args, Some(ready_tx), Some(shutdown_rx)))
+        })
+        .context("spawn arouter backend thread")?;
+    let ready = match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(ready) => ready,
+        Err(err) => {
+            let _ = shutdown_tx.send(());
+            let backend = match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("backend thread panicked")),
+            };
+            return match backend {
+                Err(backend_err) => Err(backend_err.context("backend exited before the GUI was ready")),
+                Ok(()) => Err(anyhow::anyhow!("backend exited before the GUI was ready: {err}")),
+            };
+        }
+    };
+    let mut app = rr_ui::app::PanelApp::live(ready.ui_url, ready.ui_token);
+    if !ready.pool_url.trim().is_empty() {
+        app.attach_live_pool(ready.pool_url, ready.pool_token);
+    }
+    app.set_stack_script(ready.stack_script);
+    let renderer = std::env::var("RR_PANEL_RENDERER")
+        .ok()
+        .and_then(|value| rr_ui::app::RendererChoice::parse(&value))
+        .unwrap_or_default();
+    let gui_result = rr_ui::app::run_native_with(app, renderer);
+    if let Err(err) = gui_result {
+        // A renderer/window failure must not kill the router daemon: keep the
+        // backend alive headless and report the GUI error on stderr.
+        eprintln!("arouter: native panel failed ({err}); continuing headless");
+        let _keep_shutdown = shutdown_tx;
+        let backend_result = match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("backend thread panicked")),
+        };
+        return backend_result;
+    }
+    let _ = shutdown_tx.send(());
+    match handle.join() {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("backend thread panicked")),
+    }
+}
+
+async fn run_backend(
+    mut args: Args,
+    ready: Option<std::sync::mpsc::Sender<GuiReady>>,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<()> {
     if let Some(source) = args.migrate_go_state.take() {
         std::fs::create_dir_all(&args.data_root)
             .with_context(|| format!("create data root {}", args.data_root.display()))?;
@@ -366,6 +446,12 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| "127.0.0.1:19001".to_string());
     let ui_listen = cfg.ui_listen.clone();
+    if ready.is_some() && ui_listen.is_none() {
+        bail!("--gui requires the UI API listener (remove --no-ui or set ui_listen)");
+    }
+    let gui_pool_url = cfg.pool_url.clone().unwrap_or_default();
+    let gui_pool_token = cfg.pool_token.clone().unwrap_or_default();
+    let gui_stack_script = args.stack_script.clone();
     ensure_not_live_port(&listen, allow_live)?;
     if let Some(addr) = &ui_listen {
         ensure_not_live_port(addr, allow_live)?;
@@ -394,12 +480,17 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Bind the main gateway listener before announcing GUI readiness: a port
+    // conflict must fail startup instead of leaving an orphaned empty window.
+    let gateway_listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("bind gateway listener on {listen}"))?;
     if let Some(addr) = ui_listen {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .with_context(|| format!("bind ui listener on {addr}"))?;
         let bound = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
-        if let Some(token) = ui_token {
+        if let Some(token) = ui_token.as_deref() {
             println!("[arouter] UI API http://{bound} token={token}");
         } else {
             println!("[arouter] UI API http://{bound} (disabled: no token)");
@@ -410,14 +501,36 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!(error = %e, "ui api stopped");
             }
         });
+        if let Some(tx) = ready {
+            let _ = tx.send(GuiReady {
+                ui_url: format!("http://{bound}"),
+                ui_token: ui_token.clone().unwrap_or_default(),
+                pool_url: gui_pool_url,
+                pool_token: gui_pool_token,
+                stack_script: gui_stack_script,
+            });
+        }
     }
 
+    let has_shutdown = shutdown.is_some();
+    let shutdown_fut = async move {
+        match shutdown {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     let served = tokio::select! {
-        result = rr_gateway::server::serve(&listen, gateway) => {
+        result = rr_gateway::server::serve_listener(gateway_listener, gateway) => {
             result.with_context(|| format!("serve on {listen}"))
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = tokio::signal::ctrl_c(), if !has_shutdown => {
             tracing::info!("shutdown signal received; flushing the ledger");
+            Ok(())
+        }
+        _ = shutdown_fut => {
+            tracing::info!("embedded GUI closed; flushing the ledger");
             Ok(())
         }
     };

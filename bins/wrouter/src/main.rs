@@ -8,6 +8,9 @@
 mod accounts;
 mod config;
 mod control_store;
+mod hybrid_driver;
+mod masque_driver;
+mod route64_service;
 mod scanner;
 mod warp_driver;
 
@@ -30,9 +33,13 @@ use tracing_subscriber::EnvFilter;
 use crate::accounts::WarpAccountRegistry;
 use crate::config::{
     build_path_policy, build_pool_options, build_proxy, build_transport_paths, ensure_loopback,
-    ensure_test_port, listen_overlaps_lane, live_ports_opt_in, parse_listen, resolve_accounts_dir,
-    resolve_driver, resolve_proxy_token, resolve_token, DriverKind, FileConfig, ProxySettings,
+    ensure_test_port, listen_overlaps_lane, live_ports_opt_in, load_masque_fleet, masque_refresh_path,
+    parse_listen, resolve_accounts_dir, resolve_driver, resolve_proxy_token, resolve_token,
+    route64_config, DriverKind, FileConfig, ProxySettings,
 };
+use crate::hybrid_driver::HybridDriver;
+use crate::masque_driver::MasqueDriver;
+use crate::route64_service::Route64Service;
 use crate::scanner::{EndpointScanner, WarpEndpointProbe};
 use crate::warp_driver::WarpPoolDriver;
 
@@ -55,19 +62,91 @@ struct Cli {
     /// Print the normalized effective config and exit (parity judge).
     #[arg(long)]
     dump_config: bool,
+    /// Run the native warp panel inside this same process (one process for the
+    /// warp module: daemon + GUI + native MASQUE/WARP data plane).
+    #[arg(long)]
+    gui: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+struct WarpGuiReady {
+    api_url: String,
+    token: String,
+}
+
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,boringtun=error")),
         )
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
+    if !cli.gui || cli.dump_config {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("wrouter: runtime: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        return rt.block_on(run_backend(cli, None, None));
+    }
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = match std::thread::Builder::new()
+        .name("wrouter-backend".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("wrouter: runtime: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            rt.block_on(run_backend(cli, Some(ready_tx), Some(shutdown_rx)))
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("wrouter: spawn backend thread: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let ready = match ready_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(ready) => ready,
+        Err(err) => {
+            let _ = shutdown_tx.send(());
+            let code = handle.join().unwrap_or(ExitCode::from(1));
+            eprintln!("wrouter: backend did not become ready for the GUI: {err}");
+            return if code == ExitCode::SUCCESS { ExitCode::from(1) } else { code };
+        }
+    };
+    let app = rr_wui::WarpApp::new(ready.api_url, ready.token);
+    let gui_result = rr_wui::run_native(app, (1180.0, 780.0));
+    if let Err(err) = gui_result {
+        // A renderer/window failure must not kill the pool daemon: keep the
+        // backend alive headless and report the GUI error on stderr.
+        eprintln!("wrouter: embedded panel failed ({err}); continuing headless");
+        let _keep_shutdown = shutdown_tx;
+        return handle.join().unwrap_or(ExitCode::from(1));
+    }
+    let _ = shutdown_tx.send(());
+    handle.join().unwrap_or(ExitCode::from(1))
+}
+
+async fn run_backend(
+    cli: Cli,
+    ready: Option<std::sync::mpsc::Sender<WarpGuiReady>>,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> ExitCode {
     let (mut file_config, config_dir, warnings) = match &cli.config {
         Some(path) => match FileConfig::load_with_warnings(path) {
             Ok((config, warnings)) => (
@@ -326,12 +405,86 @@ async fn main() -> ExitCode {
                 transport_paths.clone(),
                 path_policy.clone(),
             ) {
-                Ok(driver) => Arc::new(driver),
+                Ok(warp) => {
+                    let (_seeds, lanes) = match load_masque_fleet(
+                        &file_config.pool,
+                        config_dir.as_deref(),
+                        file_config.allow_live_ports,
+                    ) {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            eprintln!("wrouter: masque fleet: {err}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    if lanes.is_empty() {
+                        Arc::new(HybridDriver::new(warp, None))
+                    } else {
+                        tracing::info!(
+                            lanes = lanes.len(),
+                            "native MASQUE driver: in-process fleet"
+                        );
+                        match MasqueDriver::new(
+                            lanes,
+                            file_config.pool.masque_mtu,
+                            64 * 1024,
+                            256,
+                            Duration::from_secs(12),
+                            Duration::from_secs(20),
+                            Duration::from_secs(15),
+                            file_config.pool.masque_require_ipv6,
+                            file_config.pool.masque_bind_attempts,
+                            Duration::from_millis(file_config.pool.masque_bind_retry_ms),
+                        ) {
+                            Ok(mut masque) => {
+                                if let Some(path) = masque_refresh_path(
+                                    &file_config.pool,
+                                    config_dir.as_deref(),
+                                ) {
+                                    masque.set_refresh_file(path);
+                                }
+                                masque.set_stats_path(cli.data_root.join("masque_profiles.json"));
+                                Arc::new(HybridDriver::new(warp, Some(masque)))
+                            }
+                            Err(err) => {
+                                eprintln!("wrouter: masque driver: {err}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     eprintln!("wrouter: warp driver: {err}");
                     return ExitCode::from(2);
                 }
             }
+        }
+    };
+
+    // The route64 WireGuard lane fronts the pool through a static lane
+    // (`pool.static`), so it must be listening before any lane is started or
+    // probed. An enabled route64 section fails startup closed; a disabled or
+    // missing section is a no-op.
+    let mut route64_service: Option<Route64Service> = match route64_config(&file_config.pool) {
+        Ok(Some((cfg, addresses))) => match Route64Service::start(&cfg, addresses).await {
+            Ok(service) => {
+                tracing::info!(
+                    socks = %service.socks_addr(),
+                    http = %service.http_addr(),
+                    endpoint = %cfg.endpoint,
+                    "route64 in-process WireGuard lane started"
+                );
+                Some(service)
+            }
+            Err(err) => {
+                eprintln!("wrouter: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("wrouter: {err}");
+            return ExitCode::from(2);
         }
     };
 
@@ -508,17 +661,17 @@ async fn main() -> ExitCode {
     let health_ms = file_config.pool.health_interval_ms.max(100);
     let health_manager = manager.clone();
     let health_ready = pool_ready.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(health_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
+    // health_tick performs blocking driver probes/restarts. Running it inside
+    // a Tokio worker stalled the API/proxy tasks for the whole probe wave.
+    let _ = std::thread::Builder::new()
+        .name("rr-pool-health".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(health_ms));
             if !health_ready.load(Ordering::Acquire) {
                 continue;
             }
             health_manager.health_tick();
-        }
-    });
+        });
     // Go samples pool transitions once a second, independently of the probe
     // cadence; the v2 event long-poll expects that resolution.
     let events_manager = manager.clone();
@@ -531,6 +684,7 @@ async fn main() -> ExitCode {
         }
     });
 
+    let gui_token = token.clone();
     let app = rr_pool::api::router_services(
         manager.clone(),
         token,
@@ -558,13 +712,25 @@ async fn main() -> ExitCode {
         token_source = %token_source,
         "wrouter listening"
     );
+    if let Some(tx) = ready {
+        let _ = tx.send(WarpGuiReady {
+            api_url: format!("http://{listen}"),
+            token: gui_token,
+        });
+    }
 
     if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
     {
         eprintln!("wrouter: serve: {err}");
+        if let Some(service) = route64_service.as_mut() {
+            service.stop();
+        }
         return ExitCode::from(1);
+    }
+    if let Some(service) = route64_service.as_mut() {
+        service.stop();
     }
     if let Err(err) = pool_mirror.sync_now() {
         tracing::warn!(error = %err, "final pool state mirror");
@@ -587,8 +753,15 @@ fn resolve_listen(cli: &Cli, config: &FileConfig) -> Result<String, String> {
     parse_listen("18787")
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+async fn shutdown_signal(shutdown: Option<tokio::sync::oneshot::Receiver<()>>) {
+    match shutdown {
+        Some(rx) => {
+            let _ = rx.await;
+        }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
 #[cfg(test)]

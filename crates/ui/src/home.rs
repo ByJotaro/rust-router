@@ -4,6 +4,7 @@
 //! on the same single-theme instrument surface.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Pos2, Rect,
@@ -16,6 +17,34 @@ use crate::app::headline;
 use crate::i18n::{tr, Lang};
 use crate::model::{compact_int, money, UsageDay, UsageModel};
 use crate::theme::{bold_sans, italic_font, semibold, Palette};
+
+/// Ambient visual animations (status pulses, radar sweeps) only need ~6 fps;
+/// the old 80/90 ms repaint loops burned CPU around the clock just to drive
+/// them. Every timed repaint now goes through these helpers.
+pub const AMBIENT_FRAME: Duration = Duration::from_millis(166);
+
+/// True while the native viewport is visible (not minimized or occluded).
+/// Headless contexts leave the viewport flags unset, so they count as visible.
+pub fn window_visible(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().visible() != Some(false))
+}
+
+/// True while the viewport is visible and focused. Ambient animations and live
+/// data fetches pause when the window sits in the background.
+pub fn window_active(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let vp = i.viewport();
+        vp.visible() != Some(false) && vp.focused != Some(false)
+    })
+}
+
+/// Request the next ambient animation frame at ~6 fps, but only while the
+/// window is focused: hidden or background panels never wake on a timer.
+pub fn request_ambient_repaint(ctx: &egui::Context) {
+    if window_active(ctx) {
+        ctx.request_repaint_after(AMBIENT_FRAME);
+    }
+}
 
 /// Everything the overview needs from the snapshot. Kept flat so the drawing
 /// code never borrows the app (and can be exercised without a window).
@@ -44,10 +73,8 @@ pub struct HomeView<'a> {
 /// Draw the whole home page. Returns true when the user asked to open the
 /// usage screen from the top-models section.
 pub fn draw(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) -> bool {
-    // The pulse and the ember line are time-based; 12.5 fps is enough for a
-    // 2.4 s halo and keeps the idle panel far below a browser compositor.
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(80));
+    // Entry/chart transitions run on egui's own animation clock (which stops
+    // once settled); ambient pulses ask for frames from `pulse_dot` only.
     headline(
         ui,
         p,
@@ -271,8 +298,8 @@ fn draw_live_pill(ui: &mut Ui, rect: Rect, p: &Palette, text: &str) {
 }
 
 /// Expanding halo used by the LIVE pills and the sidebar status dot. The Go
-/// shell pulses its status dots every 2.4 s; egui needs the repaint ourselves,
-/// so the home screen asks for ~25 fps while a pulse is visible.
+/// shell pulses its status dots every 2.4 s; this schedules the next pulse
+/// frame at ~6 fps and only while the panel window is active.
 pub(crate) fn pulse_dot(ui: &mut Ui, center: Pos2, color: Color32) {
     let time = ui.ctx().input(|i| i.time) as f32;
     let phase = (time / 2.4).fract();
@@ -282,6 +309,7 @@ pub(crate) fn pulse_dot(ui: &mut Ui, center: Pos2, color: Color32) {
         Stroke::new(1.0, color.gamma_multiply((1.0 - phase) * 0.35)),
     );
     ui.painter().circle_filled(center, 4.5, color);
+    request_ambient_repaint(ui.ctx());
 }
 
 fn kpis(ui: &mut Ui, p: &Palette, v: &HomeView<'_>) {

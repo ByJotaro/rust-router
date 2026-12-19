@@ -6,11 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use rr_pool::lane::LaneSeed;
-use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode};
+use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode, MAX_POOL_LANES};
 use rr_store::config::WrouterConfig;
+use rr_warp::fleet::{parse_mihomo_fleet, FleetLane};
 use rr_warp::path::{PathPolicy, TransportPath};
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -204,7 +206,227 @@ pub struct PoolConfig {
     pub replacement_slots: usize,
     /// Drain window before a replaced lane is retired.
     pub replacement_drain_s: u64,
+    /// Optional mihomo fleet YAML (`proxies` fN/wN + listeners). When set,
+    /// wrouter starts native in-process MASQUE lanes through the listed
+    /// Shadowsocks/Trojan/VLESS upstreams; no mihomo process is needed.
+    pub masque_file: String,
+    /// Limit the number of native MASQUE lanes started (0 = all supported).
+    pub masque_size: usize,
+    /// Local listener blocks for native MASQUE lanes. Kept separate from the
+    /// WARP `base_socks`/`base_http` blocks so both can share one process.
+    pub masque_base_socks: u16,
+    pub masque_base_http: u16,
+    pub masque_mtu: usize,
+    pub masque_require_ipv6: bool,
+    pub masque_bind_attempts: u32,
+    pub masque_bind_retry_ms: u64,
+    /// Optional in-process route64 WireGuard lane (replaces the separate
+    /// rotator + sing-box processes). Serves a stable local SOCKS/HTTP front
+    /// on `socks_listen`/`http_listen`; the pool reaches it through a
+    /// `pool.static` entry pointing at those ports.
+    pub route64: Option<Route64Cfg>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Route64Cfg {
+    pub enabled: bool,
+    pub socks_listen: String,
+    pub http_listen: String,
+    /// WireGuard peer `host:port` (e.g. `118.91.186.167:20173`).
+    pub endpoint: String,
+    pub private_key: String,
+    pub public_key: String,
+    /// Routed IPv6 prefix, e.g. `2a11:6c7:1105:da00::/56`. The low byte of
+    /// the 4th hextet varies 00..ff, giving 256 local /128 addresses.
+    pub prefix: String,
+    /// Interface suffix in the low 64 bits, e.g. `::2`.
+    pub suffix: String,
+    pub mtu: usize,
+    pub keepalive_s: Option<u16>,
+    pub max_connections: usize,
+}
+
+impl Default for Route64Cfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socks_listen: "127.0.0.1:12853".to_string(),
+            http_listen: "127.0.0.1:12854".to_string(),
+            endpoint: String::new(),
+            private_key: String::new(),
+            public_key: String::new(),
+            prefix: String::new(),
+            suffix: "::2".to_string(),
+            mtu: 1280,
+            keepalive_s: Some(25),
+            max_connections: 256,
+        }
+    }
+}
+
+impl Route64Cfg {
+    /// Expand `prefix` (/56) + `suffix` into the 256 local IPv6 addresses.
+    pub fn addresses(&self) -> Result<Vec<std::net::Ipv6Addr>, String> {
+        route64_addresses(&self.prefix, &self.suffix)
+    }
+}
+
+/// Parse `prefix` (a /56, with or without the `/56` suffix) and `suffix`
+/// (low 64 bits) into 256 local IPv6 addresses: the low byte of the 4th
+/// hextet walks 00..ff and the suffix fills hextets 5..8.
+pub fn route64_addresses(
+    prefix: &str,
+    suffix: &str,
+) -> Result<Vec<std::net::Ipv6Addr>, String> {
+    let prefix = prefix.trim();
+    let suffix = suffix.trim();
+    if prefix.is_empty() {
+        return Err("pool.route64.prefix is empty".to_string());
+    }
+    let addr_part = match prefix.split_once('/') {
+        Some((addr, bits)) => {
+            let bits = bits
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| format!("pool.route64.prefix {prefix:?}: invalid prefix length"))?;
+            if bits != 56 {
+                return Err(format!(
+                    "pool.route64.prefix {prefix:?}: expected a /56 prefix"
+                ));
+            }
+            addr
+        }
+        None => prefix,
+    };
+    let base: std::net::Ipv6Addr = addr_part
+        .parse()
+        .map_err(|err| format!("pool.route64.prefix {prefix:?}: {err}"))?;
+    let base_segments = base.segments();
+    if base_segments[4..].iter().any(|segment| *segment != 0) {
+        return Err(format!(
+            "pool.route64.prefix {prefix:?}: low 64 bits must be zero (suffix fills them)"
+        ));
+    }
+    if base_segments[3] & 0x00ff != 0 {
+        return Err(format!(
+            "pool.route64.prefix {prefix:?}: 4th hextet low byte must be 00 for the /56 range"
+        ));
+    }
+    if suffix.is_empty() {
+        return Err("pool.route64.suffix is empty".to_string());
+    }
+    let suffix_addr: std::net::Ipv6Addr = suffix
+        .parse()
+        .map_err(|err| format!("pool.route64.suffix {suffix:?}: {err}"))?;
+    let suffix_segments = suffix_addr.segments();
+    if suffix_segments[..4].iter().any(|segment| *segment != 0) {
+        return Err(format!(
+            "pool.route64.suffix {suffix:?}: only the low 64 bits may be set"
+        ));
+    }
+    let mut out = Vec::with_capacity(256);
+    for index in 0..=0xffu16 {
+        let segments = [
+            base_segments[0],
+            base_segments[1],
+            base_segments[2],
+            (base_segments[3] & 0xff00) | index,
+            suffix_segments[4],
+            suffix_segments[5],
+            suffix_segments[6],
+            suffix_segments[7],
+        ];
+        out.push(std::net::Ipv6Addr::from(segments));
+    }
+    Ok(out)
+}
+
+/// Validate and resolve `pool.route64` when enabled. Returns the parsed
+/// section plus the 256 local addresses; `None` when missing/disabled.
+pub fn route64_config(
+    pool: &PoolConfig,
+) -> Result<Option<(Route64Cfg, Vec<std::net::Ipv6Addr>)>, String> {
+    let Some(cfg) = &pool.route64 else {
+        return Ok(None);
+    };
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    if cfg.endpoint.trim().is_empty() {
+        return Err("pool.route64.endpoint is required when route64 is enabled".to_string());
+    }
+    validate_host_port(cfg.endpoint.trim(), "pool.route64.endpoint")?;
+    if cfg.private_key.trim().is_empty() {
+        return Err("pool.route64.private_key is required when route64 is enabled".to_string());
+    }
+    if cfg.public_key.trim().is_empty() {
+        return Err("pool.route64.public_key is required when route64 is enabled".to_string());
+    }
+    let socks = parse_route64_listen(&cfg.socks_listen, "pool.route64.socks_listen")?;
+    let http = parse_route64_listen(&cfg.http_listen, "pool.route64.http_listen")?;
+    if socks == http {
+        return Err(format!(
+            "pool.route64.socks_listen and http_listen are identical: {socks}"
+        ));
+    }
+    if cfg.mtu < 576 {
+        return Err(format!(
+            "pool.route64.mtu {} is too small (minimum 576)",
+            cfg.mtu
+        ));
+    }
+    if cfg.max_connections == 0 {
+        return Err("pool.route64.max_connections must be > 0".to_string());
+    }
+    let addresses = cfg.addresses()?;
+    Ok(Some((cfg.clone(), addresses)))
+}
+
+fn parse_route64_listen(value: &str, what: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = value
+        .trim()
+        .parse()
+        .map_err(|err| format!("{what} {value:?}: {err}"))?;
+    if addr.port() < 1024 {
+        return Err(format!(
+            "{what} {value:?}: port must be >= 1024"
+        ));
+    }
+    Ok(addr)
+}
+
+fn validate_host_port(value: &str, what: &str) -> Result<(), String> {
+    let host = if value.starts_with('[') {
+        match value.rsplit_once("]:") {
+            Some((host, port)) => {
+                if port.parse::<u16>().map_err(|_| format!("{what} {value:?}: bad port"))? == 0 {
+                    return Err(format!("{what} {value:?}: port must be > 0"));
+                }
+                format!("{}]", host.trim_start_matches('['))
+            }
+            None => return Err(format!("{what} {value:?}: missing :port")),
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.is_empty() {
+                    return Err(format!("{what} {value:?}: missing host"));
+                }
+                if port.parse::<u16>().map_err(|_| format!("{what} {value:?}: bad port"))? == 0 {
+                    return Err(format!("{what} {value:?}: port must be > 0"));
+                }
+                host.to_string()
+            }
+            None => return Err(format!("{what} {value:?}: missing :port")),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("{what} {value:?}: missing host"));
+    }
+    Ok(())
+}
+
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -252,6 +474,15 @@ impl Default for PoolConfig {
             child: None,
             replacement_slots: 8,
             replacement_drain_s: 120,
+            masque_file: String::new(),
+            masque_size: 0,
+            masque_base_socks: 0,
+            masque_base_http: 0,
+            masque_mtu: 1280,
+            masque_require_ipv6: true,
+            masque_bind_attempts: 10,
+            masque_bind_retry_ms: 200,
+            route64: None,
         }
     }
 }
@@ -701,6 +932,15 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
                 "child",
                 "replacement_slots",
                 "replacement_drain_s",
+                "masque_file",
+                "masque_size",
+                "masque_base_socks",
+                "masque_base_http",
+                "masque_mtu",
+                "masque_require_ipv6",
+                "masque_bind_attempts",
+                "masque_bind_retry_ms",
+                "route64",
                 "countries",
                 "socks5_proxy",
                 "socks5_proxies",
@@ -740,6 +980,11 @@ pub fn build_pool_options(
             );
         }
         validate_warp_lane_ports(pool, config.allow_live_ports)?;
+    }
+    let (extra_managed_seeds, _masque_lanes) =
+        load_masque_fleet(pool, config_dir, config.allow_live_ports)?;
+    if let Some((route64, _)) = route64_config(pool)? {
+        validate_route64_ports(pool, &route64, extra_managed_seeds.len())?;
     }
     if !matches!(
         pool.rotation.as_str(),
@@ -851,6 +1096,18 @@ pub fn build_pool_options(
         None
     };
 
+    let extra_template = if extra_managed_seeds.is_empty() {
+        None
+    } else {
+        Some((
+            size,
+            LaneTemplate {
+                id_prefix: "masque-".to_string(),
+                base_socks: pool.masque_base_socks,
+                base_http: pool.masque_base_http,
+            },
+        ))
+    };
     Ok(PoolOptions {
         enabled: pool.enabled,
         size,
@@ -861,6 +1118,8 @@ pub fn build_pool_options(
         cooldown_s: pool.cooldown_s,
         accounts: pool.accounts.clone(),
         seeds,
+        extra_managed_seeds,
+        extra_template,
         template,
         api_url: None,
         rotate_stagger_ms: pool.rotate_stagger_ms,
@@ -996,10 +1255,107 @@ fn strip_trailing_comment(line: &str) -> &str {
     line
 }
 
-fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
-    if pool.size == 0 || pool.size > 600 {
+/// Load the optional mihomo fleet and turn its supported MASQUE profiles
+/// into managed pool seeds with their own local port block. The returned
+/// lane list is used by the driver; parsing it twice is cheap and keeps the
+/// pool builder's signature unchanged.
+pub fn load_masque_fleet(
+    pool: &PoolConfig,
+    config_dir: Option<&Path>,
+    allow_live: bool,
+) -> Result<(Vec<LaneSeed>, Vec<FleetLane>), String> {
+    if pool.masque_file.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let path = resolve_path(pool.masque_file.trim(), config_dir);
+    let body = fs::read_to_string(&path)
+        .map_err(|err| format!("read masque_file {}: {err}", path.display()))?;
+    let parsed = parse_mihomo_fleet(&body)?;
+    for line in &parsed.skipped {
+        tracing::warn!(masque = %line, "skipping unsupported fleet profile");
+    }
+    if parsed.lanes.is_empty() {
         return Err(format!(
-            "driver=warp pool.size must be 1..=600 (got {})",
+            "masque_file {} has no supported MASQUE profiles",
+            path.display()
+        ));
+    }
+    // `masque_size` is the number of ACTIVE lanes; the driver keeps every
+    // supported profile as a spare so a redraw with live leases can bind a
+    // fresh identity instead of reusing the burned one.
+    let count = if pool.masque_size > 0 {
+        pool.masque_size.min(parsed.lanes.len())
+    } else {
+        parsed.lanes.len()
+    };
+    if count == 0 {
+        return Err("pool.masque_size resolved to zero active lanes".to_string());
+    }
+    if count > MAX_POOL_LANES {
+        return Err(format!(
+            "masque fleet has {count} lanes (max {MAX_POOL_LANES})"
+        ));
+    }
+    if pool.masque_base_socks < 1024 || pool.masque_base_http < 1024 {
+        return Err("pool.masque_base_socks/base_http must be >= 1024".to_string());
+    }
+    let span = count as u16;
+    let socks_end = pool
+        .masque_base_socks
+        .checked_add(span - 1)
+        .ok_or_else(|| "pool.masque_base_socks + size overflows".to_string())?;
+    let http_end = pool
+        .masque_base_http
+        .checked_add(span - 1)
+        .ok_or_else(|| "pool.masque_base_http + size overflows".to_string())?;
+    if ranges_overlap(
+        pool.masque_base_socks,
+        socks_end,
+        pool.masque_base_http,
+        http_end,
+    ) {
+        return Err(format!(
+            "masque SOCKS {}-{} overlaps HTTP {}-{}",
+            pool.masque_base_socks, socks_end, pool.masque_base_http, http_end
+        ));
+    }
+    if !allow_live && (pool.masque_base_socks < 28000 || socks_end > 28099) {
+        return Err(format!(
+            "pool.masque_base_socks range {}-{} must stay inside the test lane block 28000-28099 (or pass --allow-live-ports)",
+            pool.masque_base_socks, socks_end
+        ));
+    }
+    if !allow_live && (pool.masque_base_http < 28000 || http_end > 28099) {
+        return Err(format!(
+            "pool.masque_base_http range {}-{} must stay inside the test lane block 28000-28099 (or pass --allow-live-ports)",
+            pool.masque_base_http, http_end
+        ));
+    }
+    // The WARP block and the MASQUE block share the test lane range; they
+    // must not overlap or both drivers will bind the same port.
+    let warp_size = pool.size.max(1) as u16;
+    let warp_socks_end = pool.base_socks.saturating_add(warp_size - 1);
+    let warp_http_end = pool.base_http.saturating_add(warp_size - 1);
+    if ranges_overlap(pool.base_socks, warp_socks_end, pool.masque_base_socks, socks_end)
+        || ranges_overlap(pool.base_http, warp_http_end, pool.masque_base_http, http_end)
+    {
+        return Err("MASQUE listener block overlaps the WARP lane block".to_string());
+    }
+    let mut seeds = Vec::with_capacity(count);
+    for idx in 0..count {
+        seeds.push(LaneSeed::managed(
+            format!("masque-{idx}"),
+            format!("127.0.0.1:{}", pool.masque_base_socks as u32 + idx as u32),
+            format!("127.0.0.1:{}", pool.masque_base_http as u32 + idx as u32),
+        ));
+    }
+    Ok((seeds, parsed.lanes))
+}
+
+fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
+    if pool.size == 0 || pool.size > MAX_POOL_LANES {
+        return Err(format!(
+            "driver=warp pool.size must be 1..={MAX_POOL_LANES} (got {})",
             pool.size
         ));
     }
@@ -1040,6 +1396,65 @@ fn ranges_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> bool {
     a0 <= b1 && b0 <= a1
 }
 
+fn validate_route64_ports(
+    pool: &PoolConfig,
+    route64: &Route64Cfg,
+    masque_count: usize,
+) -> Result<(), String> {
+    let socks: SocketAddr = route64
+        .socks_listen
+        .trim()
+        .parse()
+        .map_err(|err| format!("pool.route64.socks_listen: {err}"))?;
+    let http: SocketAddr = route64
+        .http_listen
+        .trim()
+        .parse()
+        .map_err(|err| format!("pool.route64.http_listen: {err}"))?;
+    if socks.port() == http.port() {
+        return Err(format!(
+            "pool.route64.socks_listen and http_listen share port {}",
+            socks.port()
+        ));
+    }
+    let size = pool.size.max(1) as u16;
+    let mut blocks: Vec<(&str, u16, u16)> = vec![
+        (
+            "WARP SOCKS",
+            pool.base_socks,
+            pool.base_socks.saturating_add(size.saturating_sub(1)),
+        ),
+        (
+            "WARP HTTP",
+            pool.base_http,
+            pool.base_http.saturating_add(size.saturating_sub(1)),
+        ),
+    ];
+    if masque_count > 0 {
+        let span = (masque_count as u16).saturating_sub(1);
+        blocks.push((
+            "MASQUE SOCKS",
+            pool.masque_base_socks,
+            pool.masque_base_socks.saturating_add(span),
+        ));
+        blocks.push((
+            "MASQUE HTTP",
+            pool.masque_base_http,
+            pool.masque_base_http.saturating_add(span),
+        ));
+    }
+    for (label, port) in [("ROUTE64 SOCKS", socks.port()), ("ROUTE64 HTTP", http.port())] {
+        for (name, base, end) in &blocks {
+            if *base <= port && port <= *end {
+                return Err(format!(
+                    "{label} port {port} overlaps the {name} lane block {base}-{end}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), String> {
     if resolve_driver(config)? == DriverKind::Mock {
         return Ok(());
@@ -1049,12 +1464,33 @@ pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), Str
         .map_err(|err| format!("invalid listen address {listen:?}: {err}"))?
         .port();
     let size = config.pool.size.max(1) as u32;
-    for (name, base) in [
-        ("SOCKS", config.pool.base_socks),
-        ("HTTP", config.pool.base_http),
-    ] {
-        let base = base as u32;
-        let end = base.saturating_add(size - 1);
+    let mut blocks = vec![
+        ("SOCKS", config.pool.base_socks as u32, size),
+        ("HTTP", config.pool.base_http as u32, size),
+    ];
+    if !config.pool.masque_file.trim().is_empty() {
+        let msize = config.pool.masque_size.max(1) as u32;
+        blocks.push(("MASQUE SOCKS", config.pool.masque_base_socks as u32, msize));
+        blocks.push(("MASQUE HTTP", config.pool.masque_base_http as u32, msize));
+    }
+    if let Some(route64) = &config.pool.route64 {
+        if route64.enabled {
+            for (name, addr) in [
+                ("ROUTE64 SOCKS", route64.socks_listen.trim()),
+                ("ROUTE64 HTTP", route64.http_listen.trim()),
+            ] {
+                if let Ok(addr) = addr.parse::<std::net::SocketAddr>() {
+                    if addr.port() == port {
+                        return Err(format!(
+                            "listener {listen} collides with the {name} listener {addr}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (name, base, size) in blocks {
+        let end = base.saturating_add(size.saturating_sub(1));
         if (base..=end).contains(&(port as u32)) {
             return Err(format!(
                 "listener {listen} collides with the {name} lane block {base}-{end}"
@@ -1062,6 +1498,17 @@ pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Candidate file written by the active MASQUE parser. It sits next to the
+/// main fleet YAML (`mihomo-masque-fleet.yaml` -> `.candidates.yaml`) and is
+/// hot-loaded as spare profiles; the live file is never rewritten by refresh.
+pub fn masque_refresh_path(pool: &PoolConfig, config_dir: Option<&Path>) -> Option<PathBuf> {
+    if pool.masque_file.trim().is_empty() {
+        return None;
+    }
+    let path = resolve_path(pool.masque_file.trim(), config_dir);
+    Some(path.with_extension("candidates.yaml"))
 }
 
 fn resolve_path(value: &str, config_dir: Option<&Path>) -> PathBuf {
@@ -1657,5 +2104,112 @@ server:
         assert_eq!(parse_listen("18787").unwrap(), "127.0.0.1:18787");
         assert_eq!(parse_listen("127.0.0.1:19000").unwrap(), "127.0.0.1:19000");
         assert!(parse_listen("nope").is_err());
+    }
+
+    #[test]
+    fn route64_addresses_walk_the_56_low_byte_and_keep_suffix() {
+        let addrs = route64_addresses("2a11:6c7:1105:da00::/56", "::2").unwrap();
+        assert_eq!(addrs.len(), 256);
+        assert_eq!(addrs[0].to_string(), "2a11:6c7:1105:da00::2");
+        assert_eq!(addrs[1].to_string(), "2a11:6c7:1105:da01::2");
+        assert_eq!(addrs[0x10].to_string(), "2a11:6c7:1105:da10::2");
+        assert_eq!(addrs[255].to_string(), "2a11:6c7:1105:daff::2");
+        // Prefix without the slash form works too.
+        assert_eq!(
+            route64_addresses("2a11:6c7:1105:da00::", "::2").unwrap(),
+            addrs
+        );
+        // Suffix may set any low-64-bit hextets.
+        let alt = route64_addresses("2a11:6c7:1105:da00::/56", "0:0:0:0:1:2:3:4").unwrap();
+        assert_eq!(alt[0].to_string(), "2a11:6c7:1105:da00:1:2:3:4");
+    }
+
+    #[test]
+    fn route64_addresses_reject_bad_prefix_and_suffix() {
+        assert!(route64_addresses("", "::2").is_err());
+        assert!(route64_addresses("2a11:6c7:1105:da00::/48", "::2").is_err());
+        assert!(route64_addresses("2a11:6c7:1105:da01::/56", "::2").is_err());
+        assert!(route64_addresses("2a11:6c7:1105:da00::1/56", "::2").is_err());
+        assert!(route64_addresses("2a11:6c7:1105:da00::/56", "2001:db8::2").is_err());
+        assert!(route64_addresses("2a11:6c7:1105:da00::/56", "nope").is_err());
+    }
+
+    #[test]
+    fn route64_config_section_parses_defaults_and_validates() {
+        let dir = scratch("route64");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: warp
+proxy:
+  enabled: false
+pool:
+  mode: warp
+  size: 2
+  base_socks: 28010
+  base_http: 28060
+  static:
+    - "r64|127.0.0.1:12853|127.0.0.1:12854|DE"
+  route64:
+    enabled: true
+    endpoint: "118.91.186.167:20173"
+    private_key: "priv"
+    public_key: "pub"
+    prefix: "2a11:6c7:1105:da00::/56"
+"#,
+        )
+        .unwrap();
+        let (mut config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        let route64 = config.pool.route64.as_ref().expect("route64 section");
+        assert!(route64.enabled);
+        assert_eq!(route64.socks_listen, "127.0.0.1:12853");
+        assert_eq!(route64.http_listen, "127.0.0.1:12854");
+        assert_eq!(route64.suffix, "::2");
+        assert_eq!(route64.mtu, 1280);
+        assert_eq!(route64.keepalive_s, Some(25));
+        assert_eq!(route64.max_connections, 256);
+        assert!(
+            !warnings.iter().any(|w| w.contains("route64")),
+            "{warnings:?}"
+        );
+        let (_cfg, addrs) = route64_config(&config.pool).unwrap().unwrap();
+        assert_eq!(addrs.len(), 256);
+        assert_eq!(addrs[0].to_string(), "2a11:6c7:1105:da00::2");
+        // Static lane pointing at the route64 fronts stays a normal static
+        // seed; no managed route64 lane is fabricated.
+        config.allow_live_ports = true;
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        assert!(!options
+            .extra_managed_seeds
+            .iter()
+            .any(|seed| seed.id.starts_with("route64-")));
+
+        // Missing key/endpoint and colliding listeners are rejected.
+        let mut bad = config.clone();
+        bad.pool.route64.as_mut().unwrap().endpoint.clear();
+        assert!(route64_config(&bad.pool).is_err());
+        let mut bad = config.clone();
+        bad.pool.route64.as_mut().unwrap().socks_listen = "127.0.0.1:28010".into();
+        assert!(build_pool_options(&bad, Some(&dir)).is_err());
+        let mut bad = config.clone();
+        bad.pool.route64.as_mut().unwrap().mtu = 100;
+        assert!(route64_config(&bad.pool).is_err());
+        let mut bad = config.clone();
+        bad.pool.route64.as_mut().unwrap().http_listen = bad
+            .pool
+            .route64
+            .as_ref()
+            .unwrap()
+            .socks_listen
+            .clone();
+        assert!(route64_config(&bad.pool).is_err());
+        // Disabled section is ignored, even if incomplete.
+        let mut off = config.clone();
+        let cfg = off.pool.route64.as_mut().unwrap();
+        cfg.enabled = false;
+        cfg.prefix.clear();
+        assert!(route64_config(&off.pool).unwrap().is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }

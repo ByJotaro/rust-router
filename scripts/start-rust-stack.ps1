@@ -21,10 +21,16 @@ $ErrorActionPreference = 'Stop'
 # stack runs one real request per attempt (hedge is opt-in only from a clean
 # shell), so scrub ambient hedge switches before starting any daemon.
 foreach ($name in @(
-    'AI_ROUTER_CLI_HEDGE', 'AROUTER_CLI_HEDGE',
-    'AI_ROUTER_CLI_HEDGE_FORCE', 'AROUTER_CLI_HEDGE_FORCE'
+'AI_ROUTER_CLI_HEDGE', 'AROUTER_CLI_HEDGE',
+'AI_ROUTER_CLI_HEDGE_FORCE', 'AROUTER_CLI_HEDGE_FORCE',
+# Panel test hooks inherited from an OMP/QA shell: RR_PANEL_SHOT makes the
+# live panel save one frame and quit, RR_PANEL_OFFSCREEN hides it, and
+# RR_PANEL_EXIT_AFTER_MS closes it after a few seconds. The live stack must
+# keep both embedded GUIs and the tray icon, so scrub them before spawning.
+'RR_PANEL_SHOT', 'RR_PANEL_SHOT_FRAME', 'RR_PANEL_EXIT_AFTER_MS',
+'RR_PANEL_OFFSCREEN', 'RR_PANEL_NO_TRAY'
 )) {
-    Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
+Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
 }
  if ($Restart -and -not $PreflightOnly) {
      & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')

@@ -91,6 +91,15 @@ pub trait LaneDriver: Send + Sync {
     fn lane_running(&self, _slot: usize) -> bool {
         true
     }
+
+    /// The shaped gate answered 429 for this lane. Identity-owning drivers
+    /// use this to score the bound profile/egress and prefer a fresher one
+    /// on the next redraw. Default is a no-op for drivers without profiles.
+    fn note_gate_refused(&self, _lane: &LaneRuntime) {}
+
+    /// The shaped gate admitted this lane (200). Drivers may clear failure
+    /// streaks here; default is a no-op.
+    fn note_gate_ok(&self, _lane: &LaneRuntime) {}
 }
 
 /// Synthetic driver. Every `start` mints a fresh, unique /64 (so rotate and

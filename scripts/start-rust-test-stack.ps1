@@ -100,7 +100,9 @@ $started = @()
 if (Test-Http 'http://127.0.0.1:18887/api/v1/pool' 'test-only-warp-token') {
     Write-Host 'wrouter already healthy on 18887 - reusing it'
 } else {
-    $wparent = Start-Hidden $wrouter @('--config', $warpConfig, '--data-root', (Join-Path $run 'warp-data'), '--listen', '127.0.0.1:18887') (Join-Path $run 'wrouter.out.log') (Join-Path $run 'wrouter.err.log')
+    $wrouterArgs = @('--config', $warpConfig, '--data-root', (Join-Path $run 'warp-data'), '--listen', '127.0.0.1:18887')
+    if (-not $NoPanel) { $wrouterArgs += '--gui' }
+    $wparent = Start-Hidden $wrouter $wrouterArgs (Join-Path $run 'wrouter.out.log') (Join-Path $run 'wrouter.err.log')
     $started += [pscustomobject]@{ name = 'wrouter'; pid = $wparent.Id }
 
     $wport = $false
@@ -115,7 +117,9 @@ if (-not $WarpOnly) {
     if (Test-Http 'http://127.0.0.1:18901/v1/models' 'test-only-ui-token') {
         Write-Host 'arouter already healthy on 18901 - reusing it'
     } else {
-        $aparent = Start-Hidden $arouter @('--config', $AiConfig, '--listen', '127.0.0.1:18901', '--ui-listen', '127.0.0.1:18902', '--data-root', (Join-Path $run 'ar-data'), '--pool-url', 'http://127.0.0.1:18887', '--pool-token', 'test-only-warp-token', '--admin-token', 'test-only-ui-token', '--no-mock') (Join-Path $run 'arouter.out.log') (Join-Path $run 'arouter.err.log')
+        $arouterArgs = @('--config', $AiConfig, '--listen', '127.0.0.1:18901', '--ui-listen', '127.0.0.1:18902', '--data-root', (Join-Path $run 'ar-data'), '--pool-url', 'http://127.0.0.1:18887', '--pool-token', 'test-only-warp-token', '--admin-token', 'test-only-ui-token', '--no-mock')
+        if (-not $NoPanel) { $arouterArgs += '--gui' }
+        $aparent = Start-Hidden $arouter $arouterArgs (Join-Path $run 'arouter.out.log') (Join-Path $run 'arouter.err.log')
         $started += [pscustomobject]@{ name = 'arouter'; pid = $aparent.Id }
 
         $aport = $false
@@ -126,19 +130,10 @@ if (-not $WarpOnly) {
         if (-not $aport) { throw 'arouter did not answer on 18901; see .run\test\arouter.err.log' }
     }
 
-    if (-not $NoPanel) {
-        if ((Test-Path -LiteralPath $panel) -and -not (Test-OwnPanel 'panel.exe')) {
-            $p = Start-Process -FilePath $panel -ArgumentList @('--api','http://127.0.0.1:18902','--token','test-only-ui-token','--pool-api','http://127.0.0.1:18887','--pool-token','test-only-warp-token') -WindowStyle Minimized -RedirectStandardOutput (Join-Path $run 'panel.out.log') -RedirectStandardError (Join-Path $run 'panel.err.log') -PassThru
-            $started += [pscustomobject]@{ name = 'panel'; pid = $p.Id }
-        }
-        if ((Test-Path -LiteralPath $wpanel) -and -not (Test-OwnPanel 'wpanel.exe')) {
-            $p = Start-Process -FilePath $wpanel -ArgumentList @('--api','http://127.0.0.1:18887','--token','test-only-warp-token') -WindowStyle Minimized -RedirectStandardOutput (Join-Path $run 'wpanel.out.log') -RedirectStandardError (Join-Path $run 'wpanel.err.log') -PassThru
-            $started += [pscustomobject]@{ name = 'wpanel'; pid = $p.Id }
-        }
-    }
+    # GUI is embedded in arouter/wrouter (--gui); no separate panel processes.
 }
 
 $started | ConvertTo-Json | Set-Content -LiteralPath $pidFile -Encoding UTF8
 Write-Host ('Rust test stack: wrouter 18887, arouter 18901/18902, lanes 28000-{0}' -f (28000 + $Lanes - 1))
-Write-Host 'Panels: AI panel + warp panel (tray icons; minimized)'
+Write-Host 'GUI: embedded in arouter/wrouter (tray icon; one process per module)'
 Write-Host ('Logs: {0}' -f $run)

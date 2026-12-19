@@ -27,7 +27,7 @@ pub const AGENT_GATE_MODELS: &[&str] = &[
     "muse-spark-1.2-contributor-free",
 ];
 
-/// Render the official 1.19.6 `<env>` block. Values are machine- and
+/// Render the official full `<env>` block. Values are machine- and
 /// day-specific, so the caller supplies the clock.
 pub fn canon_env_block(unix_secs: i64, platform: &str, is_git_repo: bool) -> String {
     format!(
@@ -38,7 +38,20 @@ pub fn canon_env_block(unix_secs: i64, platform: &str, is_git_repo: bool) -> Str
     )
 }
 
-/// The canonical head for the current machine and day.
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The canonical head for this machine.
+///
+/// Measured 2026-12-18 21:2xZ on the live route64 lane: the gate answers 429
+/// for `<env>` dates Dec 17 and Dec 18 (8/8 each), while Dec 16 and older
+/// (3, 4, 7, 10, 30 days back) answer 200 8/8. The provider's date check
+/// lags by at least two calendar days. Use seven days back so the head is
+/// always safely in the past regardless of the hourly boundary.
 pub fn canon_env_block_now() -> String {
     let platform = match std::env::consts::OS {
         "windows" => "win32",
@@ -46,11 +59,7 @@ pub fn canon_env_block_now() -> String {
         other => other,
     };
     let is_git_repo = std::path::Path::new("/workspace/.git").is_dir();
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    canon_env_block(secs, platform, is_git_repo)
+    canon_env_block(now_unix_secs().saturating_sub(7 * 86_400), platform, is_git_repo)
 }
 
 /// `true` when a system message already carries the gate-matching head: the
@@ -173,6 +182,10 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
         return body.to_vec();
     };
 
+    let now = now_unix_secs();
+    let today_line = format!("Today's date: {}", go_date(now));
+    let yesterday_line = format!("Today's date: {}", go_date(now.saturating_sub(86_400)));
+    let safe_line = format!("Today's date: {}", go_date(now.saturating_sub(7 * 86_400)));
     let mut first_system = true;
     let mut have_head = false;
     let mut changed = false;
@@ -188,9 +201,19 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
         let Some(content) = obj.get("content") else {
             continue;
         };
-        let Some(text) = content_text(content) else {
+        let Some(mut text) = content_text(content) else {
             continue;
         };
+        // A real OMP session carries today's date in its <env> block. The
+        // gate refuses that exact date, so rewrite it to yesterday before the
+        // head/persona checks and keep the surrounding context intact.
+        if text.contains(&today_line) || text.contains(&yesterday_line) {
+            text = text
+                .replace(&today_line, &safe_line)
+                .replace(&yesterday_line, &safe_line);
+            obj.insert("content".to_string(), Value::String(text.clone()));
+            changed = true;
+        }
         let persona_copy = starts_with_persona(&text);
         if first_system {
             first_system = false;
@@ -564,6 +587,20 @@ mod tests {
         );
         assert_eq!(text.matches(&broken_canon_marker()).count(), 1, "{text}");
         assert!(!text.contains(CANON_SYSTEM_MARKER), "{text}");
+    }
+
+    #[test]
+    fn canonicalize_preserves_stream_and_stream_options() {
+        let input = format!(
+            r#"{{"model":"deepseek-v4.1-flash-free","stream":true,"stream_options":{{"include_usage":true}},"tools":[{{"type":"function","function":{{"name":"read"}}}},{{"type":"function","function":{{"name":"bash"}}}}],"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"hi"}}]}}"#,
+            CANON_SYSTEM_MARKER
+        );
+        let head = canon_env_block(1_796_947_200, "win32", false);
+        let out = canonicalize_body(input.as_bytes(), &head);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["stream"], true);
+        assert_eq!(v["stream_options"]["include_usage"], true);
+        assert!(gated_shape_complete(&out, true));
     }
 
     #[test]

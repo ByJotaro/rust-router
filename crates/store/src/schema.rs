@@ -5,7 +5,7 @@
 //! are RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`); money is integer USD cents; token
 //! counts are raw integers.
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Control-plane tables. Applied by both [`crate::Store::open`] and
 /// [`crate::SqliteControlStore::open`] so a control-only process can create
@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS requests (
     waited_ms         INTEGER NOT NULL DEFAULT 0,
     attempts          INTEGER NOT NULL DEFAULT 0,
     retry_ms          INTEGER NOT NULL DEFAULT 0,
+    ttfb_ms           INTEGER NOT NULL DEFAULT 0,
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read        INTEGER NOT NULL DEFAULT 0,

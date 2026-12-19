@@ -1919,6 +1919,7 @@ fn build_requests() -> Vec<RequestRow> {
             attempts: if i % 5 == 0 { 2 } else { 1 },
             waited_ms: if i % 5 == 0 { 120 } else { 0 },
             retry_ms: if i % 5 == 0 { 400 } else { 0 },
+            ttfb_ms: 140 + (i as i64) * 25,
             combo_name: if i % 6 == 0 {
                 "fallback".to_owned()
             } else {

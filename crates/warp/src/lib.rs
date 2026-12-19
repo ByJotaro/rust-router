@@ -28,13 +28,18 @@
 pub mod account;
 mod driver;
 pub mod error;
+pub mod fleet;
 pub mod lane;
+pub mod masque;
+pub mod masque_lane;
 mod netstack;
 pub mod path;
 mod proxy;
+pub mod route64;
 mod socks5udp;
 mod ssudp;
 pub mod transport;
+pub mod upstream;
 
 pub use account::{list_accounts, register, register_sync, AccountInfo, Identity};
 pub use driver::{loopback, DriverLaneStatus, WarpDriver, WarpDriverConfig};

@@ -9,10 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use rr_ui::app::{plan_renderer, prepare_renderer, print_renderer_plan, RendererChoice};
 use rr_ui::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin,
     RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
+use rr_ui::home::{window_active, window_visible, AMBIENT_FRAME};
 use rr_ui::model::{PoolAccount, PoolBackend, PoolEndpoint, PoolSnapshot};
 use rr_ui::pool_api::{PoolAction, PoolConnectionState, PoolMsg, PoolSession};
 use rr_ui::theme::{self, Palette, PALETTE};
@@ -22,6 +24,10 @@ pub mod tray;
 
 const SIDEBAR: f32 = 192.0;
 const CORNER: u8 = 7;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const RESPONSE_POLL: Duration = Duration::from_millis(250);
+const BACKGROUND_POLL: Duration = Duration::from_millis(500);
+const NOTICE_TTL: Duration = Duration::from_secs(12);
 
 /// Cold graphite + steel accent: the same instrument family as the gateway
 /// panel, but not its red clone. Red is reserved for failures here.
@@ -142,6 +148,8 @@ impl WarpApp {
         } else {
             PoolSession::spawn(base.clone(), token).ok()
         };
+        // `PoolSession::spawn` queues the first refresh; wait for its reply.
+        let initial_await = session.is_some();
         let snap = if demo { Some(demo_snapshot()) } else { None };
         let mut app = Self {
             session,
@@ -161,7 +169,7 @@ impl WarpApp {
             journal_errors_only: false,
             endpoint: base,
             token_configured,
-            awaiting: false,
+            awaiting: initial_await,
             last_refresh: Instant::now(),
             busy: false,
             notice: None,
@@ -187,6 +195,12 @@ impl WarpApp {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            return;
+        }
+        // Standalone `wpanel` hosts create the tray before a frame exists;
+        // keep the shared wake pointed at this window.
+        tray::set_wake(ctx);
         let Some(tray) = self.tray.as_ref() else {
             return;
         };
@@ -237,7 +251,7 @@ impl WarpApp {
         self.screen = screen;
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, active: bool) {
         let Some(session) = &self.session else {
             return;
         };
@@ -252,11 +266,14 @@ impl WarpApp {
                     }
                     self.snap = Some(*snapshot);
                     self.awaiting = false;
+                    self.last_refresh = Instant::now();
                 }
                 PoolMsg::Connection(state, detail) => {
                     self.conn = state;
                     self.conn_detail = detail;
-                    if state != PoolConnectionState::Connecting {
+                    // Connection states arrive before the snapshot, so only a
+                    // stopped worker ends the wait; the snapshot clears it.
+                    if state == PoolConnectionState::Stopped {
                         self.awaiting = false;
                     }
                 }
@@ -275,16 +292,21 @@ impl WarpApp {
                             at: Instant::now(),
                         },
                     });
-                    if let Some(session) = &self.session {
-                        session.request_refresh();
-                        self.awaiting = true;
-                    }
+                    // The worker refreshes automatically after every action;
+                    // wait for that snapshot instead of queueing another fetch.
+                    self.awaiting = true;
+                    self.last_refresh = Instant::now();
                 }
             }
         }
-        if !self.awaiting && self.last_refresh.elapsed() >= Duration::from_secs(3) {
+        if active && !self.awaiting && !self.busy && self.last_refresh.elapsed() >= REFRESH_INTERVAL
+        {
             self.last_refresh = Instant::now();
-            self.awaiting = session.request_refresh();
+            if session.request_refresh() {
+                self.awaiting = true;
+            } else {
+                self.conn = PoolConnectionState::Stopped;
+            }
         }
     }
 
@@ -377,11 +399,12 @@ impl WarpApp {
     /// `egui::Context::run_ui`.
     pub fn render_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let active = window_active(&ctx);
+        let visible = window_visible(&ctx);
         self.poll_tray(&ctx);
-        self.poll();
+        self.poll(active);
         let p = warp_palette();
         theme::apply_with(&ctx, p);
-        ctx.request_repaint_after(Duration::from_millis(90));
         self.sidebar(ui, &p);
         egui::CentralPanel::default()
             .frame(
@@ -408,6 +431,45 @@ impl WarpApp {
                         });
                 });
             });
+        self.schedule_repaint(&ctx, active, visible);
+    }
+
+    /// Schedule only the wakes this frame actually needs: ~6 fps while the
+    /// radar/transition is animating, a short poll while a fetch or action is
+    /// in flight, and one wake at the next refresh or notice deadline. A
+    /// hidden/unfocused panel issues no new fetches or animation frames.
+    fn schedule_repaint(&self, ctx: &egui::Context, active: bool, visible: bool) {
+        if active {
+            if self.screen_started.elapsed() < Duration::from_millis(220) {
+                ctx.request_repaint_after(AMBIENT_FRAME);
+            }
+            if self.screen == WScreen::Overview {
+                ctx.request_repaint_after(AMBIENT_FRAME);
+            }
+            if self.awaiting || self.busy {
+                ctx.request_repaint_after(RESPONSE_POLL);
+            }
+            if let Some(notice) = &self.notice {
+                let elapsed = notice.at.elapsed();
+                if elapsed < NOTICE_TTL {
+                    ctx.request_repaint_after(NOTICE_TTL - elapsed);
+                }
+            }
+            if self.session.is_some() && !self.awaiting && !self.busy {
+                let wait = REFRESH_INTERVAL.saturating_sub(self.last_refresh.elapsed());
+                ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
+            }
+        } else {
+            if visible && self.awaiting {
+                // Drain the one in-flight reply at low cadence; no new fetches are
+                // started until the window is focused again.
+                ctx.request_repaint_after(BACKGROUND_POLL);
+            }
+            if self.tray.is_some() {
+                // Hidden/minimized windows must still service tray actions.
+                ctx.request_repaint_after(BACKGROUND_POLL);
+            }
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
@@ -3696,6 +3758,58 @@ fn backdrop(ui: &mut Ui, p: &Palette) {
             Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
         );
     }
+}
+
+/// Run the native warp panel on the calling thread. Used by the standalone
+/// `wpanel` binary and by the embedded `--gui` mode of `wrouter` (one process
+/// per module: daemon + panel share the same OS process).
+pub fn run_native(app: WarpApp, size: (f32, f32)) -> eframe::Result<()> {
+    // Same renderer selection as the AI panel: RR_PANEL_RENDERER=auto picks
+    // Mesa on RDP/VM sessions, and `software` forces it on broken GPU drivers.
+    let requested = std::env::var("RR_PANEL_RENDERER")
+        .or_else(|_| std::env::var("RR_WPANEL_RENDERER"))
+        .ok()
+        .and_then(|value| RendererChoice::parse(&value))
+        .unwrap_or_default();
+    let plan = plan_renderer(requested);
+    print_renderer_plan(&plan);
+    prepare_renderer(&plan);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OmniGate · WARP EGRESS")
+        .with_inner_size([size.0, size.1])
+        .with_min_inner_size([920.0, 620.0]);
+    if std::env::var_os("RR_WPANEL_OFFSCREEN").is_some() {
+        viewport = viewport.with_position([-20000.0, -20000.0]);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OmniGate · WARP EGRESS",
+        options,
+        Box::new(move |cc| {
+            let mut app = app;
+            if let Some(gl) = &cc.gl {
+                use eframe::glow::HasContext;
+                // SAFETY: the GL context is current on this thread during
+                // CreationContext; these queries take no pointers.
+                let (vendor, renderer, version) = unsafe {
+                    (
+                        gl.get_parameter_string(eframe::glow::VENDOR),
+                        gl.get_parameter_string(eframe::glow::RENDERER),
+                        gl.get_parameter_string(eframe::glow::VERSION),
+                    )
+                };
+                println!("wpanel: GL vendor={vendor} renderer={renderer} version={version}");
+            }
+            if std::env::var_os("RR_WPANEL_NO_TRAY").is_none() {
+                app.attach_tray(tray::Tray::start_with(&cc.egui_ctx));
+            }
+            Ok(Box::new(app) as Box<dyn eframe::App>)
+        }),
+    )
 }
 
 fn demo_snapshot() -> PoolSnapshot {

@@ -78,6 +78,9 @@ struct Pending {
     wait_ms: i64,
     /// Retry cost reported by the router for the served attempt.
     retry_ms: i64,
+    /// Time from request start until the first useful stream frame reached
+    /// the client. 0 when nothing was produced before the turn closed.
+    ttfb_ms: i64,
     /// Start of the last upstream attempt, so `retry_ms` can be derived as
     /// "wall time before the served attempt" when the router left it at 0.
     last_attempt_at: Option<Instant>,
@@ -360,6 +363,7 @@ impl StoreLedger {
             waited_ms: pending.wait_ms.max(0),
             attempts: pending.attempts.max(0),
             retry_ms,
+            ttfb_ms: pending.ttfb_ms.max(0),
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             cache_read: usage.cache_read,
@@ -466,6 +470,7 @@ impl Ledger for StoreLedger {
                     combo_path: Vec::new(),
                     wait_ms: 0,
                     retry_ms: 0,
+                    ttfb_ms: 0,
                     last_attempt_at: None,
                     started: Instant::now(),
                     response: None,
@@ -517,6 +522,15 @@ impl Ledger for StoreLedger {
             }
         }
         self.write(id);
+    }
+
+    fn first_token(&self, id: &str) {
+        let mut map = self.pending();
+        if let Some(pending) = map.get_mut(id) {
+            if pending.ttfb_ms <= 0 {
+                pending.ttfb_ms = pending.started.elapsed().as_millis() as i64;
+            }
+        }
     }
 }
 

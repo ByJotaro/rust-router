@@ -147,7 +147,6 @@ pub const REASONING_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 
 const THINK_BUFFER_LIMIT: usize = 2 << 20;
-const CALL_BUFFER_LIMIT: usize = 8 << 20;
 const REASON_ANSWER_LIMIT: usize = 200_000;
 
 /// Token accounting captured from the final usage chunk. Provider-specific
@@ -260,6 +259,9 @@ pub trait SseSink: Send {
         self.raw(b": keepalive\n\n")
     }
     fn raw(&mut self, bytes: &[u8]) -> Result<(), String>;
+    /// Called once when the first useful answer token (reasoning, content or
+    /// tool-call delta) is about to reach the client. Default no-op.
+    fn first_token(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -348,6 +350,10 @@ struct StreamState {
     content_bytes: usize,
     finish_value: Option<String>,
     reasoning: bool,
+    /// The upstream transport failed before the turn's close frame. A cut
+    /// stream must never announce a tool call as complete even when its
+    /// arguments happen to be empty or already valid JSON.
+    cut: bool,
     reason_text: String,
     tool_calls: bool,
     finish_reason: bool,
@@ -461,7 +467,7 @@ impl StreamState {
 
     fn synthesize_final(&self) -> Vec<u8> {
         let reason = if self.tool_calls {
-            if self.tool_args_complete() {
+            if !self.cut && self.tool_args_complete() {
                 "tool_calls"
             } else {
                 "length"
@@ -484,7 +490,6 @@ struct SseRelay<'a> {
     held: Vec<Vec<u8>>,
     held_bytes: usize,
     call_buf: Vec<Vec<u8>>,
-    call_buf_bytes: usize,
     calls_flushed: bool,
     flushed_any: bool,
     /// A terminal `finish_reason` has already reached the client. A retry
@@ -492,6 +497,7 @@ struct SseRelay<'a> {
     /// client already accepted.
     finish_flushed: bool,
     keepalive_start: Instant,
+    first_token_sent: bool,
     watchdog: StreamWatchdog,
 }
 
@@ -504,11 +510,11 @@ impl<'a> SseRelay<'a> {
             held: Vec::new(),
             held_bytes: 0,
             call_buf: Vec::new(),
-            call_buf_bytes: 0,
             calls_flushed: false,
             flushed_any: false,
             finish_flushed: false,
             keepalive_start: Instant::now(),
+            first_token_sent: false,
             watchdog,
         }
     }
@@ -572,8 +578,9 @@ impl<'a> SseRelay<'a> {
                 if line.is_empty() {
                     continue;
                 }
-                if line.len() > 6 && &line[..6] == b"data: " {
-                    self.handle_payload(&line[6..], sink)?;
+                if let Some(payload) = sse_data_line(&line) {
+                    self.handle_payload(payload, sink)?;
+                    self.note_first_token(sink);
                     // A stream that emits only empty frames is wedged; a
                     // stream that produced any answer progress is healthy.
                     if self.st.content
@@ -602,16 +609,17 @@ impl<'a> SseRelay<'a> {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            if line.len() > 6 && &line[..6] == b"data: " {
-                self.handle_payload(&line[6..], sink)?;
+            if let Some(payload) = sse_data_line(&line) {
+                self.handle_payload(payload, sink)?;
+                self.note_first_token(sink);
             }
         }
 
-        if scan_err.is_some() && !self.st.tool_args_complete() {
-            // A transport cut left an executable call half-written: the
-            // client must never receive it, on either pass.
+        if scan_err.is_some() {
+            // A transport cut must never complete a partial call: drop any
+            // synthesized frame and close with `length`, never `tool_calls`.
+            self.st.cut = true;
             self.call_buf.clear();
-            self.call_buf_bytes = 0;
         }
         if let Some(err) = scan_err.as_deref() {
             if !self.opts.final_attempt {
@@ -710,7 +718,9 @@ impl<'a> SseRelay<'a> {
 
         self.flush_held(sink)?;
         if !self.st.finish_reason {
-            self.backfill_empty_args();
+            if !self.st.cut {
+                self.backfill_empty_args();
+            }
             self.write_calls(sink)?;
             sink.event(&self.st.synthesize_final())?;
         }
@@ -731,6 +741,15 @@ impl<'a> SseRelay<'a> {
             usage: self.usage,
             think_only: false,
         })
+    }
+
+    fn note_first_token(&mut self, sink: &mut dyn SseSink) {
+        if !self.first_token_sent
+            && (self.st.content || self.st.reasoning || self.st.tool_calls)
+        {
+            self.first_token_sent = true;
+            sink.first_token();
+        }
     }
 
     fn handle_payload(&mut self, payload: &[u8], sink: &mut dyn SseSink) -> Result<(), String> {
@@ -813,15 +832,6 @@ impl<'a> SseRelay<'a> {
             out = sanitize_finish_bytes(&out);
         }
 
-        if has_tool_calls(&ch) && !has_finish(&ch) && !chunk_has_text(&ch) {
-            self.call_buf_bytes += out.len();
-            self.call_buf.push(out);
-            if self.call_buf_bytes > CALL_BUFFER_LIMIT {
-                self.write_calls(sink)?;
-            }
-            self.maybe_keepalive(sink)?;
-            return Ok(());
-        }
         if has_tool_calls(&ch) {
             // A mixed (text/call) or terminal call chunk is relayed live:
             // held role/empty frames precede the call they introduce.
@@ -866,6 +876,7 @@ impl<'a> SseRelay<'a> {
             self.finish_flushed = true;
         }
         sink.event(&payload)?;
+        self.keepalive_start = Instant::now();
         self.flushed_any = true;
         Ok(())
     }
@@ -874,11 +885,15 @@ impl<'a> SseRelay<'a> {
         if !self.call_buf.is_empty() {
             self.calls_flushed = true;
         }
+        let mut wrote = false;
         for payload in self.call_buf.drain(..) {
             sink.event(&payload)?;
             self.flushed_any = true;
+            wrote = true;
         }
-        self.call_buf_bytes = 0;
+        if wrote {
+            self.keepalive_start = Instant::now();
+        }
         Ok(())
     }
 
@@ -917,7 +932,6 @@ impl<'a> SseRelay<'a> {
                 "choices": [{"index": key.choice, "delta": {"tool_calls": [call]}}]
             });
             let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            self.call_buf_bytes += bytes.len();
             self.call_buf.push(bytes);
         }
     }
@@ -990,32 +1004,25 @@ struct ErrorView {
 }
 
 fn finish_present(fr: Option<&Value>) -> bool {
-    !matches!(fr, Some(Value::Null) | None)
+    match fr {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// One SSE `data:` line's payload. The single space after the colon is part
+/// of the SSE framing and optional, so accept both `data: {...}` and
+/// `data:{...}`.
+fn sse_data_line(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"data:")?;
+    Some(rest.strip_prefix(b" ").unwrap_or(rest))
 }
 
 fn has_tool_calls(ch: &ChunkView) -> bool {
     ch.choices.iter().any(|c| !c.delta.tool_calls.is_empty())
 }
 
-fn chunk_has_text(ch: &ChunkView) -> bool {
-    ch.choices.iter().any(|c| {
-        c.delta
-            .content
-            .as_deref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-            || c.delta
-                .reasoning_content
-                .as_deref()
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-            || c.delta
-                .reasoning
-                .as_deref()
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-    })
-}
 
 fn has_finish(ch: &ChunkView) -> bool {
     ch.choices
@@ -1200,10 +1207,7 @@ fn filter_tool_calls(
             let Some(cm) = choice.as_object_mut() else {
                 continue;
             };
-            let finish_here = cm
-                .get("finish_reason")
-                .map(|v| !v.is_null())
-                .unwrap_or(false);
+            let finish_here = finish_present(cm.get("finish_reason"));
             let Some(delta) = cm.get_mut("delta").and_then(Value::as_object_mut) else {
                 continue;
             };
@@ -1260,6 +1264,13 @@ fn filter_tool_calls(
                     .unwrap_or(false);
 
                 if name.is_empty() {
+                    // A blocked call's nameless argument continuations must
+                    // stay dropped too. Without this check a rejected split
+                    // name (`read` + `_file`) still relayed later nameless
+                    // argument frames under the previously accepted `read`.
+                    if st.blocked_tool.get(&key).copied().unwrap_or(false) {
+                        continue;
+                    }
                     let current = st.tool_names.get(&key).cloned().unwrap_or_default();
                     if current.is_empty() || !allowed.contains(&current) {
                         // Arguments before a final name: hold them (with
@@ -1294,6 +1305,7 @@ fn filter_tool_calls(
                     // final refusal notice.
                     st.blocked_tool.insert(key, true);
                     st.blocked_names.insert(merged);
+                    st.tool_names.remove(&key);
                     st.held_args.remove(&key);
                     st.held_id.remove(&key);
                     st.held_type.remove(&key);
@@ -1307,9 +1319,11 @@ fn filter_tool_calls(
                     .get(&key)
                     .map(|a| !a.is_empty())
                     .unwrap_or(false);
+                // Hold every name-only frame until arguments arrive or the
+                // turn closes: once a name reaches the wire it cannot be
+                // retracted, so an apparently unambiguous `read` could still
+                // be followed by `_file` on the next frame.
                 if !args_here && !held_args {
-                    // A name-only frame may still be growing. Hold it until
-                    // arguments or the turn's finish arrive.
                     hold_call_parts(st, key, tm_obj);
                     continue;
                 }
@@ -1808,6 +1822,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn data_lines_without_a_space_are_relayed() {
+        let up = concat!(
+            "data:{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data:{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data:[DONE]\n\n"
+        );
+        let (lines, _) = run(up, true, None, false).await;
+        let joined = lines.join("|");
+        assert!(joined.contains("\"content\":\"ok\""), "{joined}");
+        assert!(joined.contains("\"finish_reason\":\"stop\""), "{joined}");
+        assert_eq!(lines.last().unwrap(), "[DONE]");
+    }
+
+    #[tokio::test]
     async fn reasoning_only_non_final_retries() {
         let up = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: [DONE]\n\n";
         let (lines, think_only) = run(up, false, None, false).await;
@@ -1895,8 +1923,11 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "[DONE]");
     }
 
+    // A relayed tool-call delta reaches the client as it arrives (progressive
+    // streaming). A transport cut afterwards must still close with `length`,
+    // never announce the half-written call as `tool_calls`.
     #[tokio::test]
-    async fn cut_mid_arguments_closes_length_without_call() {
+    async fn cut_mid_arguments_closes_length_without_complete_call() {
         let parts = [
             b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n".to_vec(),
         ];
@@ -1919,12 +1950,16 @@ mod tests {
         .await;
         assert!(!out.think_only);
         let joined = sink.events.join("|");
-        assert!(joined.contains("\"finish_reason\":\"length\""));
-        assert!(!joined.contains("\"tool_calls\""));
+        assert!(joined.contains("\"name\":\"bash\""), "{joined}");
+        assert!(joined.contains("\"finish_reason\":\"length\""), "{joined}");
+        assert!(!joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+        // A cut stream never gets a synthesized `{}` that completes a call
+        // whose arguments never arrived.
+        assert!(!joined.contains("\"arguments\":\"{}\""), "{joined}");
     }
 
     #[tokio::test]
-    async fn truncated_call_retries_without_partial() {
+    async fn truncated_call_with_emitted_frame_does_not_retry() {
         let stream = futures_util::stream::iter(vec![
             Ok::<Bytes, std::io::Error>(Bytes::from_static(
                 b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\"}}]}}]}\n\n",
@@ -1941,8 +1976,14 @@ mod tests {
             },
         )
         .await;
-        assert!(out.think_only);
-        assert!(!sink.events.join("|").contains("tool_calls"));
+        // The partial frame is already on the wire, so a retry would append a
+        // second call under the same index. Close honestly with `length`.
+        assert!(!out.think_only);
+        let joined = sink.events.join("|");
+        assert!(joined.contains("\"name\":\"bash\""), "{joined}");
+        assert!(joined.contains("\"finish_reason\":\"length\""), "{joined}");
+        assert!(!joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+        assert!(!joined.contains("\"arguments\":\"{}\""), "{joined}");
     }
 
     #[tokio::test]
@@ -2081,6 +2122,83 @@ mod tests {
         assert!(!joined.contains("\"name\":\"read\""), "{joined}");
     }
 
+    // A split name that joins into an undeclared tool must drop the call AND
+    // its nameless argument continuations: emitting either name or later
+    // argument frames would forge a call under the accepted prefix.
+    #[tokio::test]
+    async fn split_undeclared_call_and_its_arguments_are_dropped() {
+        let up = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"_file\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"secret\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (lines, _) = run(up, true, Some(set(&["read", "bash"])), false).await;
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+                continue;
+            };
+            for choice in choices {
+                let Some(calls) = choice
+                    .get("delta")
+                    .and_then(|d| d.get("tool_calls"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for call in calls {
+                    let name = call
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    assert_ne!(name, "read", "{line}");
+                    assert_ne!(name, "read_file", "{line}");
+                    assert!(
+                        call.get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .is_none(),
+                        "{line}"
+                    );
+                }
+            }
+        }
+        let joined = lines.join("|");
+        assert!(!joined.contains("\"tool_calls\""), "{joined}");
+        assert!(joined.contains("read_file is not declared"), "{joined}");
+        assert!(!joined.contains("secret"), "{joined}");
+    }
+
+    // A name-only frame for a declared tool must be held until arguments or
+    // finish arrive: an apparently final `read` today may still be followed
+    // by `_file` on the next frame, so nothing may reach the wire yet.
+    #[test]
+    fn declared_name_only_frame_is_held_until_arguments_arrive() {
+        let allowed = set(&["read"]);
+        let mut st = StreamState::default();
+        let first = br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read"}}]}}]}"#;
+        let (out, keep) = filter_tool_calls(first, &allowed, &mut st);
+        assert!(!keep);
+        assert!(out.is_empty());
+
+        let second = br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"x\"}"}}]}}]}"#;
+        let (out, keep) = filter_tool_calls(second, &allowed, &mut st);
+        assert!(keep);
+        let value: Value = serde_json::from_slice(&out).expect("filtered frame");
+        let calls = value["choices"][0]["delta"]["tool_calls"]
+            .as_array()
+            .expect("relayed call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read");
+        assert_eq!(calls[0]["id"], "c1");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"x\"}");
+    }
+
     // A name-only frame followed by the finish is completed with both the
     // name and `{}`; the client must never see a nameless call.
     #[tokio::test]
@@ -2140,6 +2258,183 @@ mod tests {
         let joined = lines.join("|");
         assert!(joined.contains("upstream_empty"));
         assert!(joined.contains("[DONE]"));
+    }
+
+    struct TimedSink {
+        start: Instant,
+        events: Vec<(Duration, String)>,
+        keepalives: usize,
+    }
+
+    impl TimedSink {
+        fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                events: Vec::new(),
+                keepalives: 0,
+            }
+        }
+    }
+
+    impl SseSink for TimedSink {
+        fn event(&mut self, payload: &[u8]) -> Result<(), String> {
+            self.events.push((
+                self.start.elapsed(),
+                String::from_utf8_lossy(payload).into_owned(),
+            ));
+            Ok(())
+        }
+        fn keepalive(&mut self) -> Result<(), String> {
+            self.keepalives += 1;
+            Ok(())
+        }
+        fn raw(&mut self, _bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_content_stream_progressively() {
+        let gap = Duration::from_millis(70);
+        let chunks: Vec<&'static [u8]> = vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think-1 \"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think-2\"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans-1 \"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans-2\"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\n",
+            b"data: [DONE]\n\n",
+        ];
+        let (stream, _seen) = paced_stream(chunks, gap);
+        let mut sink = TimedSink::new();
+        let out = relay_sse(
+            stream,
+            &mut sink,
+            RelayOptions {
+                final_attempt: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!out.think_only);
+        let events = &sink.events;
+        let reason_at: Vec<Duration> = events
+            .iter()
+            .filter(|(_, e)| e.contains("\"reasoning_content\""))
+            .map(|(t, _)| *t)
+            .collect();
+        let content_at: Vec<Duration> = events
+            .iter()
+            .filter(|(_, e)| e.contains("\"content\""))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(reason_at.len(), 2, "{events:#?}");
+        assert_eq!(content_at.len(), 2, "{events:#?}");
+        let done_at = events
+            .iter()
+            .find(|(_, e)| e == "[DONE]")
+            .map(|(t, _)| *t)
+            .expect("[DONE] relayed");
+        // Each delta reaches the sink close to its own upstream arrival, not
+        // in one burst when the stream closes: five paced upstream chunks
+        // sit between the first reasoning delta and [DONE].
+        assert!(
+            reason_at[0] + gap * 4 <= done_at,
+            "deltas burst at the end: {events:#?}"
+        );
+        assert!(events
+            .first()
+            .map(|(_, e)| e.contains("\"role\":\"assistant\""))
+            .unwrap_or(false));
+        // The role preamble may share the first reasoning delta's arrival;
+        // every later upstream chunk must be relayed at its own pace.
+        let mut times: Vec<Duration> = events
+            .iter()
+            .filter(|(_, e)| !e.contains("\"role\""))
+            .map(|(t, _)| *t)
+            .collect();
+        times.sort();
+        for pair in times.windows(2) {
+            assert!(
+                pair[1] >= pair[0] + gap / 2,
+                "events were not paced: {events:#?}"
+            );
+        }
+        let joined: String = events.iter().map(|(_, e)| e.as_str()).collect();
+        assert!(joined.contains("\"finish_reason\":\"stop\""));
+        assert!(joined.contains("\"total_tokens\":7"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_deltas_stream_progressively_and_assemble() {
+        let gap = Duration::from_millis(70);
+        let chunks: Vec<&'static [u8]> = vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo progressive\\\"}\"}}]}}]}\n\n",
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\n",
+            b"data: [DONE]\n\n",
+        ];
+        let (stream, _seen) = paced_stream(chunks, gap);
+        let mut sink = TimedSink::new();
+        let out = relay_sse(
+            stream,
+            &mut sink,
+            RelayOptions {
+                final_attempt: true,
+                allowed_tools: Some(&set(&["bash"])),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!out.think_only);
+        let events = &sink.events;
+        let call_events: Vec<&(Duration, String)> = events
+            .iter()
+            .filter(|(_, e)| e.contains("\"tool_calls\":["))
+            .collect();
+        assert_eq!(call_events.len(), 2, "{events:#?}");
+        let finish_at = events
+            .iter()
+            .find(|(_, e)| e.contains("\"finish_reason\":\"tool_calls\""))
+            .map(|(t, _)| *t)
+            .expect("finish chunk");
+        let done_at = events
+            .iter()
+            .find(|(_, e)| e == "[DONE]")
+            .map(|(t, _)| *t)
+            .expect("[DONE]");
+        // First argument fragment reaches the client before the finish chunk
+        // and without waiting for the end of the turn.
+        assert!(
+            call_events[0].0 + gap * 3 / 2 <= finish_at,
+            "tool call buffered until finish: {events:#?}"
+        );
+        assert!(finish_at < done_at);
+        let mut names = String::new();
+        let mut args = String::new();
+        for (_, event) in events {
+            let Ok(value) = serde_json::from_str::<Value>(event) else {
+                continue;
+            };
+            let Some(call) = value["choices"][0]["delta"]["tool_calls"][0].as_object() else {
+                continue;
+            };
+            if let Some(name) = call["function"]["name"].as_str() {
+                names.push_str(name);
+            }
+            if let Some(fragment) = call["function"]["arguments"].as_str() {
+                args.push_str(fragment);
+            }
+        }
+        assert_eq!(names, "bash");
+        let parsed: Value = serde_json::from_str(&args).expect("assembled args");
+        assert_eq!(parsed["command"], "echo progressive");
+        assert!(events
+            .iter()
+            .any(|(_, e)| e.contains("\"total_tokens\":9")));
     }
 
     /// A stream that emits `count` chunks spaced by `gap`; returns the stream

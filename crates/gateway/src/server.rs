@@ -1,11 +1,11 @@
 //! OpenAI-compatible HTTP surface: `/v1/chat/completions`, `/v1/responses`
 //! (plus the `/responses` alias), and `/v1/models`.
 //!
-//! Every data-plane request body is capped at 64 MiB, the same cap Go's
-//! gateway enforces (`io.LimitReader(r.Body, 64<<20)` plus an explicit 413),
-//! and a caller without a bearer token is refused before the body is read.
-//! Streaming responses are relayed as they arrive; only the non-stream tool
-//! filter and the think-only retry read a full upstream body.
+//! Request bodies are read without a size cap or truncation (the provider
+//! accepts multi-MB text and image payloads; capped/shrunk bodies broke image
+//! base64). A caller without a bearer token is refused before the body is
+//! read. Streaming responses are relayed as they arrive; only the non-stream
+//! tool filter and the think-only retry read a full upstream body.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::{to_bytes, Body};
+use axum::body::Body;
+
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
@@ -22,7 +23,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
 use bytes::Bytes;
-use http_body_util::{Full, LengthLimitError};
+use http_body_util::Full;
+
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use rr_control::{
@@ -51,7 +53,10 @@ use crate::tools::{
 };
 use crate::ui_api::{self, ActiveGuard, EventHub, GatewayMetrics, LogLevel, LogRing, StatusGate};
 
-const THINK_ONLY_RETRIES: u32 = 2;
+/// Extra attempts after an empty/reasoning-only stream. Each retry avoids
+/// the lane that failed, so four attempts cannot keep replaying the same
+/// dead egress and turning a transient empty 200 into a client-visible error.
+const THINK_ONLY_RETRIES: u32 = 3;
 
 /// Last pool snapshot plus the honest reason it may be stale.
 #[derive(Default)]
@@ -708,68 +713,20 @@ struct ChatRequest {
     stream: bool,
 }
 
-/// Shared request-body cap, byte-for-byte the Go gateway's
-/// `io.LimitReader(r.Body, 64<<20)` + explicit 413
-/// (`internal/gateway/gateway.go`, `internal/gateway/responses_in.go`).
-/// A text-only 500k-character prompt is ~2-5 MB, so only oversized image
-/// payloads ever reach the cap.
-const MAX_BODY_BYTES: usize = 64 << 20;
-
-/// Go's chat 413 message (it names the image case because that is the only
-/// payload class that reaches the cap).
-const BODY_TOO_LARGE_CHAT: &str =
-    "request body exceeds 64MB cap (text-only 500k fits ~2-5MB; images excluded)";
-
-/// Go's responses 413 message.
-const BODY_TOO_LARGE_RESPONSES: &str = "request body exceeds 64MB cap";
-
-enum BodyRead {
-    Body(Bytes),
-    TooLarge,
-    Failed(String),
-}
-
-/// Read a request body under the shared cap.
-///
-/// Reads one byte past the cap so a body of exactly the cap is
-/// distinguishable from a smaller one; Go rejects `len(body) == cap` too.
-async fn read_body(body: Body) -> BodyRead {
-    match to_bytes(body, MAX_BODY_BYTES.saturating_add(1)).await {
-        Ok(bytes) if bytes.len() >= MAX_BODY_BYTES => BodyRead::TooLarge,
-        Ok(bytes) => BodyRead::Body(bytes),
-        Err(e) if is_length_limit(&e) => BodyRead::TooLarge,
-        Err(e) => BodyRead::Failed(e.to_string()),
-    }
-}
-
-/// `to_bytes` reports an over-limit body as `LengthLimitError` somewhere in
-/// the error chain; any other error is a transport failure.
-fn is_length_limit(err: &axum::Error) -> bool {
-    use std::error::Error as _;
-    let mut source: Option<&(dyn std::error::Error + 'static)> = err.source();
-    while let Some(current) = source {
-        if current.is::<LengthLimitError>() {
-            return true;
+/// Read a complete request body with no size cap. Rejecting or truncating
+/// large bodies is forbidden: OMP sends multi-MB image requests and the
+/// provider accepts them; only real transport errors are surfaced.
+async fn read_body(body: Body) -> Result<Bytes, String> {
+    let mut stream = body.into_data_stream();
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => out.extend_from_slice(&bytes),
+            Err(e) => return Err(e.to_string()),
         }
-        source = current.source();
     }
-    false
-}
-
-/// OpenAI-shaped 413 for an oversized chat body (Go `writeErr`).
-fn payload_too_large_response(message: &str) -> Response {
-    let body = json!({
-        "error": {
-            "message": message,
-            "type": "invalid_request_error",
-            "code": "payload_too_large",
-        }
-    });
-    Response::builder()
-        .status(StatusCode::PAYLOAD_TOO_LARGE)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+    Ok(Bytes::from(out))
 }
 
 /// `AI_ROUTER_ALLOW_ALL_TOOLS=1` is the operator escape hatch from Go's
@@ -808,9 +765,8 @@ async fn chat_completions(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
         return error_response(&e);
     }
     let body = match read_body(req.into_body()).await {
-        BodyRead::Body(b) => b,
-        BodyRead::TooLarge => return payload_too_large_response(BODY_TOO_LARGE_CHAT),
-        BodyRead::Failed(e) => {
+        Ok(b) => b,
+        Err(e) => {
             let err = GatewayError::BadRequest(format!("failed to read request body: {e}"));
             return error_response(&err);
         }
@@ -961,14 +917,17 @@ fn stream_response(
     let telemetry_provider = provider.clone();
     let telemetry_gw = gw.clone();
     tokio::spawn(async move {
-        let mut sink = ChannelSink { tx };
+        let mut sink = ChannelSink {
+            tx,
+            ledger: ledger.clone(),
+            id: task_id.clone(),
+            first_token_sent: false,
+        };
         let mut resp = first;
         let mut suppress_reasoning = false;
         let mut usage = crate::stream::Usage::default();
         let mut errored = false;
-        // Same cap as Go's handleStream: the first attempt plus two
-        // think-only retries on fresh leases. A silent 200 is left to the
-        // normal stream watchdog/keepalive path, never replayed on a timer.
+        let mut avoided_lanes: HashSet<String> = HashSet::new();
         'attempts: for attempt in 0..=THINK_ONLY_RETRIES {
             let final_attempt = attempt >= THINK_ONLY_RETRIES;
             let opts = RelayOptions {
@@ -977,10 +936,17 @@ fn stream_response(
                 allowed_tools: declared.as_ref(),
                 suppress_reasoning,
             };
+            let attempt_lane = resp.lane_id.clone();
             let outcome = relay_one(resp, &mut sink, opts).await;
             if outcome.think_only && !final_attempt {
+                if let Some(lane) = attempt_lane {
+                    avoided_lanes.insert(lane);
+                }
                 let retry_body = Bytes::from(retry_body_after_empty(&body));
-                match router.call(&task_id, &task_model, retry_body, true).await {
+                match router
+                    .call_avoiding(&task_id, &task_model, retry_body, true, &avoided_lanes)
+                    .await
+                {
                     Ok(next) => {
                         resp = next;
                         suppress_reasoning = true;
@@ -1049,6 +1015,7 @@ fn stream_response(
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")
         .header(CONNECTION, "keep-alive")
+        .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             error_response(&GatewayError::Transport("response build failed".into()))
@@ -1077,8 +1044,10 @@ async fn non_stream_response(
     control: Option<ControlRequest>,
 ) -> Response {
     let mut resp = first;
+    let mut avoided_lanes: HashSet<String> = HashSet::new();
     for attempt in 0..=THINK_ONLY_RETRIES {
         let final_attempt = attempt >= THINK_ONLY_RETRIES;
+        let attempt_lane = resp.lane_id.clone();
         let raw = std::mem::replace(&mut resp.body, UpstreamBody::Bytes(Bytes::new()));
         let data = match raw.collect().await {
             Ok(b) => b,
@@ -1119,8 +1088,15 @@ async fn non_stream_response(
             data = fill_reasoning_as_answer(&data);
         }
         if !final_attempt && think_only_body(&data) {
+            if let Some(lane) = attempt_lane {
+                avoided_lanes.insert(lane);
+            }
             let retry_body = Bytes::from(retry_body_after_empty(&body));
-            match gw.router.call(&id, &model, retry_body, false).await {
+            match gw
+                .router
+                .call_avoiding(&id, &model, retry_body, false, &avoided_lanes)
+                .await
+            {
                 Ok(next) => {
                     resp = next;
                     continue;
@@ -1154,6 +1130,9 @@ async fn non_stream_response(
             }
         }
 
+        if (200..300).contains(&resp.status) && !data.is_empty() {
+            gw.ledger.first_token(&id);
+        }
         gw.ledger.response(
             &id,
             ResponseRecord {
@@ -1243,15 +1222,8 @@ async fn responses(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         return responses_plain_error(status, code, &e.message());
     }
     let body = match read_body(req.into_body()).await {
-        BodyRead::Body(b) => b,
-        BodyRead::TooLarge => {
-            return responses_plain_error(
-                StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                "payload_too_large",
-                BODY_TOO_LARGE_RESPONSES,
-            )
-        }
-        BodyRead::Failed(e) => {
+        Ok(b) => b,
+        Err(e) => {
             return error_response(&GatewayError::BadRequest(format!(
                 "failed to read request body: {e}"
             )))
@@ -1433,11 +1405,17 @@ fn responses_stream(
     let telemetry_provider = provider.clone();
     let telemetry_gw = gw.clone();
     tokio::spawn(async move {
-        let mut sink = ChannelSink { tx };
+        let mut sink = ChannelSink {
+            tx,
+            ledger: ledger.clone(),
+            id: task_id.clone(),
+            first_token_sent: false,
+        };
         let mut translator =
             rr_responses::ChatToResponsesStream::new(ctx.clone()).with_allowed_tools(declared);
         let mut watchdog = StreamWatchdog::from_env();
         let mut errored = false;
+        let mut first_token_sent = false;
         let resp = first;
         for frame in translator.start() {
             if sink.raw(&frame).is_err() {
@@ -1469,7 +1447,12 @@ fn responses_stream(
                                 if chunk_has_data(&chunk) {
                                     watchdog.progress();
                                 }
-                                for frame in translator.push(&chunk) {
+                                let frames = translator.push(&chunk);
+                                if !frames.is_empty() && !first_token_sent {
+                                    first_token_sent = true;
+                                    ledger.first_token(&task_id);
+                                }
+                                for frame in frames {
                                     if sink.raw(&frame).is_err() {
                                         return;
                                     }
@@ -1493,7 +1476,12 @@ fn responses_stream(
                     }
                 }
                 UpstreamBody::Bytes(bytes) => {
-                    for frame in translator.push(&bytes) {
+                    let frames = translator.push(&bytes);
+                    if !frames.is_empty() && !first_token_sent {
+                        first_token_sent = true;
+                        ledger.first_token(&task_id);
+                    }
+                    for frame in frames {
                         if sink.raw(&frame).is_err() {
                             return;
                         }
@@ -1515,7 +1503,12 @@ fn responses_stream(
                 }
             };
             if !errored {
-                for frame in translator.push_json_completion(&bytes) {
+                let frames = translator.push_json_completion(&bytes);
+                if !frames.is_empty() && !first_token_sent {
+                    first_token_sent = true;
+                    ledger.first_token(&task_id);
+                }
+                for frame in frames {
                     if sink.raw(&frame).is_err() {
                         return;
                     }
@@ -1584,6 +1577,7 @@ fn responses_stream(
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache")
         .header(CONNECTION, "keep-alive")
+        .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             error_response(&GatewayError::Transport("response build failed".into()))
@@ -1614,8 +1608,10 @@ async fn responses_non_stream(
     control: Option<ControlRequest>,
 ) -> Response {
     let mut resp = first;
+    let mut avoided_lanes: HashSet<String> = HashSet::new();
     for attempt in 0..=THINK_ONLY_RETRIES {
         let final_attempt = attempt >= THINK_ONLY_RETRIES;
+        let attempt_lane = resp.lane_id.clone();
         let raw = std::mem::replace(&mut resp.body, UpstreamBody::Bytes(Bytes::new()));
         let data = match raw.collect().await {
             Ok(b) => b,
@@ -1649,8 +1645,15 @@ async fn responses_non_stream(
         };
         let data = filter_declared_tool_calls(&data, declared.as_ref()).into_owned();
         if !final_attempt && think_only_body(&data) {
+            if let Some(lane) = attempt_lane {
+                avoided_lanes.insert(lane);
+            }
             let retry_body = Bytes::from(retry_body_after_empty(&body));
-            match gw.router.call(&id, &model, retry_body, false).await {
+            match gw
+                .router
+                .call_avoiding(&id, &model, retry_body, false, &avoided_lanes)
+                .await
+            {
                 Ok(next) => {
                     resp = next;
                     continue;
@@ -1837,6 +1840,9 @@ async fn relay_one(
 
 struct ChannelSink {
     tx: mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+    ledger: Arc<dyn Ledger>,
+    id: String,
+    first_token_sent: bool,
 }
 
 impl SseSink for ChannelSink {
@@ -1854,6 +1860,13 @@ impl SseSink for ChannelSink {
         self.tx
             .send(Ok(Bytes::copy_from_slice(bytes)))
             .map_err(|_| "client closed".to_string())
+    }
+
+    fn first_token(&mut self) {
+        if !self.first_token_sent {
+            self.first_token_sent = true;
+            self.ledger.first_token(&self.id);
+        }
     }
 }
 
@@ -2608,9 +2621,9 @@ async fn admin_deepai_login(State(gw): State<Arc<Gateway>>, req: Request) -> Res
     struct Body {
         provider: String,
     }
-    let body = match to_bytes(req.into_body(), 1 << 20).await {
+    let body = match read_body(req.into_body()).await {
         Ok(body) => body,
-        Err(_) => return admin_bad_request("deepai login body is too large"),
+        Err(e) => return admin_bad_request(&format!("deepai login body read failed: {e}")),
     };
     let body: Body = if body.is_empty() {
         Body::default()
@@ -2650,9 +2663,9 @@ async fn admin_proxy_connect(State(gw): State<Arc<Gateway>>, req: Request) -> Re
     struct Body {
         server: String,
     }
-    let body = match to_bytes(req.into_body(), 1 << 20).await {
+    let body = match read_body(req.into_body()).await {
         Ok(body) => body,
-        Err(_) => return admin_bad_request("proxy connect body is too large"),
+        Err(e) => return admin_bad_request(&format!("proxy connect body read failed: {e}")),
     };
     let body: Body = if body.is_empty() {
         Body::default()
@@ -2697,9 +2710,9 @@ async fn admin_bypass_run(State(gw): State<Arc<Gateway>>, req: Request) -> Respo
         base_only: bool,
         current_only: bool,
     }
-    let body = match to_bytes(req.into_body(), 1 << 20).await {
+    let body = match read_body(req.into_body()).await {
         Ok(body) => body,
-        Err(_) => return admin_bad_request("bypass run body is too large"),
+        Err(e) => return admin_bad_request(&format!("bypass run body read failed: {e}")),
     };
     let body: Body = if body.is_empty() {
         Body::default()
@@ -2730,9 +2743,9 @@ async fn admin_bypass_apply(State(gw): State<Arc<Gateway>>, req: Request) -> Res
     struct Body {
         id: String,
     }
-    let body = match to_bytes(req.into_body(), 1 << 20).await {
+    let body = match read_body(req.into_body()).await {
         Ok(body) => body,
-        Err(_) => return admin_bad_request("bypass apply body is too large"),
+        Err(e) => return admin_bad_request(&format!("bypass apply body read failed: {e}")),
     };
     let body: Body = match serde_json::from_slice(&body) {
         Ok(body) => body,
@@ -2823,7 +2836,21 @@ fn apply_telemetry(
 /// Bind `listen` and serve the gateway until the process stops.
 pub async fn serve(listen: &str, gateway: Arc<Gateway>) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(listen, "gateway listening");
+    serve_listener(listener, gateway).await
+}
+
+/// Serve on an already-bound listener. Binding before announcing GUI
+/// readiness makes a port conflict fail fast instead of leaving an orphaned
+/// GUI window pointing at a dead backend.
+pub async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    gateway: Arc<Gateway>,
+) -> std::io::Result<()> {
+    let listen = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_default();
+    tracing::info!(listen = %listen, "gateway listening");
     // Background capacity repair belongs to the serving process, not to the
     // Gateway constructor: acceptance tests build a Gateway directly and
     // assert exact pool interactions, while the daemon must keep probing
@@ -2853,22 +2880,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn body_cap_rejects_the_cap_and_anything_beyond_it() {
-        // Go rejects `len(body) == 64<<20` as well: the LimitReader cannot
-        // tell a complete body from a truncated one.
-        let at_cap = Body::from(vec![b'a'; MAX_BODY_BYTES]);
-        assert!(matches!(read_body(at_cap).await, BodyRead::TooLarge));
-
-        // Over the cap the read itself aborts with `LengthLimitError`; it
-        // must map to 413, never to a 400 read failure.
-        let beyond_cap = Body::from(vec![b'a'; MAX_BODY_BYTES + 4096]);
-        assert!(matches!(read_body(beyond_cap).await, BodyRead::TooLarge));
-
-        let small = Body::from(vec![b'a'; 1024]);
-        assert!(matches!(
-            read_body(small).await,
-            BodyRead::Body(bytes) if bytes.len() == 1024
-        ));
+    async fn body_reader_accepts_large_payloads_without_truncation() {
+        let bytes = vec![b'a'; (64 << 20) + 4096];
+        let read = read_body(Body::from(bytes)).await.expect("unbounded read");
+        assert_eq!(read.len(), (64 << 20) + 4096);
     }
 
     #[test]

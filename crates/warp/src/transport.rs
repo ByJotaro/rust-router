@@ -157,11 +157,18 @@ impl DirectTransport {
 pub(crate) async fn connect_with_path(
     identity: &Identity,
     endpoint: Option<&str>,
+    preferred_endpoint: Option<&str>,
     endpoints: &[String],
     timeout: Duration,
     path: &TransportPath,
 ) -> Result<ConnectedTunnel> {
-    let candidates = endpoint_candidates(identity, endpoint, endpoints, !path.is_direct());
+    let candidates = endpoint_candidates(
+        identity,
+        endpoint,
+        preferred_endpoint,
+        endpoints,
+        !path.is_direct(),
+    );
     let started = Instant::now();
     let mut last_error = None;
     for candidate in candidates {
@@ -213,20 +220,29 @@ pub async fn probe_endpoint(
 fn endpoint_candidates(
     identity: &Identity,
     override_endpoint: Option<&str>,
+    preferred_endpoint: Option<&str>,
     configured: &[String],
     prefer_v6: bool,
 ) -> Vec<String> {
     if let Some(endpoint) = override_endpoint {
-        // An explicit selection is authoritative: never silently fall back to
+        // An operator pin is authoritative: never silently fall back to
         // another endpoint when the operator pinned one.
         if !endpoint.trim().is_empty() {
             return vec![normalize_endpoint(endpoint.trim())];
         }
     }
     let mut out: Vec<String> = Vec::new();
+    if let Some(endpoint) = preferred_endpoint {
+        let endpoint = normalize_endpoint(endpoint.trim());
+        if !endpoint.is_empty() {
+            out.push(endpoint);
+        }
+    }
     if prefer_v6 {
         if let Some(endpoint) = peer_endpoint_v6(identity) {
-            out.push(endpoint);
+            if !out.iter().any(|e| e == &endpoint) {
+                out.push(endpoint);
+            }
         }
     }
     if let Some(endpoint) = identity.peer_endpoint() {
@@ -275,17 +291,46 @@ async fn handshake(
     timeout: Duration,
     path: &TransportPath,
 ) -> Result<(Tunn, PacketTransport, Duration)> {
+    let private = identity.private_key_bytes()?;
+    let peer = identity.peer_public_key_bytes()?;
+    handshake_with_keys(private, peer, endpoint, Some(10), timeout, path).await
+}
+
+/// Establish a boringtun session from raw base64 WireGuard keys (no WARP
+/// registration identity needed). `keepalive_s` configures the persistent
+/// keepalive timer; `None` disables it. Used by the route64 lane.
+pub(crate) async fn handshake_raw(
+    private_key: &str,
+    peer_public_key: &str,
+    endpoint: &str,
+    keepalive_s: Option<u16>,
+    timeout: Duration,
+    path: &TransportPath,
+) -> Result<(Tunn, PacketTransport, Duration)> {
+    let private = crate::account::decode_key32(private_key)
+        .map_err(|e| WarpError::Identity(format!("private key: {e}")))?;
+    let peer = crate::account::decode_key32(peer_public_key)
+        .map_err(|e| WarpError::Identity(format!("peer public key: {e}")))?;
+    handshake_with_keys(private, peer, endpoint, keepalive_s, timeout, path).await
+}
+
+async fn handshake_with_keys(
+    private: [u8; 32],
+    peer: [u8; 32],
+    endpoint: &str,
+    keepalive_s: Option<u16>,
+    timeout: Duration,
+    path: &TransportPath,
+) -> Result<(Tunn, PacketTransport, Duration)> {
     let target = EndpointTarget::parse(endpoint).map_err(WarpError::Endpoint)?;
     let mut transport = PacketTransport::open(path, &target, timeout).await?;
 
-    let private = identity.private_key_bytes()?;
-    let peer = identity.peer_public_key_bytes()?;
     let index = rand::rngs::OsRng.gen::<u32>();
     let mut tunn = Tunn::new(
         StaticSecret::from(private),
         PublicKey::from(peer),
         None,
-        Some(10),
+        keepalive_s,
         index,
         None,
     );
@@ -432,10 +477,10 @@ mod tests {
     #[test]
     fn candidates_include_peer_and_defaults() {
         let identity = test_identity("162.159.192.10:0", None);
-        let candidates = endpoint_candidates(&identity, None, &[], false);
+        let candidates = endpoint_candidates(&identity, None, None, &[], false);
         assert_eq!(candidates[0], "162.159.192.10:2408");
         assert!(candidates.len() >= 2);
-        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"), &[], false);
+        let only = endpoint_candidates(&identity, Some("188.114.96.2:908"), None, &[], false);
         assert_eq!(only, vec!["188.114.96.2:908".to_string()]);
 
         let configured = vec![
@@ -443,7 +488,7 @@ mod tests {
             "162.159.192.10:0".to_string(),
             "198.51.100.2:908".to_string(),
         ];
-        let candidates = endpoint_candidates(&identity, None, &configured, false);
+        let candidates = endpoint_candidates(&identity, None, None, &configured, false);
         assert_eq!(candidates[0], "162.159.192.10:2408");
         assert_eq!(candidates[1], "198.51.100.1:2408");
         assert_eq!(candidates[2], "198.51.100.2:908");
@@ -459,14 +504,35 @@ mod tests {
     #[test]
     fn proxied_candidates_prefer_registration_ipv6() {
         let identity = test_identity("162.159.192.10:0", Some("[2606:4700:110::1]:0"));
-        let direct = endpoint_candidates(&identity, None, &[], false);
+        let direct = endpoint_candidates(&identity, None, None, &[], false);
         assert_eq!(direct[0], "162.159.192.10:2408");
-        let proxied = endpoint_candidates(&identity, None, &[], true);
+        let proxied = endpoint_candidates(&identity, None, None, &[], true);
         assert_eq!(proxied[0], "[2606:4700:110::1]:2408");
         assert_eq!(proxied[1], "162.159.192.10:2408");
         // An operator pin wins over the family preference.
-        let pinned = endpoint_candidates(&identity, Some("1.2.3.4:2408"), &[], true);
+        let pinned = endpoint_candidates(&identity, Some("1.2.3.4:2408"), None, &[], true);
         assert_eq!(pinned, vec!["1.2.3.4:2408".to_string()]);
+        // A pool-preferred endpoint is tried first but never replaces the
+        // fallback candidates (a dead anycast endpoint must not kill the lane).
+        let preferred = endpoint_candidates(
+            &identity,
+            None,
+            Some("198.51.100.9:2408"),
+            &["198.51.100.2:908".to_string()],
+            false,
+        );
+        assert_eq!(preferred[0], "198.51.100.9:2408");
+        assert!(preferred.contains(&"198.51.100.2:908".to_string()));
+        assert!(preferred.len() >= 3);
+        // An operator pin still ignores both the preference and fallbacks.
+        let hard_pin = endpoint_candidates(
+            &identity,
+            Some("1.2.3.4:2408"),
+            Some("198.51.100.9:2408"),
+            &["198.51.100.2:908".to_string()],
+            true,
+        );
+        assert_eq!(hard_pin, vec!["1.2.3.4:2408".to_string()]);
     }
 
     #[test]

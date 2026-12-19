@@ -8,6 +8,33 @@
 /// Menu labels are bilingual so the tray stays readable in either UI language.
 pub const TRAY_LABELS: [&str; 3] = ["Открыть / Open", "Тест / Test", "Выход / Quit"];
 
+/// Callback that wakes the egui event loop after a tray action. The tray lives
+/// on its own Windows thread; without this, a hidden or idle window would not
+/// see SHOW/TEST/QUIT until the next mouse event.
+type Wake = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
+
+static WAKE: std::sync::Mutex<Option<Wake>> = std::sync::Mutex::new(None);
+
+fn install_wake(wake: Wake) {
+    if let Ok(mut guard) = WAKE.lock() {
+        *guard = Some(wake);
+    }
+}
+
+/// Point the tray wake at an egui context. Called by [`Tray::start_with`] and
+/// cheaply re-armed by hosts that create the tray before the first frame.
+pub fn set_wake(ctx: &crate::egui::Context) {
+    let ctx = ctx.clone();
+    install_wake(std::sync::Arc::new(move || ctx.request_repaint()));
+}
+
+pub(crate) fn wake() {
+    let wake = WAKE.lock().ok().and_then(|guard| guard.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -43,6 +70,11 @@ mod imp {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn signal(flag: &AtomicBool) {
+        super::wake();
+        flag.store(true, Ordering::SeqCst);
+    }
+
     unsafe extern "system" fn wndproc(
         hwnd: HWND,
         msg: u32,
@@ -54,7 +86,7 @@ mod imp {
                 let event = (lparam as u32) & 0xffff;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     // Left click opens the panel; the menu lives on right click.
-                    SHOW.store(true, Ordering::SeqCst);
+                    signal(&SHOW);
                 } else if event == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu.is_null() {
@@ -82,9 +114,9 @@ mod imp {
                     let _ = DestroyMenu(menu);
                     let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
                     match cmd {
-                        MENU_OPEN => SHOW.store(true, Ordering::SeqCst),
-                        MENU_TEST => TEST.store(true, Ordering::SeqCst),
-                        MENU_EXIT => QUIT.store(true, Ordering::SeqCst),
+                        MENU_OPEN => signal(&SHOW),
+                        MENU_TEST => signal(&TEST),
+                        MENU_EXIT => signal(&QUIT),
                         _ => {}
                     }
                 }
@@ -126,6 +158,23 @@ mod imp {
 
     impl Tray {
         pub fn start() -> Option<Self> {
+            Self::start_impl()
+        }
+
+        /// Start the tray with an egui context so every SHOW/TEST/QUIT action
+        /// wakes hidden, minimized and unfocused windows immediately.
+        pub fn start_with(ctx: &crate::egui::Context) -> Option<Self> {
+            super::set_wake(ctx);
+            Self::start_impl()
+        }
+
+        /// Start the tray with a custom wake callback (tests and other hosts).
+        pub fn start_with_wake(wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+            super::install_wake(std::sync::Arc::new(wake));
+            Self::start_impl()
+        }
+
+        fn start_impl() -> Option<Self> {
             SHOW.store(false, Ordering::SeqCst);
             TEST.store(false, Ordering::SeqCst);
             QUIT.store(false, Ordering::SeqCst);
@@ -204,6 +253,7 @@ mod imp {
         /// Used by `panel --tray-selftest` to prove the click mapping without
         /// a person clicking the icon.
         pub fn simulate_left_click(&self) {
+            super::wake();
             unsafe {
                 let _ = PostMessageW(
                     self.hwnd,
@@ -242,6 +292,14 @@ mod imp {
             None
         }
 
+        pub fn start_with(_ctx: &crate::egui::Context) -> Option<Self> {
+            None
+        }
+
+        pub fn start_with_wake(_wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+            None
+        }
+
         pub fn take_show(&self) -> bool {
             false
         }
@@ -267,7 +325,8 @@ pub use imp::Tray;
 /// tested separately, and Quit is the same `QUIT` flag the menu sets.
 #[cfg(windows)]
 pub fn selftest() -> Result<(), String> {
-    let tray = imp::Tray::start().ok_or_else(|| {
+    let ctx = crate::egui::Context::default();
+    let tray = imp::Tray::start_with(&ctx).ok_or_else(|| {
         "tray unavailable: Shell_NotifyIconW failed or the message window was not created"
             .to_owned()
     })?;
@@ -275,6 +334,9 @@ pub fn selftest() -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         if tray.take_show() {
+            if !ctx.has_requested_repaint() {
+                return Err("tray left click raised SHOW but did not wake egui".to_owned());
+            }
             drop(tray);
             return Ok(());
         }

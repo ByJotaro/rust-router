@@ -1282,6 +1282,9 @@ struct PoolSetReq {
     size: usize,
     strategy: String,
     countries: Vec<String>,
+    /// Gateway recovery spare: resize in place without persisting the
+    /// transient lane count into state.json / SQLite.
+    temporary: bool,
 }
 
 async fn v1_pool_status(State(state): State<AppState>) -> Response {
@@ -1323,7 +1326,12 @@ async fn v1_pool_set(State(state): State<AppState>, body: Bytes) -> Response {
         }
     }
     if req.size > 0 {
-        if let Err(err) = state.pool.set_size(req.size) {
+        let resized = if req.temporary {
+            state.pool.set_size_temporary(req.size)
+        } else {
+            state.pool.set_size(req.size)
+        };
+        if let Err(err) = resized {
             state.control.record_activity(
                 "pool.set",
                 format!("enabled={} size={}", req.enabled, req.size),
@@ -1435,15 +1443,34 @@ async fn v1_redraw(State(state): State<AppState>, body: Bytes) -> Response {
         port: req.port.filter(|port| *port > 0),
         id: req.id.filter(|id| !id.is_empty()),
     };
-    match state.pool.redraw(selector) {
+    let pool = state.pool.clone();
+    let result = match tokio::task::spawn_blocking(move || pool.redraw(selector)).await {
+        Ok(result) => result,
+        Err(err) => {
+            state
+                .control
+                .record_activity("pool.redraw", "", false, &err.to_string());
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error": {"code": "JOIN_ERROR", "message": err.to_string()}}),
+            );
+        }
+    };
+    match result {
         Ok(res) => {
+            let redrawn = !res.rolled_back
+                && (res.state.eq_ignore_ascii_case("up") || res.state.trim().is_empty());
             let mut body = json!({
-                "redrawn": true,
+                "redrawn": redrawn,
+                "rolled_back": res.rolled_back,
                 "slot": res.slot,
                 "id": res.id,
                 "http_addr": res.http_addr,
                 "state": res.state,
             });
+            if let Some(error) = res.error.as_ref() {
+                body["error"] = json!(error);
+            }
             if !res.public_ip.is_empty() {
                 body["public_ip"] = json!(res.public_ip);
             }
@@ -1551,6 +1578,17 @@ struct V2AcquireReq {
     ttl_s: i64,
     #[serde(default)]
     owner: String,
+    /// Gateway's proven serving lanes. When non-empty, only these may be
+    /// leased; this keeps client turns off cold lanes while recovery probes.
+    #[serde(default)]
+    preferred: Vec<String>,
+    /// Lanes the caller is actively recovering or has parked.
+    #[serde(default)]
+    excluded: Vec<String>,
+    /// Probe-only lease: allows lanes withheld by a gate 429 verdict so the
+    /// background replenisher can re-test them. Never used for client turns.
+    #[serde(default)]
+    probe: bool,
 }
 
 async fn v2_acquire(State(state): State<AppState>, body: Bytes) -> Response {
@@ -1567,12 +1605,26 @@ async fn v2_acquire(State(state): State<AppState>, body: Bytes) -> Response {
     }
     let n = req.n.clamp(1, 16) as usize;
     let ttl_s = if req.ttl_s <= 0 { 0 } else { req.ttl_s as u64 };
-    match state.pool.acquire_leases(
-        n,
-        ttl_s,
-        (!req.affinity.is_empty()).then_some(req.affinity),
-        (!req.owner.is_empty()).then_some(req.owner),
-    ) {
+    let acquired = if req.probe {
+        state.pool.acquire_leases_for_probe(
+            n,
+            ttl_s,
+            (!req.affinity.is_empty()).then_some(req.affinity),
+            (!req.owner.is_empty()).then_some(req.owner),
+            &req.preferred,
+            &req.excluded,
+        )
+    } else {
+        state.pool.acquire_leases_preferred(
+            n,
+            ttl_s,
+            (!req.affinity.is_empty()).then_some(req.affinity),
+            (!req.owner.is_empty()).then_some(req.owner),
+            &req.preferred,
+            &req.excluded,
+        )
+    };
+    match acquired {
         Ok(leases) => json_response(
             StatusCode::OK,
             &json!({"epoch": state.pool.epoch(), "leases": leases}),

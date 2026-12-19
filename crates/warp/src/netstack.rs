@@ -23,7 +23,9 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer, State as TcpState};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -31,12 +33,101 @@ use tokio_util::sync::PollSender;
 use tracing::{debug, trace, warn};
 
 use crate::account::Identity;
+use crate::masque::MasqueTunnel;
 use crate::transport::PacketTransport;
 
 const MAX_DNS_CACHE_ENTRIES: usize = 256;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const WRITE_CHUNK: usize = 16 * 1024;
 const STREAM_CHANNEL_DEPTH: usize = 8;
+/// Upper bound on configured route64 source addresses (`/56` = 256 `/64`s).
+const MAX_ROUTE64_ADDRESSES: usize = 256;
+
+/// Round-robin IPv6 source pool for the route64 lane.
+///
+/// smoltcp AnyIP mode accepts every configured source address without the
+/// 8-entry `iface-max-addr-count` limit, so each outbound connection gets its
+/// own /64 and active connections never force a burned address to be reused.
+#[derive(Debug)]
+pub(crate) struct SourcePool {
+    addresses: Vec<Ipv6Addr>,
+    active: Vec<usize>,
+    cursor: usize,
+}
+
+impl SourcePool {
+    pub(crate) fn new(addresses: Vec<Ipv6Addr>) -> Result<Self, String> {
+        if addresses.is_empty() {
+            return Err("at least one IPv6 source address is required".into());
+        }
+        if addresses.len() > MAX_ROUTE64_ADDRESSES {
+            return Err(format!(
+                "too many IPv6 source addresses ({}; max {MAX_ROUTE64_ADDRESSES})",
+                addresses.len()
+            ));
+        }
+        if addresses
+            .iter()
+            .any(|addr| addr.is_unspecified() || addr.is_loopback() || addr.is_multicast())
+        {
+            return Err("source addresses must be non-loopback IPv6 unicast".into());
+        }
+        let count = addresses.len();
+        // Start at a time-derived offset so a process restart does not begin
+        // with the same first /64s that may have been spent earlier in the day.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as usize)
+            .unwrap_or(0);
+        let cursor = seed % count;
+        Ok(Self {
+            active: vec![0; count],
+            addresses,
+            cursor,
+        })
+    }
+
+    /// One address to attach to the interface so AnyIP has a local prefix.
+    pub(crate) fn sample_address(&self) -> Ipv6Addr {
+        self.addresses[0]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cursor(&mut self, cursor: usize) {
+        self.cursor = cursor % self.addresses.len();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self, slot: usize) -> usize {
+        self.active[slot]
+    }
+
+    /// Reserve the next idle source address for one outbound connection.
+    pub(crate) fn acquire(&mut self) -> (usize, Ipv6Addr) {
+        let count = self.addresses.len();
+        for _ in 0..count {
+            let idx = self.cursor % count;
+            self.cursor = (self.cursor + 1) % count;
+            if self.active[idx] == 0 {
+                self.active[idx] += 1;
+                return (idx, self.addresses[idx]);
+            }
+        }
+        // More than 256 simultaneous dials: share the oldest index rather
+        // than blocking; the pool is still far beyond normal concurrency.
+        let idx = self.cursor % count;
+        self.cursor = (self.cursor + 1) % count;
+        self.active[idx] += 1;
+        (idx, self.addresses[idx])
+    }
+
+    /// Release one reservation taken by [`SourcePool::acquire`].
+    pub(crate) fn release(&mut self, slot: usize) {
+        if let Some(active) = self.active.get_mut(slot) {
+            *active = active.saturating_sub(1);
+        }
+    }
+}
 
 /// A stream that reads/writes through the lane's WARP tunnel.
 pub(crate) struct TunnelStream {
@@ -397,6 +488,8 @@ struct Conn {
     eof: bool,
     dial: Option<PendingDial>,
     permit: Option<OwnedSemaphorePermit>,
+    /// Source slot reserved for this connection in the route64 pool.
+    source_slot: Option<usize>,
 }
 
 struct RxTok(Vec<u8>);
@@ -450,6 +543,138 @@ impl Device for QueueDevice {
     }
 }
 
+/// The IP tunnel under a smoltcp stack: either boringtun WireGuard or a
+/// native MASQUE CONNECT-IP HTTP/2 tunnel. Both expose raw IP packets.
+enum TunnelIo {
+    Warp {
+        tunn: Tunn,
+        transport: PacketTransport,
+    },
+    Masque(MasqueTunnel),
+}
+
+impl TunnelIo {
+    async fn recv_event(
+        &mut self,
+        udp_buf: &mut [u8],
+        dst: &mut [u8],
+        rx: &mut VecDeque<Vec<u8>>,
+    ) -> io::Result<()> {
+        match self {
+            TunnelIo::Warp { tunn, transport } => {
+                let n = transport.recv(udp_buf).await.map_err(|e| {
+                    io::Error::other(format!("warp transport receive: {e}"))
+                })?;
+                let src_ip = transport.last_source();
+                match tunn.decapsulate(src_ip, &udp_buf[..n], dst) {
+                    TunnResult::WriteToTunnelV4(packet, src) => {
+                        trace!(%src, len = packet.len(), "tunnel v4 ingress");
+                        rx.push_back(packet.to_vec());
+                    }
+                    TunnResult::WriteToTunnelV6(packet, src) => {
+                        trace!(%src, len = packet.len(), "tunnel v6 ingress");
+                        rx.push_back(packet.to_vec());
+                    }
+                    TunnResult::WriteToNetwork(packet) => {
+                        let n = packet.len();
+                        send_datagram(transport, packet).await?;
+                        trace!(n, "wireguard control egress");
+                    }
+                    TunnResult::Done => {}
+                    TunnResult::Err(e) => debug!(error = ?e, "wireguard decapsulate"),
+                }
+                // Flush packets queued while the session was being set up.
+                loop {
+                    match tunn.decapsulate(None, &[], dst) {
+                        TunnResult::WriteToNetwork(packet) => {
+                            let n = packet.len();
+                            send_datagram(transport, packet).await?;
+                            trace!(n, "wireguard queued egress");
+                        }
+                        TunnResult::WriteToTunnelV4(packet, _) => {
+                            rx.push_back(packet.to_vec());
+                        }
+                        TunnResult::WriteToTunnelV6(packet, _) => {
+                            rx.push_back(packet.to_vec());
+                        }
+                        TunnResult::Done => break,
+                        TunnResult::Err(e) => {
+                            debug!(error = ?e, "wireguard queued error");
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            TunnelIo::Masque(tunnel) => match tunnel.recv_packet().await {
+                Ok(Some(packet)) => {
+                    rx.push_back(packet);
+                    Ok(())
+                }
+                Ok(None) => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "masque tunnel closed",
+                )),
+                Err(e) => Err(io::Error::other(format!("masque receive: {e}"))),
+            },
+        }
+    }
+
+    async fn send_ip(&mut self, packet: &[u8], dst: &mut [u8]) -> io::Result<()> {
+        match self {
+            TunnelIo::Warp { tunn, transport } => {
+                match tunn.encapsulate(packet, dst) {
+                    TunnResult::WriteToNetwork(encrypted) => {
+                        let n = encrypted.len();
+                        send_datagram(transport, encrypted).await?;
+                        trace!(n, ip = packet.len(), "wireguard egress");
+                    }
+                    TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                        debug!("unexpected tunnel result from encapsulate");
+                    }
+                    TunnResult::Done => {}
+                    TunnResult::Err(e) => warn!(error = ?e, "wireguard encapsulate"),
+                }
+                Ok(())
+            }
+            TunnelIo::Masque(tunnel) => tokio::time::timeout(
+                Duration::from_secs(5),
+                tunnel.send_packet(packet),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "masque send timed out after 5s",
+                )
+            })?
+            .map_err(|e| io::Error::other(format!("masque send: {e}"))),
+        }
+    }
+
+    async fn update_timers(&mut self, dst: &mut [u8]) -> io::Result<()> {
+        match self {
+            TunnelIo::Warp { tunn, transport } => loop {
+                match tunn.update_timers(dst) {
+                    TunnResult::WriteToNetwork(packet) => {
+                        let n = packet.len();
+                        send_datagram(transport, packet).await?;
+                        trace!(n, "wireguard timer egress");
+                    }
+                    TunnResult::Done => break,
+                    TunnResult::Err(e) => {
+                        debug!(error = ?e, "wireguard timer");
+                        break;
+                    }
+                    _ => break,
+                }
+            },
+            TunnelIo::Masque(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// Start the lane's stack task. The handshake has already completed; this
 /// function only wires smoltcp around the established tunnel.
 #[allow(clippy::too_many_arguments)]
@@ -468,6 +693,95 @@ pub(crate) fn spawn(
         .local_v4()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("identity v4: {e}")))?;
     let v6 = identity.local_v6();
+    spawn_tunnel(
+        Some(v4),
+        v6,
+        None,
+        TunnelIo::Warp { tunn, transport },
+        mtu,
+        tcp_buffer,
+        dial_timeout,
+        max_connections,
+        handshake_ms,
+        endpoint,
+        "warp lane stack stopped",
+    )
+}
+
+/// Start a userspace stack around an established native MASQUE tunnel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_masque(
+    v4: Ipv4Addr,
+    v6: Option<Ipv6Addr>,
+    tunnel: MasqueTunnel,
+    mtu: usize,
+    tcp_buffer: usize,
+    dial_timeout: Duration,
+    max_connections: usize,
+    handshake_ms: u64,
+    endpoint: String,
+) -> io::Result<(NetStackHandle, JoinHandle<()>)> {
+    spawn_tunnel(
+        Some(v4),
+        v6,
+        None,
+        TunnelIo::Masque(tunnel),
+        mtu,
+        tcp_buffer,
+        dial_timeout,
+        max_connections,
+        handshake_ms,
+        endpoint,
+        "masque lane stack stopped",
+    )
+}
+
+/// Start an IPv6-only stack around an established standard WireGuard
+/// session with rotating source `/64` addresses (route64 lane). No IPv4
+/// interface address or route is installed; IPv4 dials are rejected.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_route64(
+    tunn: Tunn,
+    transport: PacketTransport,
+    addresses: Vec<Ipv6Addr>,
+    mtu: usize,
+    tcp_buffer: usize,
+    dial_timeout: Duration,
+    max_connections: usize,
+    handshake_ms: u64,
+    endpoint: String,
+) -> io::Result<(NetStackHandle, JoinHandle<()>)> {
+    let pool = SourcePool::new(addresses)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    spawn_tunnel(
+        None,
+        None,
+        Some(pool),
+        TunnelIo::Warp { tunn, transport },
+        mtu,
+        tcp_buffer,
+        dial_timeout,
+        max_connections,
+        handshake_ms,
+        endpoint,
+        "route64 lane stack stopped",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tunnel(
+    v4: Option<Ipv4Addr>,
+    v6: Option<Ipv6Addr>,
+    source_pool: Option<SourcePool>,
+    tunnel: TunnelIo,
+    mtu: usize,
+    tcp_buffer: usize,
+    dial_timeout: Duration,
+    max_connections: usize,
+    handshake_ms: u64,
+    endpoint: String,
+    stop_label: &'static str,
+) -> io::Result<(NetStackHandle, JoinHandle<()>)> {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (wake_tx, wake_rx) = mpsc::channel(1);
     let alive = Arc::new(AtomicBool::new(true));
@@ -483,8 +797,8 @@ pub(crate) fn spawn(
         let result = run_stack(
             v4,
             v6,
-            tunn,
-            transport,
+            source_pool,
+            tunnel,
             mtu,
             tcp_buffer,
             dial_timeout,
@@ -496,7 +810,7 @@ pub(crate) fn spawn(
         .await;
         alive.store(false, Ordering::Release);
         if let Err(e) = result {
-            debug!(error = %e, "warp lane stack stopped");
+            debug!(error = %e, "{}", stop_label);
         }
     });
     Ok((handle, task))
@@ -511,10 +825,10 @@ async fn send_datagram(transport: &mut PacketTransport, packet: &[u8]) -> io::Re
 
 #[allow(clippy::too_many_arguments)]
 async fn run_stack(
-    v4: Ipv4Addr,
+    v4: Option<Ipv4Addr>,
     v6: Option<Ipv6Addr>,
-    mut tunn: Tunn,
-    mut transport: PacketTransport,
+    mut source_pool: Option<SourcePool>,
+    mut tunnel: TunnelIo,
     mtu: usize,
     tcp_buffer: usize,
     dial_timeout: Duration,
@@ -535,20 +849,38 @@ async fn run_stack(
         &mut dev,
         now_ms(start),
     );
+    if source_pool.is_some() {
+        // route64: accept and source from any address in the routed /56.
+        // Without AnyIP smoltcp only knows 8 local addresses and reuses a
+        // burned one under concurrency.
+        iface.set_any_ip(true);
+    }
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4), 32));
-        if let Some(v6) = v6 {
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 128));
+        if let Some(v4) = v4 {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4), 32));
+        }
+        match (&source_pool, v6) {
+            (Some(pool), _) => {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(pool.sample_address()), 128));
+            }
+            (None, Some(v6)) => {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 128));
+            }
+            (None, None) => {}
         }
     });
     // Medium::Ip never resolves a link-layer next hop; the default route only
     // has to exist for `Interface::route` to admit off-link destinations.
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv6_route(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+    if v4.is_some() {
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
+    }
+    if v6.is_some() || source_pool.is_some() {
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+    }
 
     let mut sockets = SocketSet::new(vec![]);
     let mut conns: HashMap<u64, Conn> = HashMap::new();
@@ -560,19 +892,21 @@ async fn run_stack(
 
     loop {
         let now = now_ms(start);
-        let delay = iface
-            .poll_delay(now, &sockets)
-            .map(|d| {
-                Duration::from_micros(d.total_micros())
-                    .clamp(Duration::from_millis(1), Duration::from_millis(50))
-            })
-            .unwrap_or_else(|| {
-                if conns.is_empty() {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(2)
-                }
-            });
+        let delay = if conns.is_empty() {
+            // An idle lane has no TCP sockets: waking 20x/s for every one of
+            // hundreds of lanes burns CPU with nothing to do. Incoming packets
+            // and dials still wake the select immediately; the timer only
+            // advances WireGuard keepalive/rekey timers.
+            Duration::from_secs(1)
+        } else {
+            iface
+                .poll_delay(now, &sockets)
+                .map(|d| {
+                    Duration::from_micros(d.total_micros())
+                        .clamp(Duration::from_millis(1), Duration::from_millis(50))
+                })
+                .unwrap_or(Duration::from_millis(2))
+        };
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
@@ -600,27 +934,49 @@ async fn run_stack(
                             }
                         };
                         let remote_ip = remote.ip();
-                        if remote_ip.is_ipv6() && v6.is_none() {
+                        if remote_ip.is_ipv4() && v4.is_none() {
+                            let _ = reply.send(Err(format!(
+                                "IPv4 dials are not supported on this IPv6-only lane ({remote})"
+                            )));
+                            continue;
+                        }
+                        if remote_ip.is_ipv6() && v6.is_none() && source_pool.is_none() {
                             let _ = reply.send(Err(format!(
                                 "no IPv6 source address for {remote}"
                             )));
                             continue;
                         }
+                        let (source_slot, source_addr) = match source_pool.as_mut() {
+                            Some(pool) => {
+                                let (slot, addr) = pool.acquire();
+                                (Some(slot), Some(addr))
+                            }
+                            None => (None, None),
+                        };
                         let socket = TcpSocket::new(
                             SocketBuffer::new(vec![0u8; tcp_buffer]),
                             SocketBuffer::new(vec![0u8; tcp_buffer]),
                         );
                         let handle = sockets.add(socket);
+                        let local_endpoint = IpListenEndpoint {
+                            addr: source_addr.map(IpAddress::Ipv6),
+                            port: local_port,
+                        };
                         let connect_result = {
                             let sock = sockets.get_mut::<TcpSocket>(handle);
                             sock.set_nagle_enabled(false);
                             sock.connect(
                                 iface.context(),
                                 IpEndpoint::new(IpAddress::from(remote_ip), remote.port()),
-                                local_port,
+                                local_endpoint,
                             )
                         };
                         if let Err(e) = connect_result {
+                            if let (Some(pool), Some(slot)) =
+                                (source_pool.as_mut(), source_slot)
+                            {
+                                pool.release(slot);
+                            }
                             let _ = reply.send(Err(format!("connect {remote}: {e}")));
                             sockets.remove(handle);
                             continue;
@@ -634,6 +990,7 @@ async fn run_stack(
                             read_tx,
                             pending: BytesMut::new(),
                             eof: false,
+                            source_slot,
                             dial: Some(PendingDial {
                                 reply,
                                 write_tx,
@@ -650,53 +1007,8 @@ async fn run_stack(
                 }
             }
             _ = wake_rx.recv() => {}
-            recv = transport.recv(&mut udp_buf) => {
-                match recv {
-                    Ok(n) => {
-                        let src_ip = transport.last_source();
-                        match tunn.decapsulate(src_ip, &udp_buf[..n], &mut dst) {
-                            TunnResult::WriteToTunnelV4(packet, src) => {
-                                trace!(%src, len = packet.len(), "tunnel v4 ingress");
-                                dev.rx.push_back(packet.to_vec());
-                            }
-                            TunnResult::WriteToTunnelV6(packet, src) => {
-                                trace!(%src, len = packet.len(), "tunnel v6 ingress");
-                                dev.rx.push_back(packet.to_vec());
-                            }
-                            TunnResult::WriteToNetwork(packet) => {
-                                let n = packet.len();
-                                send_datagram(&mut transport, packet).await?;
-                                trace!(n, "wireguard control egress");
-                            }
-                            TunnResult::Done => {}
-                            TunnResult::Err(e) => debug!(error = ?e, "wireguard decapsulate"),
-                        }
-                        // Flush packets queued while the session was being set up.
-                        loop {
-                            match tunn.decapsulate(None, &[], &mut dst) {
-                                TunnResult::WriteToNetwork(packet) => {
-                                    let n = packet.len();
-                                    send_datagram(&mut transport, packet).await?;
-                                    trace!(n, "wireguard queued egress");
-                                }
-                                TunnResult::WriteToTunnelV4(packet, _) => {
-                                    dev.rx.push_back(packet.to_vec());
-                                }
-                                TunnResult::WriteToTunnelV6(packet, _) => {
-                                    dev.rx.push_back(packet.to_vec());
-                                }
-                                TunnResult::Done => break,
-                                TunnResult::Err(e) => {
-                                    debug!(error = ?e, "wireguard queued error");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(io::Error::other(format!("warp transport receive: {e}")));
-                    }
-                }
+            recv = tunnel.recv_event(&mut udp_buf, &mut dst, &mut dev.rx) => {
+                recv?;
             }
             _ = tokio::time::sleep(delay) => {}
         }
@@ -705,36 +1017,27 @@ async fn run_stack(
         iface.poll(now, &mut dev, &mut sockets);
 
         while let Some(packet) = dev.tx.pop_front() {
-            match tunn.encapsulate(&packet, &mut dst) {
-                TunnResult::WriteToNetwork(encrypted) => {
-                    let n = encrypted.len();
-                    send_datagram(&mut transport, encrypted).await?;
-                    trace!(n, ip = packet.len(), "wireguard egress");
+            if let Err(err) = tunnel.send_ip(&packet, &mut dst).await {
+                // A single congested send must not tear down the whole lane
+                // stack; drop that packet and keep serving. Closed/dead
+                // tunnels still surface as fatal errors (and through
+                // recv_event on the next loop iteration).
+                if err.kind() == io::ErrorKind::TimedOut {
+                    debug!(error = %err, "tunnel send timed out; dropping packet");
+                    continue;
                 }
-                TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
-                    debug!("unexpected tunnel result from encapsulate");
-                }
-                TunnResult::Done => {}
-                TunnResult::Err(e) => warn!(error = ?e, "wireguard encapsulate"),
+                return Err(err);
             }
         }
-        loop {
-            match tunn.update_timers(&mut dst) {
-                TunnResult::WriteToNetwork(packet) => {
-                    let n = packet.len();
-                    send_datagram(&mut transport, packet).await?;
-                    trace!(n, "wireguard timer egress");
-                }
-                TunnResult::Done => break,
-                TunnResult::Err(e) => {
-                    debug!(error = ?e, "wireguard timer");
-                    break;
-                }
-                _ => break,
-            }
-        }
+        tunnel.update_timers(&mut dst).await?;
 
-        pump_conns(&mut conns, &mut sockets, &wake_keepalive, dial_timeout);
+        pump_conns(
+            &mut conns,
+            &mut sockets,
+            &wake_keepalive,
+            dial_timeout,
+            &mut source_pool,
+        );
     }
 }
 
@@ -743,6 +1046,7 @@ fn pump_conns(
     sockets: &mut SocketSet<'_>,
     wake_tx: &mpsc::Sender<()>,
     _dial_timeout: Duration,
+    source_pool: &mut Option<SourcePool>,
 ) {
     let mut remove = Vec::new();
     for (id, conn) in conns.iter_mut() {
@@ -836,6 +1140,13 @@ fn pump_conns(
     }
     for id in remove {
         if let Some(conn) = conns.remove(&id) {
+            // Free the smoltcp socket (and its two 64 KiB buffers) exactly
+            // once per Conn; duplicate ids are harmless because the map
+            // entry can only be removed once.
+            sockets.remove(conn.handle);
+            if let (Some(pool), Some(slot)) = (source_pool.as_mut(), conn.source_slot) {
+                pool.release(slot);
+            }
             if let Some(pending) = conn.dial {
                 let _ = pending
                     .reply
@@ -844,5 +1155,111 @@ fn pump_conns(
             // Dropping `read_tx` closes the host read half; dropping
             // `write_rx` makes a future host write fail.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool_addr(byte: u8) -> Ipv6Addr {
+        Ipv6Addr::new(0x2a11, 0x06c7, 0x1105, 0xda00 | byte as u16, 0, 0, 0, 2)
+    }
+
+    #[test]
+    fn source_pool_rotates_through_the_configured_prefix() {
+        let mut pool = SourcePool::new((0..10).map(pool_addr).collect()).unwrap();
+        pool.set_cursor(0);
+        let mut seen = Vec::new();
+        for _ in 0..25 {
+            let (slot, addr) = pool.acquire();
+            seen.push(addr);
+            pool.release(slot);
+        }
+        let expected: Vec<_> = (0..25).map(|i| pool_addr((i % 10) as u8)).collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn source_pool_gives_each_active_connection_a_distinct_address() {
+        let mut pool = SourcePool::new((0..12).map(pool_addr).collect()).unwrap();
+        pool.set_cursor(0);
+        let mut held = Vec::new();
+        for i in 0..12 {
+            let (slot, addr) = pool.acquire();
+            assert_eq!(slot, i);
+            assert_eq!(addr, pool_addr(i as u8));
+            held.push(slot);
+        }
+        // 13th concurrent dial shares an address instead of blocking.
+        let (shared_slot, _) = pool.acquire();
+        assert_eq!(shared_slot, 0);
+        assert_eq!(pool.active(0), 2);
+        pool.release(1);
+        let (slot, _) = pool.acquire();
+        assert_eq!(slot, 1);
+        assert_eq!(pool.active(1), 1);
+        let _ = held;
+    }
+
+    #[test]
+    fn source_pool_rejects_empty_too_many_and_invalid_addresses() {
+        assert!(SourcePool::new(Vec::new()).is_err());
+        assert!(SourcePool::new(vec![pool_addr(0); 257]).is_err());
+        assert!(SourcePool::new(vec![Ipv6Addr::LOCALHOST]).is_err());
+        assert!(SourcePool::new(vec![Ipv6Addr::UNSPECIFIED]).is_err());
+        assert!(SourcePool::new(vec!["ff02::1".parse().unwrap()]).is_err());
+    }
+
+    #[test]
+    fn pump_conns_frees_socket_and_fails_pending_dial_once() {
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(TcpSocket::new(
+            SocketBuffer::new(vec![0u8; 2048]),
+            SocketBuffer::new(vec![0u8; 2048]),
+        ));
+        let (write_tx, write_rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+        let (read_tx, read_rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        let mut conns = HashMap::new();
+        conns.insert(
+            7u64,
+            Conn {
+                handle,
+                write_rx,
+                read_tx,
+                pending: BytesMut::new(),
+                eof: false,
+                source_slot: None,
+                dial: Some(PendingDial {
+                    reply: reply_tx,
+                    write_tx,
+                    read_rx,
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                    remote: "198.51.100.1:80".parse().unwrap(),
+                    permit,
+                }),
+                permit: None,
+            },
+        );
+        let (wake_tx, _wake_rx) = mpsc::channel(1);
+        // A fresh TcpSocket is Closed while its dial is still pending, so
+        // pump_conns queues the same id twice. The socket must still be
+        // removed exactly once and the pending dial answered with an error.
+        pump_conns(
+            &mut conns,
+            &mut sockets,
+            &wake_tx,
+            Duration::from_secs(20),
+            &mut None,
+        );
+        assert!(conns.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+        let result = reply_rx
+            .try_recv()
+            .expect("pending dial must be answered on removal");
+        assert!(result.is_err());
     }
 }

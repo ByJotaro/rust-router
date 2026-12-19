@@ -27,7 +27,7 @@ pub use client::{GateBody, GateClient, GateRequest, GateResponse, GateTimeouts, 
 pub use headers::{
     capture_client_headers, client_session, opencode_cli_headers, opencode_request_head,
     CHAT_COMPLETIONS_PATH, CHAT_COMPLETIONS_PATH_2X, OPENCODE_HEADER_ALLOW, OPENCODE_PROJECT_2X,
-    OPENCODE_UA_2X, SESSION_HEADER_ALIASES,
+    OPENCODE_UA_2X, OPENCODE_UA_CANDIDATES, SESSION_HEADER_ALIASES,
 };
 pub use probe::{probe_lane, LaneProbe, PROBE_PEEK_BYTES};
 pub use session::{

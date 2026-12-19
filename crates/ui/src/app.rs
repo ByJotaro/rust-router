@@ -3,8 +3,9 @@
 //! Rendering is pure egui: [`PanelApp::ui`] can run inside eframe, inside
 //! `egui_kittest`, or headless (no window) for CI and memory measurements.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,51 @@ use crate::theme::{self, Palette, CORNER, CORNER_SM, PALETTE};
 use crate::usage::UsageState;
 use crate::widgets::{badge, bar, caption, card, dot, hline, kpi, kv, section};
 use crate::{EFRAME_VERSION, EGUI_VERSION, UI_VERSION};
+
+/// Process-wide close request for the native panel. The console signal watcher
+/// sets it when the backend also receives Ctrl+C; embedded backends may call
+/// [`request_shutdown`] directly. Headless runs never consume it.
+static GUI_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static GUI_SHUTDOWN_WAKE: Mutex<Option<egui::Context>> = Mutex::new(None);
+static GUI_SIGNAL_WATCHER: Once = Once::new();
+
+pub fn request_shutdown() {
+    GUI_SHUTDOWN.store(true, Ordering::SeqCst);
+    let wake = GUI_SHUTDOWN_WAKE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(ctx) = wake {
+        ctx.request_repaint();
+    }
+}
+
+fn shutdown_requested() -> bool {
+    GUI_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+fn install_gui_shutdown(ctx: &egui::Context) {
+    if let Ok(mut guard) = GUI_SHUTDOWN_WAKE.lock() {
+        *guard = Some(ctx.clone());
+    }
+    GUI_SIGNAL_WATCHER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("rr-ui-signal".into())
+            .spawn(|| {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        request_shutdown();
+                    }
+                });
+            });
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -543,6 +589,7 @@ pub struct PanelApp {
     pool: PoolUi,
     tray: Option<crate::tray::Tray>,
     quitting: bool,
+    gui_mode: bool,
     stack_script: Option<String>,
     autostart_status: Option<AutostartStatus>,
     autostart_checked: bool,
@@ -670,6 +717,7 @@ impl PanelApp {
             pool: PoolUi::default(),
             tray: None,
             quitting: false,
+            gui_mode: false,
             stack_script: None,
             autostart_status: None,
             autostart_checked: false,
@@ -705,7 +753,50 @@ impl PanelApp {
         self.tray = tray;
     }
 
+    /// Mark the app as running in a native window and install the egui wake
+    /// for the live session plus the console signal watcher.
+    pub(crate) fn enable_gui_mode(&mut self, ctx: &egui::Context) {
+        self.gui_mode = true;
+        self.install_remote_wake(ctx);
+        install_gui_shutdown(ctx);
+    }
+
+    fn install_remote_wake(&self, ctx: &egui::Context) {
+        if let Backend::Remote(session) = &self.backend {
+            if !session.has_wake() {
+                let ctx = ctx.clone();
+                session.set_wake(Arc::new(move || ctx.request_repaint()));
+            }
+        }
+    }
+
+    /// Close the native viewport when the process/backend asks to stop, so the
+    /// GUI never keeps running against a dead backend. Headless runs leave
+    /// `gui_mode` false and are unaffected.
+    fn poll_shutdown(&mut self, ctx: &egui::Context) {
+        if !self.gui_mode {
+            return;
+        }
+        let backend_ended = match &self.backend {
+            Backend::Remote(session) => {
+                session.is_finalized() || self.conn == Some(ConnectionState::Stopped)
+            }
+            _ => false,
+        };
+        if shutdown_requested() || backend_ended {
+            self.quitting = true;
+            self.tray = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn poll_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            return;
+        }
+        // Standalone `wpanel`-style hosts may have created the tray before an
+        // egui context existed; keep the shared wake pointed at this window.
+        crate::tray::set_wake(ctx);
         let Some(tray) = self.tray.as_ref() else {
             return;
         };
@@ -1127,6 +1218,7 @@ impl PanelApp {
     }
 
     fn poll_remote(&mut self, ctx: &egui::Context) {
+        self.install_remote_wake(ctx);
         let had_messages = self.drain_remote();
         if had_messages {
             ctx.request_repaint();
@@ -1211,7 +1303,11 @@ impl PanelApp {
                     self.pool.apply_snapshot(*snapshot);
                 }
                 PoolMsg::ActionDone(action, Ok(text)) => {
-                    self.pool.busy = None;
+                    // The pool worker always refreshes right after an action;
+                    // stay busy until that snapshot lands so the periodic timer
+                    // cannot queue a duplicate full fetch.
+                    self.pool.busy = Some("pool snapshot");
+                    self.pool.last_refresh = Instant::now();
                     self.pool.action_status = Some(StatusMsg {
                         text: format!("{}: {text}", action.name()),
                         ok: true,
@@ -1219,7 +1315,8 @@ impl PanelApp {
                     self.pool.error = None;
                 }
                 PoolMsg::ActionDone(action, Err(err)) => {
-                    self.pool.busy = None;
+                    self.pool.busy = Some("pool snapshot");
+                    self.pool.last_refresh = Instant::now();
                     self.pool.error = Some(err.to_string());
                     self.pool.action_status = Some(StatusMsg {
                         text: format!("{}: {err}", action.name()),
@@ -1241,24 +1338,26 @@ impl PanelApp {
             self.pool.apply_snapshot(snapshot);
             return;
         }
-        let requested = if let PoolBackend::Remote(session) = &self.pool.backend {
-            session.request_refresh()
-        } else {
-            false
+        if matches!(&self.pool.backend, PoolBackend::None) {
+            self.pool.error =
+                Some("pool API is not configured: use --pool-api/RR_POOL_URL".to_owned());
+            return;
+        }
+        // Never queue a second refresh behind an in-flight snapshot or action;
+        // the worker answers every action with a fresh snapshot of its own.
+        if self.pool.busy.is_some() {
+            return;
+        }
+        let requested = match &self.pool.backend {
+            PoolBackend::Remote(session) => session.request_refresh(),
+            _ => false,
         };
-        match &self.pool.backend {
-            PoolBackend::None => {
-                self.pool.error =
-                    Some("pool API is not configured: use --pool-api/RR_POOL_URL".to_owned());
-            }
-            PoolBackend::Remote(_) if requested && self.pool.busy.is_none() => {
-                self.pool.busy = Some("pool snapshot");
-            }
-            PoolBackend::Remote(_) if !requested => {
-                self.pool.error = Some("pool API session stopped".to_owned());
-                self.pool.conn = PoolConnectionState::Stopped;
-            }
-            _ => {}
+        if requested {
+            self.pool.busy = Some("pool snapshot");
+        } else {
+            self.pool.error = Some("pool API session stopped".to_owned());
+            self.pool.conn = PoolConnectionState::Stopped;
+            self.pool.last_refresh = Instant::now();
         }
     }
 
@@ -2131,6 +2230,9 @@ impl PanelApp {
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.configure(&ctx);
+        let active = crate::home::window_active(&ctx);
+        let visible = crate::home::window_visible(&ctx);
+        self.poll_shutdown(&ctx);
         self.poll_tray(&ctx);
         self.poll_tasks();
         self.poll_events();
@@ -2143,22 +2245,66 @@ impl PanelApp {
         {
             self.spawn(Task::Snapshot);
         }
-        if !matches!(&self.pool.backend, PoolBackend::None)
-            && self.pool.busy.is_none()
-            && self.pool.last_refresh.elapsed() >= Duration::from_secs(3)
-        {
-            self.refresh_pool();
-        }
-        if matches!(self.backend, Backend::Remote(_)) {
-            // Keep connection age/retry indicators live even when no events
-            // arrive; 2 Hz is cheap and does not repaint the network thread.
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
         if let Some(text) = self.pending_clipboard.take() {
             ctx.copy_text(text);
         }
 
         self.nav2(ui);
+        let pool_view = matches!(self.screen, Screen::Pool | Screen::Network);
+        if active
+            && pool_view
+            && !matches!(&self.pool.backend, PoolBackend::None)
+            && self.pool.busy.is_none()
+            && self.pool.last_refresh.elapsed() >= Duration::from_secs(3)
+        {
+            self.refresh_pool();
+        }
+        // Timed wakes only where work is actually pending. Ambient pulses
+        // schedule their own ~6 fps frames via `request_ambient_repaint`; the
+        // rest keep transitions and async channel/fetch replies flowing without
+        // the old unconditional 500 ms full-shell repaint.
+        if active {
+            if self.screen_started.elapsed() < Duration::from_millis(240) {
+                ctx.request_repaint_after(crate::home::AMBIENT_FRAME);
+            }
+            if self.busy.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if matches!(self.pool.busy, Some("pool snapshot")) {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if matches!(&self.backend, Backend::Remote(_)) {
+                // Live snapshots and SSE frames arrive on a background channel;
+                // the session wakes egui directly and this 500 ms safety tick
+                // covers coalesced wakes without an unconditional idle loop.
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            if matches!(&self.backend, Backend::Local(_))
+                && self.auto_refresh
+                && self.busy.is_none()
+            {
+                let wait = Duration::from_secs(self.prefs.refresh_s.max(1))
+                    .saturating_sub(self.last_refresh.elapsed());
+                ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
+            }
+            if pool_view
+                && !matches!(&self.pool.backend, PoolBackend::None)
+                && self.pool.busy.is_none()
+            {
+                let wait = Duration::from_secs(3).saturating_sub(self.pool.last_refresh.elapsed());
+                ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
+            }
+        } else {
+            if visible && matches!(&self.backend, Backend::Remote(_)) {
+                // Drain the async live channel while the window is visible but
+                // unfocused at a low cadence instead of the old unconditional 2 Hz.
+                ctx.request_repaint_after(Duration::from_millis(2000));
+            }
+            if self.tray.is_some() {
+                // Hidden/minimized windows must still service tray actions.
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
         let p = self.palette;
         let screen = self.screen;
         egui::CentralPanel::default()
@@ -2395,11 +2541,7 @@ impl PanelApp {
             };
             let (pool_up, pool_total, pool_sub, pool_ok) = if let Some(live) = live_pool {
                 let up = live.up();
-                let total = if live.size > 0 {
-                    live.size
-                } else {
-                    live.backends.len()
-                };
+                let total = live.size.max(live.backends.len());
                 let unique = live_status.map(|status| status.pool_unique).unwrap_or(0);
                 (
                     up,
@@ -5882,22 +6024,27 @@ impl PanelApp {
             .iter()
             .filter(|row| journal_matches(row, &self.journal.local_q))
             .collect();
+        // Slow is a relative TTFB outlier, not a fixed millisecond wall:
+        // the live fleet's healthy first-token latency moves during the day,
+        // so a static 2.5 s cutoff marked almost every normal turn slow.
+        // Classify against the current page so normal traffic stays white.
+        let thresholds = JournalThresholds::from_rows(&display_rows);
         let counts = [
             searched
                 .iter()
-                .filter(|row| journal_level(row) == JournalLevel::Ok)
+                .filter(|row| thresholds.level(row) == JournalLevel::Ok)
                 .count(),
             searched
                 .iter()
-                .filter(|row| journal_level(row) == JournalLevel::Retry)
+                .filter(|row| thresholds.level(row) == JournalLevel::Retry)
                 .count(),
             searched
                 .iter()
-                .filter(|row| journal_level(row) == JournalLevel::Warn)
+                .filter(|row| thresholds.level(row) == JournalLevel::Warn)
                 .count(),
             searched
                 .iter()
-                .filter(|row| journal_level(row) == JournalLevel::Err)
+                .filter(|row| thresholds.level(row) == JournalLevel::Err)
                 .count(),
         ];
         ui.horizontal_wrapped(|ui| {
@@ -6113,14 +6260,14 @@ impl PanelApp {
         let visible: Vec<&RequestRow> = searched
             .iter()
             .copied()
-            .filter(|row| match journal_level(row) {
+            .filter(|row| match thresholds.level(row) {
                 JournalLevel::Ok => !self.journal.hide_ok,
                 JournalLevel::Retry => !self.journal.hide_retry,
                 JournalLevel::Warn => !self.journal.hide_warn,
                 JournalLevel::Err => !self.journal.hide_err,
             })
             .collect();
-        journal_ribbon(ui, p, lang, &visible);
+        journal_ribbon(ui, p, lang, &visible, thresholds);
         let rows = visible;
         ui.scope(|ui| {
             ui.set_min_width(ui.available_width());
@@ -6131,16 +6278,18 @@ impl PanelApp {
             // layout gave MODEL 638 px and left every numeric header
             // left-aligned in an otherwise numeric table.
             let table_w = ui.available_width().max(640.0);
-            let fixed = 62.0 + 74.0 + 140.0 + 86.0 + 156.0 + 60.0 + 74.0 + 44.0;
-            let widths: [f32; 9] = [
+            let fixed =
+                62.0 + 74.0 + 132.0 + 82.0 + 148.0 + 60.0 + 68.0 + 66.0 + 44.0;
+            let widths: [f32; 10] = [
                 62.0,
                 74.0,
                 (table_w - fixed).max(220.0),
-                140.0,
-                86.0,
-                156.0,
+                132.0,
+                82.0,
+                148.0,
                 60.0,
-                74.0,
+                68.0,
+                66.0,
                 44.0,
             ];
             let total_w: f32 = widths.iter().sum();
@@ -6155,6 +6304,7 @@ impl PanelApp {
                     "IP",
                     tr(lang, "ДЛИТ.", "DUR."),
                     tr(lang, "ТОКЕНЫ", "TOKENS"),
+                    tr(lang, "ТОК/С", "TOK/S"),
                     "HTTP",
                 ]
                 .into_iter()
@@ -6182,7 +6332,7 @@ impl PanelApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for row in rows.iter().copied() {
-                        let level = journal_level(row);
+                        let level = thresholds.level(row);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             journal_cell(ui, widths[0], |ui| {
@@ -6244,10 +6394,10 @@ impl PanelApp {
                                 ui.label(mono(
                                     &human_ms(duration),
                                     10.0,
-                                    if level == JournalLevel::Warn || level == JournalLevel::Err {
-                                        p.warn
-                                    } else {
-                                        p.faint
+                                    match level {
+                                        JournalLevel::Warn => p.dim,
+                                        JournalLevel::Err => p.err,
+                                        _ => p.faint,
                                     },
                                 ));
                             });
@@ -6264,6 +6414,17 @@ impl PanelApp {
                                 ));
                             });
                             journal_cell_right(ui, widths[8], |ui| {
+                                let tps = journal_tokens_per_sec(row)
+                                    .map(|value| format!("{value:.1}"))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                ui.label(mono(&tps, 10.0, p.dim)).on_hover_text(format!(
+                                    "output tokens/sec · {} tok / {} gen ms (ttfb {} ms)",
+                                    row.completion,
+                                    journal_generation_ms(row),
+                                    row.ttfb_ms
+                                ));
+                            });
+                            journal_cell_right(ui, widths[9], |ui| {
                                 let http = if row.http_status > 0 {
                                     row.http_status.to_string()
                                 } else {
@@ -10563,9 +10724,12 @@ enum JournalLevel {
 
 fn journal_color(level: JournalLevel, p: &Palette) -> Color32 {
     match level {
-        JournalLevel::Ok => p.ok,
+        // A normal turn is neutral white; the status chip must not paint
+        // healthy traffic green and make the table look like an alarm wall.
+        JournalLevel::Ok => p.text,
         JournalLevel::Retry => p.retry,
-        JournalLevel::Warn => p.warn,
+        // Slow is a quiet grey next to a normal row, not an amber alarm.
+        JournalLevel::Warn => p.dim,
         JournalLevel::Err => p.err,
     }
 }
@@ -10579,15 +10743,91 @@ fn journal_level_label(level: JournalLevel, lang: Lang) -> &'static str {
     }
 }
 
-fn journal_level(row: &RequestRow) -> JournalLevel {
+/// Generation window used for tokens/sec: total duration minus time to
+/// first token when TTFB was measured. Falls back to the full duration for
+/// legacy rows, non-stream calls and malformed timings.
+fn journal_generation_ms(row: &RequestRow) -> u64 {
+    const MIN_STREAM_WINDOW_MS: u64 = 250;
+    let ttfb = row.ttfb_ms.max(0) as u64;
+    if ttfb > 0 && row.duration_ms > ttfb.saturating_add(MIN_STREAM_WINDOW_MS) {
+        row.duration_ms - ttfb
+    } else {
+        // Non-stream requests record TTFB at response delivery, so
+        // duration - ttfb is only handler overhead (0–100 ms). Dividing
+        // thousands of tokens by that made the journal show ~100k tok/s.
+        row.duration_ms
+    }
+}
+
+/// Average output tokens per second for the journal row. `None` when no
+/// completion tokens or no generation time were recorded.
+fn journal_tokens_per_sec(row: &RequestRow) -> Option<f64> {
+    if row.completion == 0 {
+        return None;
+    }
+    let gen_ms = journal_generation_ms(row);
+    if gen_ms == 0 {
+        return None;
+    }
+    Some(row.completion as f64 / (gen_ms as f64 / 1000.0))
+}
+
+/// Status classification before the relative TTFB check. Only real failures
+/// and retries leave the neutral `ok` bucket.
+fn journal_base_level(row: &RequestRow) -> JournalLevel {
     if !row.ok() || row.http_status >= 400 {
         JournalLevel::Err
     } else if row.attempts > 1 || row.retry_ms > 0 {
         JournalLevel::Retry
-    } else if row.duration_ms >= 2_500 || row.waited_ms >= 3_000 {
-        JournalLevel::Warn
     } else {
         JournalLevel::Ok
+    }
+}
+
+/// Relative slow-request threshold for the current journal page. TTFB is
+/// the only input: total request duration is dominated by model generation
+/// and must never decide whether a turn is marked slow. Legacy rows without
+/// a TTFB stay neutral, and a page needs enough samples for a p90 to mean
+/// anything.
+#[derive(Clone, Copy, Debug, Default)]
+struct JournalThresholds {
+    slow_ttfb_ms: Option<u64>,
+}
+
+impl JournalThresholds {
+    fn from_rows(rows: &[RequestRow]) -> Self {
+        let mut samples: Vec<u64> = rows
+            .iter()
+            .filter(|row| journal_base_level(row) == JournalLevel::Ok)
+            .filter(|row| row.ttfb_ms > 0)
+            .map(|row| row.ttfb_ms as u64)
+            .collect();
+        if samples.len() < 4 {
+            return Self::default();
+        }
+        samples.sort_unstable();
+        let p50 = percentile_ms(&samples, 0.50);
+        let p90 = percentile_ms(&samples, 0.90);
+        // p90 alone can be low on an all-fast page; requiring a 2x jump over
+        // the median keeps ordinary jitter out of the slow bucket while a
+        // genuinely stalled turn still lands above both bounds.
+        let threshold = p90.max(p50.saturating_mul(2));
+        Self {
+            slow_ttfb_ms: (threshold > 0).then_some(threshold),
+        }
+    }
+
+    fn level(&self, row: &RequestRow) -> JournalLevel {
+        let base = journal_base_level(row);
+        if base == JournalLevel::Ok && row.ttfb_ms > 0 {
+            if self
+                .slow_ttfb_ms
+                .is_some_and(|threshold| row.ttfb_ms as u64 > threshold)
+            {
+                return JournalLevel::Warn;
+            }
+        }
+        base
     }
 }
 
@@ -10722,9 +10962,10 @@ fn journal_status_chip(
         .min_size(egui::vec2(58.0, 20.0)),
     )
     .on_hover_text(format!(
-        "HTTP {} · attempts {} · wait {} · retry {}\n{}\n{}\n{}\n{}",
+        "HTTP {} · attempts {} · ttfb {} ms · wait {} · retry {}\n{}\n{}\n{}\n{}",
         row.http_status,
         row.attempts,
+        row.ttfb_ms,
         row.waited_ms,
         row.retry_ms,
         row.status,
@@ -10744,7 +10985,13 @@ fn percentile_ms(values: &[u64], q: f64) -> u64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
-fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
+fn journal_ribbon(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    rows: &[&RequestRow],
+    thresholds: JournalThresholds,
+) {
     let ok_2xx = rows
         .iter()
         .filter(|row| (200..300).contains(&row.http_status))
@@ -10835,15 +11082,9 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
                     JournalLevel::Retry,
                     JournalLevel::Ok,
                 ] {
-                    let present = ordered.iter().any(|row| {
-                        matches!(
-                            (journal_level(row), level),
-                            (JournalLevel::Err, JournalLevel::Err)
-                                | (JournalLevel::Warn, JournalLevel::Warn)
-                                | (JournalLevel::Retry, JournalLevel::Retry)
-                                | (JournalLevel::Ok, JournalLevel::Ok)
-                        )
-                    });
+                    let present = ordered
+                        .iter()
+                        .any(|row| thresholds.level(row) == level);
                     if !present {
                         continue;
                     }
@@ -10878,7 +11119,7 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
                         egui::pos2(x1, strip.bottom() - 1.0),
                     ),
                     0.0,
-                    journal_color(journal_level(row), p),
+                    journal_color(thresholds.level(row), p),
                 );
             }
         }
@@ -10924,7 +11165,7 @@ fn journal_ribbon(ui: &mut Ui, p: &Palette, lang: Lang, rows: &[&RequestRow]) {
                     egui::pos2(x + bar_width - 1.0, plot.bottom()),
                 ),
                 CornerRadius::same(1),
-                journal_color(journal_level(row), p).gamma_multiply(0.78),
+                journal_color(thresholds.level(row), p).gamma_multiply(0.78),
             );
         }
         let labels = [
@@ -12603,8 +12844,9 @@ pub fn run_native_with(app: PanelApp, requested: RendererChoice) -> eframe::Resu
             // The style is applied on the first update; nothing here needs a
             // WebView or a backend binding.
             app.configure(&cc.egui_ctx);
+            app.enable_gui_mode(&cc.egui_ctx);
             if std::env::var_os("RR_PANEL_NO_TRAY").is_none() {
-                app.attach_tray(crate::tray::Tray::start());
+                app.attach_tray(crate::tray::Tray::start_with(&cc.egui_ctx));
             }
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -13136,5 +13378,94 @@ mod tests {
         );
         #[cfg(not(windows))]
         assert!(software.note.contains("llvmpipe"));
+    }
+
+    #[test]
+    fn journal_level_uses_ttfb_not_total_duration() {
+        let thresholds = JournalThresholds {
+            slow_ttfb_ms: Some(2_500),
+        };
+        let mut row = RequestRow {
+            status: "ok".into(),
+            http_status: 200,
+            attempts: 1,
+            duration_ms: 12_000,
+            ttfb_ms: 800,
+            ..Default::default()
+        };
+        assert_eq!(thresholds.level(&row), JournalLevel::Ok);
+        row.ttfb_ms = 3_000;
+        assert_eq!(thresholds.level(&row), JournalLevel::Warn);
+        row.attempts = 2;
+        assert_eq!(thresholds.level(&row), JournalLevel::Retry);
+        row.http_status = 429;
+        assert_eq!(thresholds.level(&row), JournalLevel::Err);
+        // A legacy row has no TTFB; its long total duration must not be used
+        // as a substitute and must stay neutral.
+        let legacy = RequestRow {
+            status: "ok".into(),
+            http_status: 200,
+            attempts: 1,
+            duration_ms: 15_000,
+            ttfb_ms: 0,
+            ..Default::default()
+        };
+        assert_eq!(thresholds.level(&legacy), JournalLevel::Ok);
+    }
+
+    #[test]
+    fn journal_slow_threshold_is_a_relative_ttfb_outlier() {
+        let mut rows: Vec<RequestRow> = (0..9)
+            .map(|i| RequestRow {
+                status: "ok".into(),
+                http_status: 200,
+                attempts: 1,
+                duration_ms: 1_000 + i as u64 * 1_000,
+                ttfb_ms: 200 + i as i64 * 20,
+                ..Default::default()
+            })
+            .collect();
+        rows.push(RequestRow {
+            status: "ok".into(),
+            http_status: 200,
+            attempts: 1,
+            duration_ms: 6_000,
+            ttfb_ms: 5_000,
+            ..Default::default()
+        });
+        let thresholds = JournalThresholds::from_rows(&rows);
+        assert!(thresholds.slow_ttfb_ms.is_some());
+        assert_eq!(thresholds.level(&rows[0]), JournalLevel::Ok);
+        assert_eq!(thresholds.level(&rows[9]), JournalLevel::Warn);
+        assert_eq!(thresholds.level(&rows[8]), JournalLevel::Ok);
+    }
+
+    #[test]
+    fn journal_tokens_per_second_uses_generation_window() {
+        let row = RequestRow {
+            completion: 100,
+            duration_ms: 2_500,
+            ttfb_ms: 500,
+            ..Default::default()
+        };
+        let tps = journal_tokens_per_sec(&row).expect("tokens/sec");
+        assert!((tps - 50.0).abs() < 1e-6, "100 tok / 2.0 s = 50 tok/s, got {tps}");
+        let no_tokens = RequestRow {
+            completion: 0,
+            duration_ms: 1_000,
+            ..Default::default()
+        };
+        assert!(journal_tokens_per_sec(&no_tokens).is_none());
+        // Non-stream delivery: ttfb ≈ duration (handler overhead only) must
+        // use the full duration, not a ~50 ms denominator.
+        let non_stream = RequestRow {
+            completion: 1_000,
+            duration_ms: 15_000,
+            ttfb_ms: 14_950,
+            ..Default::default()
+        };
+        let tps = journal_tokens_per_sec(&non_stream).expect("tokens/sec");
+        assert!(tps < 100.0, "must not explode on delivery-time TTFB: {tps}");
+        assert!((tps - 1000.0 / 15.0).abs() < 1e-6, "got {tps}");
     }
 }

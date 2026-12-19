@@ -55,12 +55,27 @@ AR_ARGS = [
     "--no-mock",
     "--allow-live-ports",
     "--stack-script", str(SCRIPTS / "start-rust-stack.ps1"),
+    # A watcher repair must restore the operator-facing panel, not a headless
+    # daemon: --gui is part of the live process contract.
+    "--gui",
 ]
 WR_ARGS = [
     "--config", str(W_CFG),
     "--data-root", str(W_DATA),
     "--allow-live-ports",
+    "--gui",
 ]
+
+# QA hooks (screenshot/offscreen/exit-after) live in the OMP shell environment.
+# A repair spawned from the watcher inherits them, which would make the freshly
+# restarted panel save one frame and exit. Scrub them for live children.
+PANEL_TEST_ENV = (
+    "RR_PANEL_SHOT",
+    "RR_PANEL_SHOT_FRAME",
+    "RR_PANEL_EXIT_AFTER_MS",
+    "RR_PANEL_OFFSCREEN",
+    "RR_PANEL_NO_TRAY",
+)
 
 last_repair = 0.0
 last_state = ""
@@ -143,6 +158,8 @@ def kill_named(name: str):
 
 def spawn(exe: Path, args: list[str], err_path: Path, env_extra: dict[str, str]):
     env = os.environ.copy()
+    for name in PANEL_TEST_ENV:
+        env.pop(name, None)
     env.update(env_extra)
     LOGS.mkdir(parents=True, exist_ok=True)
     out = open(LOGS / (exe.stem + "-live.out.log"), "ab")
@@ -166,7 +183,15 @@ def start_arouter():
     log("START arouter.exe")
 
 
-def start_wrouter():
+last_wspawn = 0.0
+
+
+def start_wrouter(force: bool = False):
+    global last_wspawn
+    now = time.time()
+    if not force and now - last_wspawn < 15:
+        return
+    last_wspawn = now
     spawn(DIST / "wrouter.exe", WR_ARGS, LOGS / "wrouter-live.err.log", {"WROUTER_ALLOW_LIVE_PORTS": "1"})
     log("START wrouter.exe")
 
@@ -194,14 +219,30 @@ def restart_wrouter(reason: str):
     log(f"REPAIR wrouter ({reason})")
     kill_named("wrouter.exe")
     time.sleep(0.6)
-    start_wrouter()
+    # Explicit restart must respawn even if start_wrouter ran <15 s ago.
+    start_wrouter(force=True)
 
 
 def seed_gate_state():
     try:
         STATE.mkdir(parents=True, exist_ok=True)
-        BYPASS.write_text(json.dumps({"ua": "", "kit": "camel"}), encoding="utf-8")
-        GATE_OK.write_text(json.dumps({"static-r64": int(time.time() * 1000)}), encoding="utf-8")
+        bypass = {"ua": "", "kit": "camel"}
+        try:
+            existing = json.loads(BYPASS.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                bypass.update(existing)
+        except (OSError, ValueError):
+            pass
+        BYPASS.write_text(json.dumps(bypass), encoding="utf-8")
+        gate = {}
+        try:
+            existing_gate = json.loads(GATE_OK.read_text(encoding="utf-8"))
+            if isinstance(existing_gate, dict):
+                gate.update(existing_gate)
+        except (OSError, ValueError):
+            pass
+        gate["static-r64"] = int(time.time() * 1000)
+        GATE_OK.write_text(json.dumps(gate), encoding="utf-8")
     except OSError as e:
         log(f"seed state failed: {e}")
 
