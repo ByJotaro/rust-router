@@ -1,0 +1,552 @@
+"""Watcher for the live Rust router stack and active OMP sessions.
+
+Every tick it:
+  * ensures arouter.exe / wrouter.exe are alive;
+  * reads arouter.db (last 60 requests) and watches for 429 / no-serving bursts;
+  * keeps static-r64 (route64 /56) unblocked in the pool and gate book;
+  * probes the route64 front directly with Bun to distinguish a provider quota
+    wall from a gateway bug, and repairs the gateway state when direct works;
+  * reports active OMP sessions and whether their recent tail contains errors.
+
+Runs hidden under pythonw (no console window), single instance via pidfile.
+"""
+import datetime
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import psutil
+
+ROOT = Path(r"D:\С_PROJECTS\rust-router")
+DIST = ROOT / "dist"
+SCRIPTS = ROOT / "scripts"
+STATE = Path(r"D:\rust-router\ai-router\state")
+LOGS = Path(r"D:\rust-router\logs")
+AR_CFG = Path(r"C:\Users\jotaro\AppData\Local\ai-router\config.yaml")
+W_CFG = Path(r"D:\rust-router\warp-router\config.yaml")
+W_DATA = Path(r"D:\rust-router\warp-router\state")
+AR_DATA = STATE
+DB = STATE / "arouter.db"
+GATE_OK = STATE / "gate_ok.json"
+BYPASS = STATE / "bypass_override.json"
+PIDFILE = LOGS / "route429-watcher.pid"
+STATEFILE = LOGS / "route429-watcher-state.json"
+LOG = LOGS / "route429-watcher.log"
+POOL_API = "http://127.0.0.1:8787"
+BUN = r"C:\Users\jotaro\.bun\bin\bun.exe"
+PROBE = SCRIPTS / "route64_probe.mjs"
+SESSIONS = Path(r"C:\Users\jotaro\.omp\agent\sessions")
+CREATE_NO_WINDOW = 0x08000000
+
+AR_ARGS = [
+    "--config", str(AR_CFG),
+    "--listen", "127.0.0.1:9001",
+    "--ui-listen", "127.0.0.1:9002",
+    "--data-root", str(AR_DATA),
+    "--pool-url", POOL_API,
+    "--pool-token", "__TOKEN__",
+    "--pool-api", "v2",
+    "--no-mock",
+    "--allow-live-ports",
+    "--stack-script", str(SCRIPTS / "start-rust-stack.ps1"),
+]
+WR_ARGS = [
+    "--config", str(W_CFG),
+    "--data-root", str(W_DATA),
+    "--allow-live-ports",
+]
+
+last_repair = 0.0
+last_state = ""
+last_summary = 0.0
+last_probe = 0.0
+last_probe_result = None
+pool_fail_ticks = 0
+lane_down_ticks = 0
+last_wrestart = 0.0
+last_session_scan = 0.0
+last_sessions = (0, [], [])
+HOOK_QUEUE = Path(r"C:\Users\jotaro\AppData\Local\mlink\hook_queue.json")
+last_nudged: dict[str, float] = {}
+
+
+def log(msg: str) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        if LOG.exists() and LOG.stat().st_size > 5 * 1024 * 1024:
+            bak = LOG.with_suffix(".log.1")
+            try:
+                if bak.exists():
+                    bak.unlink()
+                LOG.rename(bak)
+            except OSError:
+                pass
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(f"{stamp} {msg}\n")
+    except OSError:
+        pass
+
+
+def pool_token() -> str:
+    try:
+        m = re.search(r"(?m)^\s*auth_token:\s*(\S+)", W_CFG.read_text(encoding="utf-8"))
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
+
+
+def http_json(url: str, method: str = "GET", body: dict | None = None, token: str = ""):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=4) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def go_stack_alive() -> bool:
+    """A rollback Go stack owns the live ports; never fight it with Rust."""
+    return bool(procs_named("warp-router.exe") or procs_named("ai-router.exe"))
+
+
+def procs_named(name: str):
+    out = []
+    low = name.lower()
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if (p.info.get("name") or "").lower() == low:
+                out.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
+
+
+def kill_named(name: str):
+    for p in procs_named(name):
+        try:
+            p.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    deadline = time.time() + 5
+    while time.time() < deadline and procs_named(name):
+        time.sleep(0.2)
+
+
+def spawn(exe: Path, args: list[str], err_path: Path, env_extra: dict[str, str]):
+    env = os.environ.copy()
+    env.update(env_extra)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    out = open(LOGS / (exe.stem + "-live.out.log"), "ab")
+    err = open(err_path, "ab")
+    subprocess.Popen(
+        [str(exe)] + args,
+        cwd=str(ROOT),
+        env=env,
+        stdout=out,
+        stderr=err,
+        stdin=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+        close_fds=True,
+    )
+
+
+def start_arouter():
+    token = pool_token()
+    args = [token if a == "__TOKEN__" else a for a in AR_ARGS]
+    spawn(DIST / "arouter.exe", args, LOGS / "arouter-live.err.log", {"AROUTER_ALLOW_LIVE_PORTS": "1"})
+    log("START arouter.exe")
+
+
+def start_wrouter():
+    spawn(DIST / "wrouter.exe", WR_ARGS, LOGS / "wrouter-live.err.log", {"WROUTER_ALLOW_LIVE_PORTS": "1"})
+    log("START wrouter.exe")
+
+
+def restart_arouter(reason: str):
+    global last_repair
+    now = time.time()
+    if now - last_repair < 60:
+        return
+    last_repair = now
+    log(f"REPAIR arouter ({reason})")
+    kill_named("arouter.exe")
+    time.sleep(0.5)
+    seed_gate_state()
+    mark_pool_ok("static-r64")
+    start_arouter()
+
+
+def restart_wrouter(reason: str):
+    global last_wrestart
+    now = time.time()
+    if now - last_wrestart < 30:
+        return
+    last_wrestart = now
+    log(f"REPAIR wrouter ({reason})")
+    kill_named("wrouter.exe")
+    time.sleep(0.6)
+    start_wrouter()
+
+
+def seed_gate_state():
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        BYPASS.write_text(json.dumps({"ua": "", "kit": "camel"}), encoding="utf-8")
+        GATE_OK.write_text(json.dumps({"static-r64": int(time.time() * 1000)}), encoding="utf-8")
+    except OSError as e:
+        log(f"seed state failed: {e}")
+
+
+def mark_pool_ok(lane_id: str):
+    tok = pool_token()
+    if not tok:
+        return False
+    try:
+        http_json(
+            POOL_API + "/api/v2/pool/mark",
+            method="POST",
+            body={"lane_id": lane_id, "mark": "gate_ok", "public_ip": ""},
+            token=tok,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def db_stats():
+    if not DB.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=1)
+        rows = list(
+            con.execute(
+                "select id, ts, http_status, lane_id, error from requests order by id desc limit 60"
+            )
+        )
+        con.close()
+    except Exception as e:
+        return {"error": str(e)}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rows_new = []
+    for r in rows:
+        try:
+            ts = datetime.datetime.fromisoformat(r[1].replace("Z", "+00:00"))
+        except Exception:
+            ts = now
+        rows_new.append((r[0], ts, r[2], r[3] or "", r[4] or ""))
+    last30 = rows_new[:30]
+    last15 = rows_new[:15]
+    ok_all = sum(1 for r in rows_new if r[2] == 200)
+    ok30 = sum(1 for r in last30 if r[2] == 200)
+    err30 = len(last30) - ok30
+    no_serving15 = sum(
+        1
+        for r in last15
+        if any(
+            s in r[4]
+            for s in ("no serving lane", "NO_HEALTHY_BACKEND", "outside the proven set")
+        )
+    )
+    provider_429 = sum(
+        1 for r in last30 if r[2] == 429 and "Free usage limit" in r[4]
+    )
+    last_ok_age = None
+    for r in rows_new:
+        if r[2] == 200:
+            last_ok_age = (now - r[1]).total_seconds()
+            break
+    return {
+        "count": len(rows_new),
+        "ok": ok_all,
+        "ok30": ok30,
+        "err30": err30,
+        "ratio": (err30 / len(last30)) if last30 else 0.0,
+        "last30": len(last30),
+        "no_serving15": no_serving15,
+        "provider_429": provider_429,
+        "last_ok_age": last_ok_age,
+        "last_status": rows_new[0][2] if rows_new else None,
+    }
+
+
+def direct_probe(force: bool = False):
+    global last_probe, last_probe_result
+    now = time.time()
+    if not force and now - last_probe < 8:
+        return last_probe_result
+    last_probe = now
+    if not PROBE.exists():
+        last_probe_result = {"status": 0, "error": "probe script missing"}
+        return last_probe_result
+    try:
+        cp = subprocess.run(
+            [BUN, str(PROBE), "http://127.0.0.1:12854"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        line = (cp.stdout or "").strip().splitlines()[-1] if (cp.stdout or "").strip() else ""
+        last_probe_result = json.loads(line) if line else {"status": 0, "error": cp.stderr[:200]}
+    except Exception as e:
+        last_probe_result = {"status": 0, "error": str(e)}
+    return last_probe_result
+
+
+def nudge_stalled_sessions(healthy: bool, recent_errs: list[str]) -> None:
+    """Queue a single 'продолжай' into a session that stopped on a 429 error.
+
+    Uses the existing MLink hook queue (tg-bridge turns it into a real user
+    message/triggerTurn). Never touches OMP processes; skips sessions with a
+    pending queue entry or nudged in the last 5 minutes; only acts while the
+    router is healthy so the resumed turn can actually succeed.
+    """
+    if not healthy or not recent_errs or not HOOK_QUEUE.exists():
+        return
+    try:
+        data = json.loads(HOOK_QUEUE.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    changed = False
+    for name in recent_errs[:8]:
+        m = re.search(r"_([0-9a-f]{8}-[0-9a-f]{4})", name)
+        if not m:
+            continue
+        short = m.group(1)
+        now = time.time()
+        if now - last_nudged.get(short, 0) < 300:
+            continue
+        queues = data.setdefault("queues", {})
+        cursors = data.setdefault("cursors", {})
+        q = queues.setdefault(short, [])
+        cursor = int(cursors.get(short) or 0)
+        if any(int(x.get("id") or 0) > cursor for x in q):
+            continue
+        nid = max([int(x.get("id") or 0) for x in q] + [cursor]) + 1
+        at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        q.append({"id": nid, "text": "продолжай", "from_web": True, "at": at})
+        last_nudged[short] = now
+        changed = True
+        log(f"NUDGE session {short} id={nid} (stopped on 429, router healthy)")
+    if changed:
+        tmp = str(HOOK_QUEUE) + ".tmp"
+        try:
+            Path(tmp).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, HOOK_QUEUE)
+        except OSError as e:
+            log(f"nudge queue write failed: {e}")
+
+
+def scan_sessions():
+    """Count live omp sessions and inspect recently touched transcript tails."""
+    active = []
+    for p in procs_named("omp.exe"):
+        try:
+            cmd = " ".join(p.info.get("cmdline") or [])
+            if "__omp_worker" in cmd or "__omp_supervised" in cmd:
+                continue
+            active.append({"pid": p.info["pid"], "resume": "--resume" in cmd})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    recent = []
+    errs = []
+    now = time.time()
+    if SESSIONS.exists():
+        try:
+            files = []
+            for root, _, names in os.walk(SESSIONS):
+                for n in names:
+                    if n.endswith(".jsonl"):
+                        fp = Path(root) / n
+                        try:
+                            mt = fp.stat().st_mtime
+                        except OSError:
+                            continue
+                        if now - mt < 300:
+                            files.append((mt, fp))
+            files.sort(reverse=True)
+            for mt, fp in files[:40]:
+                recent.append((fp.name, int(now - mt)))
+                try:
+                    with fp.open("rb") as f:
+                        f.seek(0, os.SEEK_END)
+                        size = f.tell()
+                        f.seek(max(0, size - 8192))
+                        tail = f.read().decode("utf-8", "ignore")
+                    if any(s in tail for s in ("Too Many Requests", "Free usage limit", "429")):
+                        # Only count as error if tail has a recent error/retry marker.
+                        if any(s in tail for s in ('"error"', "Retry failed", "Error:")):
+                            errs.append(fp.name)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return len(active), recent, errs
+
+
+def main():
+    LOGS.mkdir(parents=True, exist_ok=True)
+    for p in procs_named("pythonw.exe") + procs_named("python.exe"):
+        try:
+            cmd = " ".join(p.info.get("cmdline") or [])
+            if p.pid != os.getpid() and "route429_watcher.py" in cmd:
+                log(f"another watcher already running pid={p.pid}; exiting")
+                return 0
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    if PIDFILE.exists():
+        try:
+            old = int(PIDFILE.read_text().strip())
+            if old != os.getpid() and psutil.pid_exists(old):
+                cmd = " ".join(psutil.Process(old).cmdline())
+                if "route429_watcher.py" in cmd:
+                    log(f"another watcher already running pid={old}; exiting")
+                    return 0
+        except Exception:
+            pass
+    PIDFILE.write_text(str(os.getpid()))
+    log(f"watcher started pid={os.getpid()}")
+    last_repair = 0.0
+    last_state = ""
+    last_summary = 0.0
+    last_session_scan = 0.0
+    pool_fail_ticks = 0
+    lane_down_ticks = 0
+    while True:
+        try:
+            now = time.time()
+            if go_stack_alive():
+                if last_state != "go-stack":
+                    log("Go stack owns the live ports; watcher is idle")
+                last_state = "go-stack"
+                time.sleep(5)
+                continue
+            # 1. Process liveness.
+            if not procs_named("wrouter.exe"):
+                start_wrouter()
+            if not procs_named("arouter.exe"):
+                start_arouter()
+
+            # 2. Pool snapshot + static-r64 lane health.
+            tok = pool_token()
+            lane = None
+            pool_ok = False
+            try:
+                snap = http_json(POOL_API + "/api/v2/pool/snapshot", token=tok)
+                lanes = snap.get("lanes", [])
+                lane = next((l for l in lanes if l.get("id") == "static-r64"), None)
+                pool_ok = lane is not None
+                pool_fail_ticks = 0
+            except Exception:
+                pool_fail_ticks += 1
+                if pool_fail_ticks >= 4:
+                    restart_wrouter("pool API unreachable")
+                    pool_fail_ticks = 0
+            if pool_ok:
+                if lane.get("state") != "up":
+                    lane_down_ticks += 1
+                    if lane_down_ticks >= 4:
+                        restart_wrouter("static-r64 lane down")
+                        lane_down_ticks = 0
+                else:
+                    lane_down_ticks = 0
+                if lane.get("gate_status") == 429:
+                    mark_pool_ok("static-r64")
+
+            # 3. Request statistics and repair decisions.
+            st = db_stats() or {}
+            if "error" not in st and st.get("count"):
+                ratio = st.get("ratio", 0.0)
+                no_serv = st.get("no_serving15", 0)
+                probe = None
+                if no_serv > 0:
+                    probe = direct_probe(force=True)
+                    if probe and probe.get("status") == 200:
+                        restart_arouter(f"no-serving burst n={no_serv} direct probe=200")
+                    elif last_state != "no-serving":
+                        log(f"state no-serving: n={no_serv} probe={probe}")
+                        last_state = "no-serving"
+                elif ratio >= 0.6 and st.get("last30", 0) >= 8 and (st.get("ok30", 0) == 0 or (st.get("last_ok_age") or 999) > 20):
+                    probe = direct_probe()
+                    if probe and probe.get("status") == 200:
+                        restart_arouter(
+                            f"gateway 429 ratio={ratio:.2f} but direct route64 probe=200"
+                        )
+                    else:
+                        if last_state != "walled":
+                            log(
+                                f"state walled: last30={st.get('ok30')}/{st.get('last30')} ok, "
+                                f"provider_429={st.get('provider_429')} probe={probe}"
+                            )
+                        last_state = "walled"
+                else:
+                    if last_state != "healthy" and st.get("ok30", 0) > 0:
+                        log(
+                            f"state healthy: last30={st.get('ok30')}/{st.get('last30')} ok, "
+                            f"last_ok_age={st.get('last_ok_age')}"
+                        )
+                    last_state = "healthy"
+            elif "error" in st:
+                log(f"db stats error: {st['error']}")
+
+            # 4. Active OMP sessions: report + queue continuation if stopped on 429.
+            if now - last_session_scan >= 15:
+                last_session_scan = now
+                try:
+                    active_n, recent, errs = scan_sessions()
+                    # Only nudge sessions idle >= 75 s (a running turn may be
+                    # streaming reasoning without touching the transcript).
+                    idle_by_name = {n: idle for n, idle in recent}
+                    stalled = [n for n in errs if idle_by_name.get(n, 0) >= 75]
+                    last_sessions = (active_n, recent, errs)
+                    if errs:
+                        log(f"sessions: active_omp={active_n} recent={len(recent)} with_recent_429_tail={errs[:8]}")
+                    nudge_stalled_sessions(last_state == "healthy", stalled)
+                except Exception as e:
+                    log(f"session scan error: {e}")
+
+            # 5. Periodic summary / state file.
+            active_n, recent, errs = last_sessions
+            summary = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "state": last_state or "unknown",
+                "db": st,
+                "pool_static_r64": lane,
+                "probe": last_probe_result,
+                "active_omp": active_n,
+                "recent_sessions": len(recent),
+                "error_sessions": errs[:8],
+                "arouter_pids": [p.pid for p in procs_named("arouter.exe")],
+                "wrouter_pids": [p.pid for p in procs_named("wrouter.exe")],
+            }
+            try:
+                STATEFILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            if now - last_summary >= 60:
+                last_summary = now
+                log(
+                    "summary "
+                    f"state={last_state or 'unknown'} "
+                    f"last30={st.get('ok30', '?')}/{st.get('last30', '?')} "
+                    f"no_serv={st.get('no_serving15', '?')} "
+                    f"lane={lane.get('state') if lane else 'none'}/{lane.get('gate_status') if lane else '?'} "
+                    f"probe={last_probe_result.get('status') if last_probe_result else '-'} "
+                    f"omp={active_n} err_sessions={len(errs)}"
+                )
+        except Exception as e:
+            log(f"watch loop error: {e}")
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -43,11 +43,42 @@ use crate::stream::Usage;
 use crate::tools::set_model;
 
 const DEFAULT_ATTEMPTS: u32 = 4;
-/// The free gate refuses a (session, egress) pair; the cure is another egress,
-/// not a wait. One WARP fleet exposes ~12 distinct /64 groups per 50 accounts,
-/// so four attempts miss a serving group in about a third of turns. Twelve
-/// redraw+retry rounds cost a few seconds and cover the group space.
-const GATE_ATTEMPTS_DEFAULT: u32 = 4096;
+/// Round-robin offset into `OPENCODE_UA_CANDIDATES` for the free gate.
+/// A 429 advances it; a 200 keeps it. Provider gate generations flip during
+/// the day (2.5.1 -> 1.19.x measured 2026-12-18), so pinning one UA makes
+/// every turn 429 until a restart.
+static GATE_UA_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
+/// A static lane backed by the in-process route64 /56 pool: each CONNECT
+/// rotates to a fresh source /64, so a 429 is a single-prefix verdict and
+/// never a reason to park/recover or withhold the lane at the pool.
+fn is_source_rotation_lane(lane_id: &str) -> bool {
+    lane_id == "static-r64" || lane_id.starts_with("route64-")
+}
+
+fn gate_ua_current(bypass: &BypassStore) -> String {
+    let explicit = bypass.active().ua;
+    let candidates = rr_gate::OPENCODE_UA_CANDIDATES;
+    let offset = GATE_UA_OFFSET.load(Ordering::Relaxed);
+    if explicit.is_empty() {
+        return candidates[offset % candidates.len()].to_string();
+    }
+    if offset == 0 {
+        return explicit;
+    }
+    let base = candidates.iter().position(|ua| *ua == explicit.as_str()).unwrap_or(candidates.len() - 1);
+    candidates[(base + offset) % candidates.len()].to_string()
+}
+
+fn advance_gate_ua() {
+    GATE_UA_OFFSET.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Upper bound on gate attempts in one sweep. A day-scale wall can refuse the
+/// whole fleet; without this cap one turn walked 384-790 lanes and burned the
+/// entire 45 s budget. 32 covers the measured successful tail while ending a
+/// hopeless sweep in a few seconds instead of holding the client for 45 s.
+const GATE_ATTEMPTS_DEFAULT: u32 = 32;
 /// One gate sweep walks the whole lane table. The old 12-attempt cap stopped
 /// exactly before the serving lane on a large body; the live Go sweep is
 /// bounded by elapsed time. A 429 session swap retires the pair but keeps the
@@ -1740,7 +1771,7 @@ impl Router {
         let lane_id = lane.id.clone();
         let proxy = lane.proxy_url.clone();
         let model = model.to_string();
-        let ua = self.bypass.active_ua();
+        let ua = gate_ua_current(&self.bypass);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let permit = slots.acquire_owned().await.ok();
@@ -2584,7 +2615,14 @@ impl Router {
                                 .min(GATE_ATTEMPT_MAX),
                             None => provider_timeout(&provider),
                         };
-                    let retry_ms = started.elapsed().as_millis() as i64;
+                    // First attempt is not a retry: its small pre-attempt
+                    // overhead was being persisted as retry_ms > 0 and the
+                    // journal classified every normal 200 as "retry".
+                    let retry_ms = if attempt > 0 {
+                        started.elapsed().as_millis() as i64
+                    } else {
+                        0
+                    };
                     let key = if provider.api_keys.is_empty() {
                         None
                     } else {
@@ -2733,7 +2771,7 @@ impl Router {
                                         // egress verdict of its own.
                                         if last_err.is_none() {
                                             last_err = Some(GatewayError::Upstream {
-                                                status: 503,
+                                                status: 429,
                                                 message: format!(
                                                     "no usable egress: pool acquire failed: {e}"
                                                 ),
@@ -2781,7 +2819,7 @@ impl Router {
                         } else {
                             canonical_gate_body(&upstream_body, true)
                         };
-                        let gate_ua = self.bypass.active_ua();
+                        let gate_ua = gate_ua_current(&self.bypass);
                         let gate_session =
                             self.gate_session(&gate_conversation, &proxy, &public_ip);
                         let primary_headers = gate_headers(
@@ -3404,18 +3442,19 @@ impl Router {
                                 // the SAME lane/lease/session (Go `i--; continue`).
                                 // No release, no acquire, no mark, no redraw.
                                 if short_window {
-                                    if let Some(lane) = lease.take() {
-                                        if let Some(state) = gate_state.as_mut() {
-                                            state.refused_lanes.insert(lane.id.clone());
-                                        }
-                                        self.release_lane(lane).await;
-                                    }
-                                    drop(lane_use.take());
+                                    let wait_s = classified
+                                        .as_ref()
+                                        .and_then(|verdict| verdict.retry_after_s)
+                                        .unwrap_or(1)
+                                        .clamp(1, rr_gate::SHORT_WINDOW_MAX_RA);
                                     tracing::info!(
                                         status,
                                         attempt,
-                                        "gate short-window refusal: walking to the next lane immediately"
+                                        wait_s,
+                                        lane = ?lease.as_ref().map(|lane| lane.id.as_str()),
+                                        "gate short-window refusal: waiting and retrying the same lane"
                                     );
+                                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
                                     continue;
                                 }
                                 // Any 429 retires the pinned conversation
@@ -3443,8 +3482,6 @@ impl Router {
                                     let just_admitted = lane_id
                                         .as_deref()
                                         .is_some_and(|id| self.lane_just_admitted(id, streak));
-                                    let day_scale =
-                                        matches!(refusal, Some(rr_gate::Refusal::DayScale));
                                     self.retire_gate_session(
                                         &gate_conversation,
                                         &proxy,
