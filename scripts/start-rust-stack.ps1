@@ -16,9 +16,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Restart -and -not $PreflightOnly) {
-    & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
-    Start-Sleep -Seconds 1
+# OMP sessions export AI_ROUTER_CLI_HEDGE=2; children inherit it and every
+# client turn would upload the body twice, doubling load/quota burn. The Rust
+# stack runs one real request per attempt (hedge is opt-in only from a clean
+# shell), so scrub ambient hedge switches before starting any daemon.
+foreach ($name in @(
+    'AI_ROUTER_CLI_HEDGE', 'AROUTER_CLI_HEDGE',
+    'AI_ROUTER_CLI_HEDGE_FORCE', 'AROUTER_CLI_HEDGE_FORCE'
+)) {
+    Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
 }
  if ($Restart -and -not $PreflightOnly) {
      & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
@@ -558,16 +564,15 @@ if ($warpText -notmatch '(?m)^accounts_dir:') {
     $warpText = $warpText.TrimEnd() + "`naccounts_dir: '$($accounts -replace '\\', '/')'`n"
     $warpChanged = $true
 }
-# Static mihomo fronts are external egresses: the Rust pool manager probes
-# and balances them alongside managed WARP lanes, but cannot redraw them.
-# Add the repo fleet file when the copied config has no static entries.
-$staticFile = Join-Path $repo 'deploy\static_mihomo_live.txt'
-if ((Test-Path -LiteralPath $staticFile) -and ($warpText -notmatch '(?m)^\s+static(_file)?:')) {
+# Native MASQUE: wrouter reads the mihomo-style fleet YAML in-process (no
+# mihomo.exe). Wire the repo fleet file when the config has no masque_file.
+$masqueFile = Join-Path $repo 'deploy\mihomo-masque-fleet.yaml'
+if ((Test-Path -LiteralPath $masqueFile) -and ($warpText -notmatch '(?m)^\s+masque_file:')) {
     if ($warpText -notmatch '(?m)^pool:\s*\r?$') {
-        throw "cannot wire static_file: pool: section not found in $runtimeWarp"
+        throw "cannot wire masque_file: pool: section not found in $runtimeWarp"
     }
-    $staticLine = "  static_file: '" + ($staticFile -replace '\\', '/') + "'"
-    $warpText = [regex]::Replace($warpText, '(?m)^(pool:\s*\r?)$', '${1}' + "`n" + $staticLine, 1)
+    $masqueLine = "  masque_file: '" + ($masqueFile -replace '\\', '/') + "'"
+    $warpText = [regex]::Replace($warpText, '(?m)^(pool:\s*\r?)$', '${1}' + "`n" + $masqueLine, 1)
     $warpChanged = $true
 }
 if ($warpChanged) {
@@ -722,33 +727,6 @@ if (-not $StopLegacy) {
     }
 }
 
-# The static pool is fed by the external mihomo MASQUE/VPN/SS fleet. If the
-# fleet is not running, all static fronts stay `starting` and the pool only
-# has WARP lanes; ensure it is up before wrouter probes the static list.
-if ($warpText -match '(?m)^\s+static(_file)?:') {
-    if (-not (Get-Process mihomo -ErrorAction SilentlyContinue)) {
-        $mihomoExe = if ($env:RR_MIHOMO_EXE) { $env:RR_MIHOMO_EXE } else { 'D:\omp_watch\vpnpool\mihomo.exe' }
-        $mihomoCfg = if ($env:RR_MIHOMO_CONFIG) { $env:RR_MIHOMO_CONFIG } else { 'D:\omp_watch\masque-fleet\mihomo-probe-v6.yaml' }
-        $mihomoData = if ($env:RR_MIHOMO_DATA) { $env:RR_MIHOMO_DATA } else { 'D:\С_PROJECTS\warp-router\.worktrees\impl\fleet\mihomo-masque' }
-        if ((Test-Path -LiteralPath $mihomoExe) -and (Test-Path -LiteralPath $mihomoCfg)) {
-            New-Item -ItemType Directory -Force -Path $mihomoData | Out-Null
-            Write-Host "starting mihomo static fleet: $mihomoCfg"
-            Start-Process -FilePath $mihomoExe -ArgumentList @('-f', $mihomoCfg, '-d', $mihomoData) -WindowStyle Hidden `
-                -RedirectStandardOutput (Join-Path $logs 'mihomo.out.log') `
-                -RedirectStandardError (Join-Path $logs 'mihomo.err.log') | Out-Null
-            $mihomoReady = $false
-            for ($i = 0; $i -lt 20; $i++) {
-                Start-Sleep -Milliseconds 500
-                $c = New-Object Net.Sockets.TcpClient
-                try {
-                    $t = $c.ConnectAsync('127.0.0.1', 21000)
-                    if ($t.Wait(300) -and $c.Connected) { $mihomoReady = $true; break }
-                } catch { } finally { $c.Dispose() }
-            }
-            if (-not $mihomoReady) { Write-Warning 'mihomo started but static listener 21000 is not up yet' }
-        } else {
-            Write-Warning "static pool configured but mihomo is not running and $mihomoExe / $mihomoCfg is missing"
-        }
  # No external mihomo process: native MASQUE lanes run inside wrouter.
  
 # Wait briefly for stopped processes to release :8787/:9001/:9002/:1080/:8118.
@@ -759,8 +737,8 @@ for ($i = 0; $i -lt 40; $i++) {
     if ($i -eq 0) {
         Write-Host ("waiting for ports to free: {0}" -f (($busy | ForEach-Object { "{0}={1}" -f $_, (Get-ListenerLabel $listenerMap[$_]) }) -join ', '))
     }
+    Start-Sleep -Milliseconds 250
 }
-
 $listenerMap = Get-ListenerMap
 $busyPorts = @(8787, 9001, 9002, 1080, 8118 | Where-Object { $listenerMap.ContainsKey($_) } | ForEach-Object {
     "{0}={1}" -f $_, (Get-ListenerLabel $listenerMap[$_])
@@ -772,10 +750,12 @@ if ($busyPorts.Count -gt 0) {
 $env:STORAGE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')
 $env:WROUTER_ALLOW_LIVE_PORTS = '1'
 
+$wrouterArgs = @('--config', $runtimeWarp, '--data-root', $warpState, '--allow-live-ports')
+if (-not $NoPanel) { $wrouterArgs += '--gui' }
 Start-Process -FilePath $wrouter -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs 'wrouter.out.log') `
     -RedirectStandardError (Join-Path $logs 'wrouter.err.log') `
-    -ArgumentList @('--config', $runtimeWarp, '--data-root', $warpState, '--allow-live-ports')
+    -ArgumentList $wrouterArgs
 
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
@@ -792,32 +772,54 @@ if (-not $ready) { throw "wrouter did not become ready; see $logs\wrouter.err.lo
 # lanes turns the first user turns into 503/429, so wait for the initial sweep
 # to finish, bounded: a slow or partially dead fleet must not block the stack.
 $poolSettled = $false
-for ($i = 0; $i -lt 180; $i++) {
+# A full static/MASQUE sweep can take minutes; the gateway only needs a few
+# serving lanes to be useful and the pool keeps filling in the background.
+for ($i = 0; $i -lt 35; $i++) {
     try {
-        $pool = Invoke-RestMethod -TimeoutSec 3 -Headers @{ Authorization = "Bearer $poolToken" } http://127.0.0.1:8787/api/v1/pool
-        $starting = @($pool.backends | Where-Object { $_.state -eq 'starting' }).Count
-        if ($starting -eq 0) { $poolSettled = $true; break }
+        $pool = Invoke-RestMethod -TimeoutSec 3 -Headers @{ Authorization = "Bearer $poolToken" } http://127.0.0.1:8787/api/v1/pool/health
+        $upLanes = [int]$pool.up
+        if ($upLanes -ge 8) { $poolSettled = $true; break }
     } catch { }
-    Start-Sleep -Milliseconds 1000
+    Start-Sleep -Milliseconds 500
 }
-if (-not $poolSettled) { Write-Warning "pool still has starting lanes after 180s; starting the gateway anyway" }
+if (-not $poolSettled) { Write-Warning "pool still warming after 35s; starting the gateway anyway" }
+
+# A watchdog from another session may respawn the Go ai-router during the pool
+# warm-up and steal :9001. Clear any legacy instance right before the gateway
+# binds, otherwise arouter dies with WSAEADDRINUSE and the cutover rolls back.
+$liveAiPath = Join-Path $env:LOCALAPPDATA 'ai-router\ai-router.exe'
+$legacyAgain = @(
+    if (Test-Path -LiteralPath $liveAiPath) {
+        Get-CimInstance Win32_Process -Filter "Name='ai-router.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $liveAiPath }
+    }
+)
+foreach ($p in $legacyAgain) {
+    Write-Host "stopping respawned legacy ai-router pid=$($p.ProcessId)"
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+if ($legacyAgain) { Start-Sleep -Milliseconds 500 }
 
 $env:AROUTER_ALLOW_LIVE_PORTS = '1'
 $env:AROUTER_UI_TOKEN = $adminToken
 $env:AROUTER_ADMIN_TOKEN = $adminToken
+$arouterArgs = @(
+    '--config', $aiConfig,
+    '--listen', '127.0.0.1:9001',
+    '--ui-listen', '127.0.0.1:9002',
+    '--data-root', $aiState,
+    '--pool-url', 'http://127.0.0.1:8787',
+    '--pool-token', $poolToken,
+    '--pool-api', 'v2',
+    '--no-mock'
+)
+if (-not $NoPanel) {
+    $arouterArgs += @('--gui', '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1'))
+}
 Start-Process -FilePath $arouter -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs 'arouter.out.log') `
     -RedirectStandardError (Join-Path $logs 'arouter.err.log') `
-    -ArgumentList @(
-        '--config', $aiConfig,
-        '--listen', '127.0.0.1:9001',
-        '--ui-listen', '127.0.0.1:9002',
-        '--data-root', $aiState,
-        '--pool-url', 'http://127.0.0.1:8787',
-        '--pool-token', $poolToken,
-        '--pool-api', 'v2',
-        '--no-mock'
-    )
+    -ArgumentList $arouterArgs
 
 $gatewayReady = $false
 for ($i = 0; $i -lt 60; $i++) {
@@ -831,5 +833,3 @@ if (-not $gatewayReady) { throw "gateway UI did not become ready; see $logs\arou
 
  Write-Host "rust stack up: wrouter :8787 (GUI embedded)  gateway :9001 + UI :9002 (GUI embedded)  logs $logs"
 Start-RouteWatcher
-
-Write-Host "rust stack up: wrouter :8787  gateway :9001  ui :9002  logs $logs"
