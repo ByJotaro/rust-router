@@ -20,6 +20,27 @@ if ($Restart -and -not $PreflightOnly) {
     & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
     Start-Sleep -Seconds 1
 }
+ if ($Restart -and -not $PreflightOnly) {
+     & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
+     Start-Sleep -Seconds 1
+ }
+function Start-RouteWatcher {
+    $run = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RustRouterWatcher429' -ErrorAction SilentlyContinue).'RustRouterWatcher429'
+    if (-not $run) { return }
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { [string]$_.CommandLine -like '*route429_watcher.py*' })
+    if ($existing.Count -gt 0) { return }
+    $scriptFile = Join-Path $PSScriptRoot 'route429_watcher.py'
+    if (-not (Test-Path -LiteralPath $scriptFile)) { return }
+    $pythonw = 'C:\Users\jotaro\AppData\Local\Programs\Python\Python312\pythonw.exe'
+    if ($run -match '^\s*"([^"]+)"') { $pythonw = $Matches[1] } elseif ($run -match '^(\S+)') { $pythonw = $Matches[1] }
+    if (Test-Path -LiteralPath $pythonw) {
+        Start-Process -FilePath $pythonw -ArgumentList @("`"$scriptFile`"") -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $runtimeHome 'logs\route429-watcher.out.log') `
+            -RedirectStandardError (Join-Path $runtimeHome 'logs\route429-watcher.err.log')
+        Write-Host 'restarted route429 watcher'
+    }
+}
 $repo = Split-Path $PSScriptRoot -Parent
 $dist = Join-Path $repo 'dist'
 $release = if ($env:RR_RELEASE_DIR) {
@@ -728,6 +749,15 @@ if ($warpText -match '(?m)^\s+static(_file)?:') {
         } else {
             Write-Warning "static pool configured but mihomo is not running and $mihomoExe / $mihomoCfg is missing"
         }
+ # No external mihomo process: native MASQUE lanes run inside wrouter.
+ 
+# Wait briefly for stopped processes to release :8787/:9001/:9002/:1080/:8118.
+for ($i = 0; $i -lt 40; $i++) {
+    $listenerMap = Get-ListenerMap
+    $busy = @(8787, 9001, 9002, 1080, 8118 | Where-Object { $listenerMap.ContainsKey($_) })
+    if ($busy.Count -eq 0) { break }
+    if ($i -eq 0) {
+        Write-Host ("waiting for ports to free: {0}" -f (($busy | ForEach-Object { "{0}={1}" -f $_, (Get-ListenerLabel $listenerMap[$_]) }) -join ', '))
     }
 }
 
@@ -799,20 +829,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if (-not $gatewayReady) { throw "gateway UI did not become ready; see $logs\arouter.err.log" }
 
-if (-not $NoPanel -and (Test-Path $panel)) {
-    Start-Process -FilePath $panel -ArgumentList @(
-        '--api', 'http://127.0.0.1:9002',
-        '--token', $adminToken,
-        '--pool-api', 'http://127.0.0.1:8787',
-        '--pool-token', $poolToken,
-        '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1')
-    )
-}
-if (-not $NoPanel -and (Test-Path $wpanel)) {
-    Start-Process -FilePath $wpanel -ArgumentList @(
-        '--api', 'http://127.0.0.1:8787',
-        '--token', $poolToken
-    )
-}
+ Write-Host "rust stack up: wrouter :8787 (GUI embedded)  gateway :9001 + UI :9002 (GUI embedded)  logs $logs"
+Start-RouteWatcher
 
 Write-Host "rust stack up: wrouter :8787  gateway :9001  ui :9002  logs $logs"
