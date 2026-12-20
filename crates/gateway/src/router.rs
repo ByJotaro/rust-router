@@ -1077,6 +1077,10 @@ struct GateSweepState {
     /// `hedge_width_for`). 1 disables the race.
     hedge_w: usize,
     refused_lanes: HashSet<String>,
+    /// The free gate flips its expected UA generation during the day; a
+    /// day-scale 429 advances the candidate once per sweep so a flip cannot
+    /// pin the router to one refused UA until restart.
+    ua_rotated: bool,
 }
 
 /// One round of candidate resolution: the primary model first, then each
@@ -2975,6 +2979,7 @@ impl Router {
                         race_armed: hedge_force(),
                         hedge_w: hedge_width_for(),
                         refused_lanes: avoided_lanes.clone(),
+                        ua_rotated: false,
                     })
                 } else {
                     None
@@ -3873,6 +3878,23 @@ impl Router {
                                 if status == 429 {
                                     let day_scale =
                                         matches!(refusal, Some(rr_gate::Refusal::DayScale));
+                                    let rotate_ua = day_scale
+                                        && gate_state.as_mut().is_some_and(|state| {
+                                            if state.ua_rotated {
+                                                false
+                                            } else {
+                                                state.ua_rotated = true;
+                                                true
+                                            }
+                                        });
+                                    if rotate_ua {
+                                        advance_gate_ua();
+                                        tracing::info!(
+                                            ua = %gate_ua_current(&self.bypass),
+                                            attempt,
+                                            "gate day-scale 429: advancing UA generation"
+                                        );
+                                    }
                                     if let Some(state) = gate_state.as_mut() {
                                         state.shift = true;
                                         state.last_429 = true;
