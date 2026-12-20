@@ -3,9 +3,7 @@
 Every tick it:
   * ensures arouter.exe / wrouter.exe are alive;
   * reads arouter.db (last 60 requests) and watches for 429 / no-serving bursts;
-  * keeps static-r64 (route64 /56) unblocked in the pool and gate book;
-  * probes the route64 front directly with Bun to distinguish a provider quota
-    wall from a gateway bug, and repairs the gateway state when direct works;
+  * wakes the pinned OMP session through the MLink hook when a 429 wave appears;
   * reports active OMP sessions and whether their recent tail contains errors.
 
 Runs hidden under pythonw (no console window), single instance via pidfile.
@@ -14,10 +12,12 @@ import datetime
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -90,6 +90,25 @@ last_sessions = (0, [], [])
 HOOK_QUEUE = Path(r"C:\Users\jotaro\AppData\Local\mlink\hook_queue.json")
 last_nudged: dict[str, float] = {}
 
+# Autonomous wake: a sustained 429 wave must wake this OMP session (through
+# the tg-bridge extension polling MLink's local :18781 hook) so the agent can
+# inspect logs and repair the pool. Pin the full session id; the watcher runs
+# outside OMP and may be started by the Run key after a reboot.
+MLINK_CFG = Path(r"C:\Users\jotaro\AppData\Local\mlink\config.yaml")
+MLINK_START = Path(r"D:\omp_watch\start_mlink.ps1")
+MLINK_URL = "http://127.0.0.1:18781"
+OMP_WAKE_SESSION = os.environ.get(
+    "OMP_WAKE_SESSION",
+    "2026-12-07T19-57-25-914Z_01a25215-201a-7654-bab9-4cc5a3d19c02",
+)
+WAKE_STATE = LOGS / "route429-wake-state.json"
+WAKE_MIN_CONSECUTIVE = int(os.environ.get("RR_WAKE_MIN_CONSECUTIVE", "5"))
+WAKE_WINDOW_429 = int(os.environ.get("RR_WAKE_WINDOW_429", "10"))
+WAKE_COOLDOWN_S = int(os.environ.get("RR_WAKE_COOLDOWN_S", "900"))
+last_wake = 0.0
+last_wake_attempt = 0.0
+last_mlink_check = 0.0
+
 
 def log(msg: str) -> None:
     try:
@@ -107,6 +126,126 @@ def log(msg: str) -> None:
             f.write(f"{stamp} {msg}\n")
     except OSError:
         pass
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def mlink_secret() -> str:
+    try:
+        txt = MLINK_CFG.read_text(encoding="utf-8")
+        m = re.search(r"(?m)^\s*bind_secret:\s*(\S+)", txt)
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
+
+
+def ensure_mlink() -> bool:
+    if port_open(18781):
+        return True
+    if not MLINK_START.exists():
+        return False
+    try:
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(MLINK_START),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+            close_fds=True,
+        )
+    except OSError as e:
+        log(f"mlink start failed: {e}")
+        return False
+    for _ in range(20):
+        time.sleep(0.5)
+        if port_open(18781):
+            return True
+    return False
+
+
+def load_wake_last() -> float:
+    try:
+        d = json.loads(WAKE_STATE.read_text(encoding="utf-8"))
+        return float(d.get("last_wake", 0.0))
+    except Exception:
+        return 0.0
+
+
+def wake_omp(reason: str, st: dict, up_count: int | None) -> bool:
+    """Send a diagnostic wake directive into the pinned OMP session via MLink."""
+    global last_wake, last_wake_attempt
+    now = time.time()
+    if now - last_wake < WAKE_COOLDOWN_S:
+        return False
+    if now - last_wake_attempt < 30:
+        return False
+    last_wake_attempt = now
+    if not OMP_WAKE_SESSION:
+        log("WAKE_OMP skipped: OMP_WAKE_SESSION is empty")
+        return False
+    if not ensure_mlink():
+        log(f"WAKE_OMP skipped: mlink not listening ({reason})")
+        return False
+    secret = mlink_secret()
+    if not secret:
+        log("WAKE_OMP skipped: bind_secret missing")
+        return False
+    text = (
+        "OMP WAKE — watcher обнаружил волну 429/ошибок AI Router.\n"
+        f"Причина: {reason}\n"
+        f"DB: last30={st.get('ok30', '?')}/{st.get('last30', '?')} ok, "
+        f"err30={st.get('err30', '?')}, consecutive_429={st.get('consecutive_429', '?')}, "
+        f"wave_429={st.get('wave_429', '?')}, no_serving15={st.get('no_serving15', '?')}, pool_up={up_count}\n"
+        "Проверь D:/rust-router/logs/arouter.err.log, wrouter.err.log, route429-watcher.log и состояние пула; "
+        "найди причину, почини/промоути и подтверди 200. Продолжай автономно, пока ошибки не уйдут."
+    )
+    data = json.dumps({"id": OMP_WAKE_SESSION, "text": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        MLINK_URL + "/api/send?bind=" + urllib.parse.quote(secret),
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            resp = json.loads(r.read().decode() or "{}")
+        if resp.get("hooked") is True:
+            last_wake = now
+            try:
+                WAKE_STATE.write_text(
+                    json.dumps(
+                        {
+                            "last_wake": last_wake,
+                            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            "reason": reason,
+                            "session": OMP_WAKE_SESSION,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            log(f"WAKE_OMP ok reason={reason} resp={resp}")
+            return True
+        log(f"WAKE_OMP unexpected response reason={reason}: {resp}")
+    except Exception as e:
+        log(f"WAKE_OMP failed reason={reason}: {e}")
+    return False
 
 
 def pool_token() -> str:
@@ -205,8 +344,10 @@ def restart_arouter(reason: str):
     log(f"REPAIR arouter ({reason})")
     kill_named("arouter.exe")
     time.sleep(0.5)
-    seed_gate_state()
-    mark_pool_ok("static-r64")
+    # Do not force static-r64 into the fresh serving book on every restart:
+    # its /56 has only 256 /64s and burns out after ~700 requests, so
+    # re-seeding it made every restart prefer the exhausted source lane.
+    # The persisted gate_ok.json already carries the real serving state.
     start_arouter()
 
 
@@ -234,15 +375,6 @@ def seed_gate_state():
         except (OSError, ValueError):
             pass
         BYPASS.write_text(json.dumps(bypass), encoding="utf-8")
-        gate = {}
-        try:
-            existing_gate = json.loads(GATE_OK.read_text(encoding="utf-8"))
-            if isinstance(existing_gate, dict):
-                gate.update(existing_gate)
-        except (OSError, ValueError):
-            pass
-        gate["static-r64"] = int(time.time() * 1000)
-        GATE_OK.write_text(json.dumps(gate), encoding="utf-8")
     except OSError as e:
         log(f"seed state failed: {e}")
 
@@ -289,6 +421,13 @@ def db_stats():
     ok_all = sum(1 for r in rows_new if r[2] == 200)
     ok30 = sum(1 for r in last30 if r[2] == 200)
     err30 = len(last30) - ok30
+    consecutive_429 = 0
+    for r in rows_new:
+        if r[2] == 429:
+            consecutive_429 += 1
+        else:
+            break
+    wave_429 = sum(1 for r in last30 if r[2] == 429)
     no_serving15 = sum(
         1
         for r in last15
@@ -314,6 +453,8 @@ def db_stats():
         "last30": len(last30),
         "no_serving15": no_serving15,
         "provider_429": provider_429,
+        "consecutive_429": consecutive_429,
+        "wave_429": wave_429,
         "last_ok_age": last_ok_age,
         "last_status": rows_new[0][2] if rows_new else None,
     }
@@ -435,6 +576,7 @@ def scan_sessions():
 
 
 def main():
+    global last_wake, last_mlink_check
     LOGS.mkdir(parents=True, exist_ok=True)
     for p in procs_named("pythonw.exe") + procs_named("python.exe"):
         try:
@@ -462,6 +604,7 @@ def main():
     last_session_scan = 0.0
     pool_fail_ticks = 0
     lane_down_ticks = 0
+    up_count = None
     while True:
         try:
             now = time.time()
@@ -477,58 +620,45 @@ def main():
             if not procs_named("arouter.exe"):
                 start_arouter()
 
-            # 2. Pool snapshot + static-r64 lane health.
+            # 2. Pool snapshot health: only a dead process or an empty pool
+            # needs a wrouter restart. Gate 429s are handled by the gateway's
+            # continuous recovery pool and must not restart the daemon.
             tok = pool_token()
-            lane = None
-            pool_ok = False
+            up_count = None
             try:
                 snap = http_json(POOL_API + "/api/v2/pool/snapshot", token=tok)
                 lanes = snap.get("lanes", [])
-                lane = next((l for l in lanes if l.get("id") == "static-r64"), None)
-                pool_ok = lane is not None
+                up_count = sum(1 for l in lanes if l.get("state") == "up")
                 pool_fail_ticks = 0
             except Exception:
                 pool_fail_ticks += 1
                 if pool_fail_ticks >= 4:
                     restart_wrouter("pool API unreachable")
                     pool_fail_ticks = 0
-            if pool_ok:
-                if lane.get("state") != "up":
-                    lane_down_ticks += 1
-                    if lane_down_ticks >= 4:
-                        restart_wrouter("static-r64 lane down")
-                        lane_down_ticks = 0
-                else:
+            if up_count == 0:
+                lane_down_ticks += 1
+                if lane_down_ticks >= 8:
+                    restart_wrouter("pool has no up lanes")
                     lane_down_ticks = 0
-                if lane.get("gate_status") == 429:
-                    mark_pool_ok("static-r64")
+            elif up_count is not None:
+                lane_down_ticks = 0
 
             # 3. Request statistics and repair decisions.
             st = db_stats() or {}
             if "error" not in st and st.get("count"):
                 ratio = st.get("ratio", 0.0)
                 no_serv = st.get("no_serving15", 0)
-                probe = None
                 if no_serv > 0:
-                    probe = direct_probe(force=True)
-                    if probe and probe.get("status") == 200:
-                        restart_arouter(f"no-serving burst n={no_serv} direct probe=200")
-                    elif last_state != "no-serving":
-                        log(f"state no-serving: n={no_serv} probe={probe}")
+                    if last_state != "no-serving":
+                        log(f"state no-serving: n={no_serv}")
                         last_state = "no-serving"
                 elif ratio >= 0.6 and st.get("last30", 0) >= 8 and (st.get("ok30", 0) == 0 or (st.get("last_ok_age") or 999) > 20):
-                    probe = direct_probe()
-                    if probe and probe.get("status") == 200:
-                        restart_arouter(
-                            f"gateway 429 ratio={ratio:.2f} but direct route64 probe=200"
+                    if last_state != "walled":
+                        log(
+                            f"state walled: last30={st.get('ok30')}/{st.get('last30')} ok, "
+                            f"provider_429={st.get('provider_429')}"
                         )
-                    else:
-                        if last_state != "walled":
-                            log(
-                                f"state walled: last30={st.get('ok30')}/{st.get('last30')} ok, "
-                                f"provider_429={st.get('provider_429')} probe={probe}"
-                            )
-                        last_state = "walled"
+                    last_state = "walled"
                 else:
                     if last_state != "healthy" and st.get("ok30", 0) > 0:
                         log(
@@ -538,6 +668,10 @@ def main():
                     last_state = "healthy"
             elif "error" in st:
                 log(f"db stats error: {st['error']}")
+
+            # 3b. Sustained 429 waves are reported in the state file; the
+            # separate OMP background wake job reads the state/DB and exits
+            # with diagnostics so OMP wakes the agent without MLink.
 
             # 4. Active OMP sessions: report + queue continuation if stopped on 429.
             if now - last_session_scan >= 15:
@@ -551,7 +685,6 @@ def main():
                     last_sessions = (active_n, recent, errs)
                     if errs:
                         log(f"sessions: active_omp={active_n} recent={len(recent)} with_recent_429_tail={errs[:8]}")
-                    nudge_stalled_sessions(last_state == "healthy", stalled)
                 except Exception as e:
                     log(f"session scan error: {e}")
 
@@ -561,11 +694,13 @@ def main():
                 "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "state": last_state or "unknown",
                 "db": st,
-                "pool_static_r64": lane,
-                "probe": last_probe_result,
+                "pool_up": up_count,
                 "active_omp": active_n,
                 "recent_sessions": len(recent),
                 "error_sessions": errs[:8],
+                "consecutive_429": st.get("consecutive_429", 0),
+                "wave_429": st.get("wave_429", 0),
+                "last_wake": last_wake,
                 "arouter_pids": [p.pid for p in procs_named("arouter.exe")],
                 "wrouter_pids": [p.pid for p in procs_named("wrouter.exe")],
             }
@@ -580,8 +715,7 @@ def main():
                     f"state={last_state or 'unknown'} "
                     f"last30={st.get('ok30', '?')}/{st.get('last30', '?')} "
                     f"no_serv={st.get('no_serving15', '?')} "
-                    f"lane={lane.get('state') if lane else 'none'}/{lane.get('gate_status') if lane else '?'} "
-                    f"probe={last_probe_result.get('status') if last_probe_result else '-'} "
+                    f"pool_up={up_count} "
                     f"omp={active_n} err_sessions={len(errs)}"
                 )
         except Exception as e:

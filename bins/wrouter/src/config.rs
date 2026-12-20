@@ -220,211 +220,6 @@ pub struct PoolConfig {
     pub masque_require_ipv6: bool,
     pub masque_bind_attempts: u32,
     pub masque_bind_retry_ms: u64,
-    /// Optional in-process route64 WireGuard lane (replaces the separate
-    /// rotator + sing-box processes). Serves a stable local SOCKS/HTTP front
-    /// on `socks_listen`/`http_listen`; the pool reaches it through a
-    /// `pool.static` entry pointing at those ports.
-    pub route64: Option<Route64Cfg>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct Route64Cfg {
-    pub enabled: bool,
-    pub socks_listen: String,
-    pub http_listen: String,
-    /// WireGuard peer `host:port` (e.g. `118.91.186.167:20173`).
-    pub endpoint: String,
-    pub private_key: String,
-    pub public_key: String,
-    /// Routed IPv6 prefix, e.g. `2a11:6c7:1105:da00::/56`. The low byte of
-    /// the 4th hextet varies 00..ff, giving 256 local /128 addresses.
-    pub prefix: String,
-    /// Interface suffix in the low 64 bits, e.g. `::2`.
-    pub suffix: String,
-    pub mtu: usize,
-    pub keepalive_s: Option<u16>,
-    pub max_connections: usize,
-}
-
-impl Default for Route64Cfg {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            socks_listen: "127.0.0.1:12853".to_string(),
-            http_listen: "127.0.0.1:12854".to_string(),
-            endpoint: String::new(),
-            private_key: String::new(),
-            public_key: String::new(),
-            prefix: String::new(),
-            suffix: "::2".to_string(),
-            mtu: 1280,
-            keepalive_s: Some(25),
-            max_connections: 256,
-        }
-    }
-}
-
-impl Route64Cfg {
-    /// Expand `prefix` (/56) + `suffix` into the 256 local IPv6 addresses.
-    pub fn addresses(&self) -> Result<Vec<std::net::Ipv6Addr>, String> {
-        route64_addresses(&self.prefix, &self.suffix)
-    }
-}
-
-/// Parse `prefix` (a /56, with or without the `/56` suffix) and `suffix`
-/// (low 64 bits) into 256 local IPv6 addresses: the low byte of the 4th
-/// hextet walks 00..ff and the suffix fills hextets 5..8.
-pub fn route64_addresses(
-    prefix: &str,
-    suffix: &str,
-) -> Result<Vec<std::net::Ipv6Addr>, String> {
-    let prefix = prefix.trim();
-    let suffix = suffix.trim();
-    if prefix.is_empty() {
-        return Err("pool.route64.prefix is empty".to_string());
-    }
-    let addr_part = match prefix.split_once('/') {
-        Some((addr, bits)) => {
-            let bits = bits
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| format!("pool.route64.prefix {prefix:?}: invalid prefix length"))?;
-            if bits != 56 {
-                return Err(format!(
-                    "pool.route64.prefix {prefix:?}: expected a /56 prefix"
-                ));
-            }
-            addr
-        }
-        None => prefix,
-    };
-    let base: std::net::Ipv6Addr = addr_part
-        .parse()
-        .map_err(|err| format!("pool.route64.prefix {prefix:?}: {err}"))?;
-    let base_segments = base.segments();
-    if base_segments[4..].iter().any(|segment| *segment != 0) {
-        return Err(format!(
-            "pool.route64.prefix {prefix:?}: low 64 bits must be zero (suffix fills them)"
-        ));
-    }
-    if base_segments[3] & 0x00ff != 0 {
-        return Err(format!(
-            "pool.route64.prefix {prefix:?}: 4th hextet low byte must be 00 for the /56 range"
-        ));
-    }
-    if suffix.is_empty() {
-        return Err("pool.route64.suffix is empty".to_string());
-    }
-    let suffix_addr: std::net::Ipv6Addr = suffix
-        .parse()
-        .map_err(|err| format!("pool.route64.suffix {suffix:?}: {err}"))?;
-    let suffix_segments = suffix_addr.segments();
-    if suffix_segments[..4].iter().any(|segment| *segment != 0) {
-        return Err(format!(
-            "pool.route64.suffix {suffix:?}: only the low 64 bits may be set"
-        ));
-    }
-    let mut out = Vec::with_capacity(256);
-    for index in 0..=0xffu16 {
-        let segments = [
-            base_segments[0],
-            base_segments[1],
-            base_segments[2],
-            (base_segments[3] & 0xff00) | index,
-            suffix_segments[4],
-            suffix_segments[5],
-            suffix_segments[6],
-            suffix_segments[7],
-        ];
-        out.push(std::net::Ipv6Addr::from(segments));
-    }
-    Ok(out)
-}
-
-/// Validate and resolve `pool.route64` when enabled. Returns the parsed
-/// section plus the 256 local addresses; `None` when missing/disabled.
-pub fn route64_config(
-    pool: &PoolConfig,
-) -> Result<Option<(Route64Cfg, Vec<std::net::Ipv6Addr>)>, String> {
-    let Some(cfg) = &pool.route64 else {
-        return Ok(None);
-    };
-    if !cfg.enabled {
-        return Ok(None);
-    }
-    if cfg.endpoint.trim().is_empty() {
-        return Err("pool.route64.endpoint is required when route64 is enabled".to_string());
-    }
-    validate_host_port(cfg.endpoint.trim(), "pool.route64.endpoint")?;
-    if cfg.private_key.trim().is_empty() {
-        return Err("pool.route64.private_key is required when route64 is enabled".to_string());
-    }
-    if cfg.public_key.trim().is_empty() {
-        return Err("pool.route64.public_key is required when route64 is enabled".to_string());
-    }
-    let socks = parse_route64_listen(&cfg.socks_listen, "pool.route64.socks_listen")?;
-    let http = parse_route64_listen(&cfg.http_listen, "pool.route64.http_listen")?;
-    if socks == http {
-        return Err(format!(
-            "pool.route64.socks_listen and http_listen are identical: {socks}"
-        ));
-    }
-    if cfg.mtu < 576 {
-        return Err(format!(
-            "pool.route64.mtu {} is too small (minimum 576)",
-            cfg.mtu
-        ));
-    }
-    if cfg.max_connections == 0 {
-        return Err("pool.route64.max_connections must be > 0".to_string());
-    }
-    let addresses = cfg.addresses()?;
-    Ok(Some((cfg.clone(), addresses)))
-}
-
-fn parse_route64_listen(value: &str, what: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = value
-        .trim()
-        .parse()
-        .map_err(|err| format!("{what} {value:?}: {err}"))?;
-    if addr.port() < 1024 {
-        return Err(format!(
-            "{what} {value:?}: port must be >= 1024"
-        ));
-    }
-    Ok(addr)
-}
-
-fn validate_host_port(value: &str, what: &str) -> Result<(), String> {
-    let host = if value.starts_with('[') {
-        match value.rsplit_once("]:") {
-            Some((host, port)) => {
-                if port.parse::<u16>().map_err(|_| format!("{what} {value:?}: bad port"))? == 0 {
-                    return Err(format!("{what} {value:?}: port must be > 0"));
-                }
-                format!("{}]", host.trim_start_matches('['))
-            }
-            None => return Err(format!("{what} {value:?}: missing :port")),
-        }
-    } else {
-        match value.rsplit_once(':') {
-            Some((host, port)) => {
-                if host.is_empty() {
-                    return Err(format!("{what} {value:?}: missing host"));
-                }
-                if port.parse::<u16>().map_err(|_| format!("{what} {value:?}: bad port"))? == 0 {
-                    return Err(format!("{what} {value:?}: port must be > 0"));
-                }
-                host.to_string()
-            }
-            None => return Err(format!("{what} {value:?}: missing :port")),
-        }
-    };
-    if host.is_empty() {
-        return Err(format!("{what} {value:?}: missing host"));
-    }
-    Ok(())
 }
 
 
@@ -482,7 +277,6 @@ impl Default for PoolConfig {
             masque_require_ipv6: true,
             masque_bind_attempts: 10,
             masque_bind_retry_ms: 200,
-            route64: None,
         }
     }
 }
@@ -940,7 +734,6 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
                 "masque_require_ipv6",
                 "masque_bind_attempts",
                 "masque_bind_retry_ms",
-                "route64",
                 "countries",
                 "socks5_proxy",
                 "socks5_proxies",
@@ -983,9 +776,6 @@ pub fn build_pool_options(
     }
     let (extra_managed_seeds, _masque_lanes) =
         load_masque_fleet(pool, config_dir, config.allow_live_ports)?;
-    if let Some((route64, _)) = route64_config(pool)? {
-        validate_route64_ports(pool, &route64, extra_managed_seeds.len())?;
-    }
     if !matches!(
         pool.rotation.as_str(),
         "" | "per_connection" | "sticky_destination" | "sticky_slot"
@@ -1396,65 +1186,6 @@ fn ranges_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> bool {
     a0 <= b1 && b0 <= a1
 }
 
-fn validate_route64_ports(
-    pool: &PoolConfig,
-    route64: &Route64Cfg,
-    masque_count: usize,
-) -> Result<(), String> {
-    let socks: SocketAddr = route64
-        .socks_listen
-        .trim()
-        .parse()
-        .map_err(|err| format!("pool.route64.socks_listen: {err}"))?;
-    let http: SocketAddr = route64
-        .http_listen
-        .trim()
-        .parse()
-        .map_err(|err| format!("pool.route64.http_listen: {err}"))?;
-    if socks.port() == http.port() {
-        return Err(format!(
-            "pool.route64.socks_listen and http_listen share port {}",
-            socks.port()
-        ));
-    }
-    let size = pool.size.max(1) as u16;
-    let mut blocks: Vec<(&str, u16, u16)> = vec![
-        (
-            "WARP SOCKS",
-            pool.base_socks,
-            pool.base_socks.saturating_add(size.saturating_sub(1)),
-        ),
-        (
-            "WARP HTTP",
-            pool.base_http,
-            pool.base_http.saturating_add(size.saturating_sub(1)),
-        ),
-    ];
-    if masque_count > 0 {
-        let span = (masque_count as u16).saturating_sub(1);
-        blocks.push((
-            "MASQUE SOCKS",
-            pool.masque_base_socks,
-            pool.masque_base_socks.saturating_add(span),
-        ));
-        blocks.push((
-            "MASQUE HTTP",
-            pool.masque_base_http,
-            pool.masque_base_http.saturating_add(span),
-        ));
-    }
-    for (label, port) in [("ROUTE64 SOCKS", socks.port()), ("ROUTE64 HTTP", http.port())] {
-        for (name, base, end) in &blocks {
-            if *base <= port && port <= *end {
-                return Err(format!(
-                    "{label} port {port} overlaps the {name} lane block {base}-{end}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), String> {
     if resolve_driver(config)? == DriverKind::Mock {
         return Ok(());
@@ -1472,22 +1203,6 @@ pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), Str
         let msize = config.pool.masque_size.max(1) as u32;
         blocks.push(("MASQUE SOCKS", config.pool.masque_base_socks as u32, msize));
         blocks.push(("MASQUE HTTP", config.pool.masque_base_http as u32, msize));
-    }
-    if let Some(route64) = &config.pool.route64 {
-        if route64.enabled {
-            for (name, addr) in [
-                ("ROUTE64 SOCKS", route64.socks_listen.trim()),
-                ("ROUTE64 HTTP", route64.http_listen.trim()),
-            ] {
-                if let Ok(addr) = addr.parse::<std::net::SocketAddr>() {
-                    if addr.port() == port {
-                        return Err(format!(
-                            "listener {listen} collides with the {name} listener {addr}"
-                        ));
-                    }
-                }
-            }
-        }
     }
     for (name, base, size) in blocks {
         let end = base.saturating_add(size.saturating_sub(1));
@@ -2106,110 +1821,4 @@ server:
         assert!(parse_listen("nope").is_err());
     }
 
-    #[test]
-    fn route64_addresses_walk_the_56_low_byte_and_keep_suffix() {
-        let addrs = route64_addresses("2a11:6c7:1105:da00::/56", "::2").unwrap();
-        assert_eq!(addrs.len(), 256);
-        assert_eq!(addrs[0].to_string(), "2a11:6c7:1105:da00::2");
-        assert_eq!(addrs[1].to_string(), "2a11:6c7:1105:da01::2");
-        assert_eq!(addrs[0x10].to_string(), "2a11:6c7:1105:da10::2");
-        assert_eq!(addrs[255].to_string(), "2a11:6c7:1105:daff::2");
-        // Prefix without the slash form works too.
-        assert_eq!(
-            route64_addresses("2a11:6c7:1105:da00::", "::2").unwrap(),
-            addrs
-        );
-        // Suffix may set any low-64-bit hextets.
-        let alt = route64_addresses("2a11:6c7:1105:da00::/56", "0:0:0:0:1:2:3:4").unwrap();
-        assert_eq!(alt[0].to_string(), "2a11:6c7:1105:da00:1:2:3:4");
-    }
-
-    #[test]
-    fn route64_addresses_reject_bad_prefix_and_suffix() {
-        assert!(route64_addresses("", "::2").is_err());
-        assert!(route64_addresses("2a11:6c7:1105:da00::/48", "::2").is_err());
-        assert!(route64_addresses("2a11:6c7:1105:da01::/56", "::2").is_err());
-        assert!(route64_addresses("2a11:6c7:1105:da00::1/56", "::2").is_err());
-        assert!(route64_addresses("2a11:6c7:1105:da00::/56", "2001:db8::2").is_err());
-        assert!(route64_addresses("2a11:6c7:1105:da00::/56", "nope").is_err());
-    }
-
-    #[test]
-    fn route64_config_section_parses_defaults_and_validates() {
-        let dir = scratch("route64");
-        let path = dir.join("config.yaml");
-        fs::write(
-            &path,
-            r#"
-driver: warp
-proxy:
-  enabled: false
-pool:
-  mode: warp
-  size: 2
-  base_socks: 28010
-  base_http: 28060
-  static:
-    - "r64|127.0.0.1:12853|127.0.0.1:12854|DE"
-  route64:
-    enabled: true
-    endpoint: "118.91.186.167:20173"
-    private_key: "priv"
-    public_key: "pub"
-    prefix: "2a11:6c7:1105:da00::/56"
-"#,
-        )
-        .unwrap();
-        let (mut config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
-        let route64 = config.pool.route64.as_ref().expect("route64 section");
-        assert!(route64.enabled);
-        assert_eq!(route64.socks_listen, "127.0.0.1:12853");
-        assert_eq!(route64.http_listen, "127.0.0.1:12854");
-        assert_eq!(route64.suffix, "::2");
-        assert_eq!(route64.mtu, 1280);
-        assert_eq!(route64.keepalive_s, Some(25));
-        assert_eq!(route64.max_connections, 256);
-        assert!(
-            !warnings.iter().any(|w| w.contains("route64")),
-            "{warnings:?}"
-        );
-        let (_cfg, addrs) = route64_config(&config.pool).unwrap().unwrap();
-        assert_eq!(addrs.len(), 256);
-        assert_eq!(addrs[0].to_string(), "2a11:6c7:1105:da00::2");
-        // Static lane pointing at the route64 fronts stays a normal static
-        // seed; no managed route64 lane is fabricated.
-        config.allow_live_ports = true;
-        let options = build_pool_options(&config, Some(&dir)).unwrap();
-        assert!(!options
-            .extra_managed_seeds
-            .iter()
-            .any(|seed| seed.id.starts_with("route64-")));
-
-        // Missing key/endpoint and colliding listeners are rejected.
-        let mut bad = config.clone();
-        bad.pool.route64.as_mut().unwrap().endpoint.clear();
-        assert!(route64_config(&bad.pool).is_err());
-        let mut bad = config.clone();
-        bad.pool.route64.as_mut().unwrap().socks_listen = "127.0.0.1:28010".into();
-        assert!(build_pool_options(&bad, Some(&dir)).is_err());
-        let mut bad = config.clone();
-        bad.pool.route64.as_mut().unwrap().mtu = 100;
-        assert!(route64_config(&bad.pool).is_err());
-        let mut bad = config.clone();
-        bad.pool.route64.as_mut().unwrap().http_listen = bad
-            .pool
-            .route64
-            .as_ref()
-            .unwrap()
-            .socks_listen
-            .clone();
-        assert!(route64_config(&bad.pool).is_err());
-        // Disabled section is ignored, even if incomplete.
-        let mut off = config.clone();
-        let cfg = off.pool.route64.as_mut().unwrap();
-        cfg.enabled = false;
-        cfg.prefix.clear();
-        assert!(route64_config(&off.pool).unwrap().is_none());
-        let _ = fs::remove_dir_all(dir);
-    }
 }

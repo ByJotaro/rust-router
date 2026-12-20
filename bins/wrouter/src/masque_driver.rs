@@ -253,9 +253,16 @@ impl MasqueDriver {
             let entry = stats.entry(profile.to_string()).or_default();
             entry.dead = entry.dead.saturating_add(1);
             entry.consecutive_fail = entry.consecutive_fail.saturating_add(1);
-            let exp = entry.consecutive_fail.min(6) as u64;
-            let backoff_ms = 30_000u64.saturating_mul(1u64 << exp.saturating_sub(1));
-            entry.dead_until_ms = now_ms().saturating_add(backoff_ms.min(30 * 60_000));
+            if entry.consecutive_fail >= 3 {
+                // Three failed starts mean the upstream profile itself is
+                // dead. Persist it as permanently excluded: startup will never
+                // hand the same broken path to a lane again.
+                entry.dead_until_ms = u64::MAX;
+            } else {
+                let exp = entry.consecutive_fail.min(6) as u64;
+                let backoff_ms = 30_000u64.saturating_mul(1u64 << exp.saturating_sub(1));
+                entry.dead_until_ms = now_ms().saturating_add(backoff_ms.min(30 * 60_000));
+            }
         }
         self.save_stats();
     }
@@ -377,7 +384,6 @@ impl MasqueDriver {
         let stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
         let now = now_ms();
         let mut best_live: Option<(usize, f64)> = None;
-        let mut best_dead: Option<(usize, u64)> = None;
         for offset in 0..len {
             let idx = (start + offset) % len;
             let name = &fleet[idx].name;
@@ -389,12 +395,6 @@ impl MasqueDriver {
             }
             let stat = stats.get(name).cloned().unwrap_or_default();
             if stat.dead_until_ms > now {
-                if best_dead
-                    .as_ref()
-                    .is_none_or(|(_, until)| stat.dead_until_ms < *until)
-                {
-                    best_dead = Some((idx, stat.dead_until_ms));
-                }
                 continue;
             }
             let score = if stat.uses == 0 {
@@ -410,7 +410,7 @@ impl MasqueDriver {
                 best_live = Some((idx, score));
             }
         }
-        let picked = best_live.map(|(idx, _)| idx).or_else(|| best_dead.map(|(idx, _)| idx));
+        let picked = best_live.map(|(idx, _)| idx);
         if let Some(idx) = picked {
             let name = fleet[idx].name.clone();
             book.in_use.insert(name);

@@ -10,7 +10,6 @@ mod config;
 mod control_store;
 mod hybrid_driver;
 mod masque_driver;
-mod route64_service;
 mod scanner;
 mod warp_driver;
 
@@ -35,11 +34,10 @@ use crate::config::{
     build_path_policy, build_pool_options, build_proxy, build_transport_paths, ensure_loopback,
     ensure_test_port, listen_overlaps_lane, live_ports_opt_in, load_masque_fleet, masque_refresh_path,
     parse_listen, resolve_accounts_dir, resolve_driver, resolve_proxy_token, resolve_token,
-    route64_config, DriverKind, FileConfig, ProxySettings,
+    DriverKind, FileConfig, ProxySettings,
 };
 use crate::hybrid_driver::HybridDriver;
 use crate::masque_driver::MasqueDriver;
-use crate::route64_service::Route64Service;
 use crate::scanner::{EndpointScanner, WarpEndpointProbe};
 use crate::warp_driver::WarpPoolDriver;
 
@@ -461,33 +459,6 @@ async fn run_backend(
         }
     };
 
-    // The route64 WireGuard lane fronts the pool through a static lane
-    // (`pool.static`), so it must be listening before any lane is started or
-    // probed. An enabled route64 section fails startup closed; a disabled or
-    // missing section is a no-op.
-    let mut route64_service: Option<Route64Service> = match route64_config(&file_config.pool) {
-        Ok(Some((cfg, addresses))) => match Route64Service::start(&cfg, addresses).await {
-            Ok(service) => {
-                tracing::info!(
-                    socks = %service.socks_addr(),
-                    http = %service.http_addr(),
-                    endpoint = %cfg.endpoint,
-                    "route64 in-process WireGuard lane started"
-                );
-                Some(service)
-            }
-            Err(err) => {
-                eprintln!("wrouter: {err}");
-                return ExitCode::from(2);
-            }
-        },
-        Ok(None) => None,
-        Err(err) => {
-            eprintln!("wrouter: {err}");
-            return ExitCode::from(2);
-        }
-    };
-
     // Go daemon: bearer token (generated under the data root when absent).
     // Go in-proc stand: loopback-only listener with no bearer at all.
     // Explicit `api.auth_mode` wins; a Go config with no token falls back to
@@ -724,13 +695,7 @@ async fn run_backend(
         .await
     {
         eprintln!("wrouter: serve: {err}");
-        if let Some(service) = route64_service.as_mut() {
-            service.stop();
-        }
         return ExitCode::from(1);
-    }
-    if let Some(service) = route64_service.as_mut() {
-        service.stop();
     }
     if let Err(err) = pool_mirror.sync_now() {
         tracing::warn!(error = %err, "final pool state mirror");

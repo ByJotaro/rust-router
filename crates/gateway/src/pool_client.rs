@@ -364,7 +364,7 @@ impl PoolClient {
         // set by the legacy v1 path, and checking it first would bypass the
         // v2 preferred/excluded lease protocol (and its 409 retry).
         if self.api == "v2" {
-            return self.acquire_v2_preferred(preferred, excluded, false).await;
+            return self.acquire_v2_preferred(preferred, excluded, false, true).await;
         }
         if self.listing.load(Ordering::Relaxed) {
             return self.acquire_listed_pick(preferred, excluded).await;
@@ -372,6 +372,24 @@ impl PoolClient {
         // The legacy v1 `/api/v1/pool/acquire` wire carries no preferred or
         // excluded fields; the pool picks the lane itself. Only v2 and the
         // listing mode can honor those hints.
+        self.acquire().await
+    }
+
+    /// Strict preferred lease: never falls back to an unproven cold lane when
+    /// every preferred lane is busy/unavailable. Client turns must only use
+    /// the proven serving set while it is non-empty; a cold lane that is up
+    /// in the pool may already be day-walled by the gate and returns 429.
+    pub async fn acquire_preferring_strict(
+        &self,
+        preferred: &HashSet<String>,
+        excluded: &HashSet<String>,
+    ) -> Result<PoolLane, String> {
+        if self.api == "v2" {
+            return self.acquire_v2_preferred(preferred, excluded, false, false).await;
+        }
+        if self.listing.load(Ordering::Relaxed) {
+            return self.acquire_listed_pick(preferred, excluded).await;
+        }
         self.acquire().await
     }
 
@@ -385,7 +403,7 @@ impl PoolClient {
         excluded: &HashSet<String>,
     ) -> Result<PoolLane, String> {
         if self.api == "v2" {
-            return self.acquire_v2_preferred(preferred, excluded, true).await;
+            return self.acquire_v2_preferred(preferred, excluded, true, true).await;
         }
         if self.listing.load(Ordering::Relaxed) {
             return self.acquire_listed_pick(preferred, excluded).await;
@@ -545,7 +563,7 @@ impl PoolClient {
     /// under a different envelope. Empty batches and a zero lease id are
     /// errors, never a silent fallback to another egress.
     async fn acquire_v2(&self) -> Result<PoolLane, String> {
-        self.acquire_v2_preferred(&HashSet::new(), &HashSet::new(), false)
+        self.acquire_v2_preferred(&HashSet::new(), &HashSet::new(), false, true)
             .await
     }
 
@@ -554,6 +572,7 @@ impl PoolClient {
         preferred: &HashSet<String>,
         excluded: &HashSet<String>,
         probe: bool,
+        allow_any_fallback: bool,
     ) -> Result<PoolLane, String> {
         let mut doc = json!({"n": 1, "owner": "arouter"});
         if let Some(obj) = doc.as_object_mut() {
@@ -577,7 +596,11 @@ impl PoolClient {
         let (status, mut body) = self
             .call("POST", "/api/v2/pool/acquire", Some(body))
             .await?;
-        if !(200..300).contains(&status) && !preferred.is_empty() && (status == 409 || status == 400) {
+        if !(200..300).contains(&status)
+            && allow_any_fallback
+            && !preferred.is_empty()
+            && (status == 409 || status == 400)
+        {
             // The v2 pool rejects the whole request with 409 when none of the
             // preferred lanes is currently healthy, even though other lanes
             // are up. Never let a stale known-good id turn the fleet into

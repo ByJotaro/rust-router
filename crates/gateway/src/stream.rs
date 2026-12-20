@@ -564,9 +564,18 @@ impl<'a> SseRelay<'a> {
             };
             // Go's gateway writer advances the watchdog only for real data:
             // `: keepalive` proves the hop is alive, not that the model is
-            // producing, so it must not extend the idle window.
+            // producing, so it must not extend the idle window. A continuous
+            // keepalive stream never hits the timeout branch, so check the
+            // idle deadline here too.
             if !chunk_is_keepalive(&next) {
                 self.watchdog.progress();
+            } else if self.watchdog.expired() {
+                scan_err = Some(if self.watchdog.absolute_expired() {
+                    "upstream absolute stream cap reached".to_string()
+                } else {
+                    "upstream idle timeout".to_string()
+                });
+                break 'read;
             }
             pending.extend_from_slice(&next);
             while let Some(pos) = pending.iter().position(|b| *b == b'\n') {

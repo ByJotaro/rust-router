@@ -40,37 +40,15 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
     inner.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// Normalize a gate refusal key to the quota unit: the IPv6 /64 group (or
-/// the exact IPv4 address). The free gate's daily budget is per /64, so a
-/// per-/128 key let a burned group look fresh for every sibling lane.
+/// Normalize an egress key to the quota unit: the IPv6 /64 group (or the
+/// exact IPv4 address). Kept for diagnostics; the pool no longer withholds
+/// lanes by gate verdict — the gateway owns the main/recovery partition.
 fn gate_group_key(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
     crate::lane::group64(raw).or_else(|| Some(raw.to_string()))
-}
-
-/// Key of the egress IP a gate verdict applies to: the /64 group.
-fn gate_ip_key(lane: &Lane) -> Option<String> {
-    lane.group64
-        .as_deref()
-        .map(str::trim)
-        .filter(|group| !group.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            lane.public_ip
-                .as_deref()
-                .and_then(gate_group_key)
-        })
-}
-
-fn gate_refusal_ttl_ms() -> i64 {
-    let seconds = std::env::var("RR_GATE_REFUSAL_TTL_S")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(60);
-    (seconds as i64) * 1000
 }
 
 /// Backoff between in-place probes of a non-managed (static) lane in
@@ -116,19 +94,6 @@ fn start_stale_ms() -> i64 {
         .unwrap_or(START_STALE_DEFAULT_MS)
 }
 
-/// Drop expired group-level refusals only. A lane's own `gate_status = 429`
-/// is never cleared by a timer: only a shaped probe 200 (`mark_gate_ok`) or
-/// a swap to a fresh /64 (`mark_ok`) may re-admit it. Auto-re-admitting on
-/// TTL handed burned egresses back to client turns and refilled the 429
-/// storm. Refused lanes stay reachable through the probe-only acquire path
-/// (`acquire_leases_for_probe`), so the background replenisher can re-test
-/// them after the provider quota resets without exposing them to clients.
-fn prune_gate_refusals_locked(inner: &mut Inner, now: i64) {
-    if inner.gate_refused_ips.is_empty() {
-        return;
-    }
-    inner.gate_refused_ips.retain(|_, until| *until > now);
-}
 
 /// Top-level key this manager owns in the shared `<data-root>/state.json`.
 pub const POOL_STATE_KEY: &str = "pool";
@@ -323,11 +288,6 @@ struct Inner {
     /// start's result and leak its stack. The timestamp lets a lost/hung
     /// start expire instead of wedging the lane in Starting forever.
     starting: HashMap<String, (u64, i64)>,
-    /// Gate-refused egress IPs -> refusal expiry (ms). The verdict belongs to
-    /// the IP, not to one lane: every lane on that IP is withheld, and a lane
-    /// that swaps to another IP becomes usable again. TTL is the safety net
-    /// when the gateway recovery task is gone.
-    gate_refused_ips: HashMap<String, i64>,
 }
 
 /// Non-exclusive v2 lease. `lease_id` is the v2 handle; `backend_id` is the
@@ -692,12 +652,6 @@ impl PoolManager {
             Vec::new()
         };
         let enabled = options.enabled;
-        // Gate refusals are live state, not a durable verdict: a restart must
-        // not resurrect a stale /64 block (the old state.json map did exactly
-        // that and a pool restart was the only way to clear it). Lanes start
-        // eligible and the gateway/replenisher re-probe them; the pool's
-        // acquire still skips a lane the moment this process marks it 429.
-        let gate_refused_ips: HashMap<String, i64> = HashMap::new();
         let inner = Inner {
             options,
             lanes,
@@ -726,7 +680,6 @@ impl PoolManager {
             rotate_cursor: 0,
             redrawing: HashSet::new(),
             starting: HashMap::new(),
-            gate_refused_ips,
         };
         let manager = Arc::new(Self {
             inner: Mutex::new(inner),
@@ -1173,7 +1126,6 @@ impl PoolManager {
     fn acquire_inner(&self) -> Result<(AcquireResult, LaneRuntime), PoolError> {
         let now = now_ms();
         let mut inner = lock(&self.inner);
-        prune_gate_refusals_locked(&mut inner, now);
         if !inner.enabled {
             return Err(PoolError::disabled());
         }
@@ -1191,8 +1143,6 @@ impl PoolManager {
             src,
             inner.rr,
             &seen,
-            false,
-            &inner.gate_refused_ips,
             &HashSet::new(),
             None,
         );
@@ -1294,15 +1244,12 @@ impl PoolManager {
             owner,
             preferred_ids,
             excluded_ids,
-            false,
         )
     }
 
-    /// Probe-only acquire: like `acquire_leases_preferred`, but a lane whose
-    /// `gate_status` is 429 is eligible. Only the background replenisher may
-    /// use it. The lane must still prove itself with a shaped probe 200
-    /// (`mark_gate_ok`) before a client turn can lease it again; a refused
-    /// probe leaves it withheld.
+    /// Probe acquire. With the pool no longer withholding lanes by gate
+    /// verdict this is the same lease path as a normal acquire; the gateway
+    /// keeps the main/recovery partition and only hands main lanes to clients.
     pub fn acquire_leases_for_probe(
         &self,
         n: usize,
@@ -1319,7 +1266,6 @@ impl PoolManager {
             owner,
             preferred_ids,
             excluded_ids,
-            true,
         )
     }
 
@@ -1331,13 +1277,11 @@ impl PoolManager {
         owner: Option<String>,
         preferred_ids: &[String],
         excluded_ids: &[String],
-        allow_gate_refused: bool,
     ) -> Result<Vec<Lease>, PoolError> {
         let n = n.clamp(1, 16);
         let ttl = self.clamp_ttl(ttl_s);
         let now = now_ms();
         let mut inner = lock(&self.inner);
-        prune_gate_refusals_locked(&mut inner, now);
         if !inner.enabled {
             return Err(PoolError::disabled());
         }
@@ -1375,8 +1319,6 @@ impl PoolManager {
                 &inner.lanes,
                 inner.rr,
                 &seen,
-                allow_gate_refused,
-                &inner.gate_refused_ips,
                 &picked,
                 only_preferred.as_ref(),
             ) else {
@@ -1522,24 +1464,8 @@ impl PoolManager {
         if !has_ip {
             return Err(PoolError::bad_request("public_ip is required"));
         }
-        // Gate refusals are keyed by the /64 quota group (gate_group_key),
-        // not by the raw address: an IPv6 /128 inside a refused /64 must not
-        // clear the gate verdict. Fall back to the lane's current group when
-        // the caller did not send a fresh IP.
-        let new_ip_key = info
-            .public_ip
-            .as_deref()
-            .map(str::trim)
-            .filter(|ip| !ip.is_empty())
-            .and_then(gate_group_key)
-            .or_else(|| gate_ip_key(&inner.lanes[idx]));
-        let clear_gate = new_ip_key
-            .as_deref()
-            .is_some_and(|key| !inner.gate_refused_ips.contains_key(key));
         inner.lanes[idx].set_ok(info.public_ip, info.colo, info.country, now);
-        if clear_gate && inner.lanes[idx].gate_status == 429 {
-            inner.lanes[idx].gate_status = 0;
-        }
+        inner.lanes[idx].gate_status = 0;
         if let Some(endpoint) = info.endpoint {
             inner.lanes[idx].endpoint = Some(endpoint);
         }
@@ -1573,14 +1499,12 @@ impl PoolManager {
         Ok(())
     }
 
-    /// The gate answered 429 for this lane's egress IP. The verdict belongs
-    /// to the IP, not the lane: every lane on that IP is withheld, and the
-    /// lane is expected to swap to a new IP. A TTL (RR_GATE_REFUSAL_TTL_S,
-    /// default 10 min) is the safety net if no probe or swap ever arrives.
+    /// Compatibility hook: the gateway owns the main/recovery partition now.
+    /// A 429 never withholds a lane inside the pool; it is recorded only in
+    /// the driver's profile statistics and the gateway immediately moves the
+    /// lane to its recovery pool.
     pub fn mark_gate_refused(&self, lane_id: &str) -> Result<(), PoolError> {
-        let now = now_ms();
-        let mut inner = lock(&self.inner);
-        prune_gate_refusals_locked(&mut inner, now);
+        let inner = lock(&self.inner);
         let idx = inner
             .lanes
             .iter()
@@ -1588,29 +1512,9 @@ impl PoolManager {
             .ok_or_else(|| {
                 PoolError::new(PoolErrorKind::NotFound, format!("unknown lane: {lane_id}"))
             })?;
-        let key = gate_ip_key(&inner.lanes[idx]);
-        let mut changed = false;
-        if let Some(key) = key {
-            let until = now + gate_refusal_ttl_ms();
-            inner.gate_refused_ips.insert(key.clone(), until);
-            for lane in &mut inner.lanes {
-                if gate_ip_key(lane).as_deref() == Some(key.as_str()) {
-                    lane.gate_status = 429;
-                    lane.last_error = Some("gate 429; IP withheld until probe 200/swap".to_string());
-                }
-            }
-            changed = true;
-        } else {
-            inner.lanes[idx].gate_status = 429;
-            inner.lanes[idx].last_error = Some("gate 429; awaiting probe 200".to_string());
-        }
-        let map = inner.gate_refused_ips.clone();
         let runtime = runtime_of(&inner.lanes[idx]);
         drop(inner);
         self.driver.note_gate_refused(&runtime);
-        if changed {
-            self.persist_gate_refusals(&map);
-        }
         Ok(())
     }
 
@@ -1618,7 +1522,6 @@ impl PoolManager {
     pub fn mark_gate_ok(&self, lane_id: &str, public_ip: &str) -> Result<(), PoolError> {
         let now = now_ms();
         let mut inner = lock(&self.inner);
-        prune_gate_refusals_locked(&mut inner, now);
         let idx = inner
             .lanes
             .iter()
@@ -1626,46 +1529,14 @@ impl PoolManager {
             .ok_or_else(|| {
                 PoolError::new(PoolErrorKind::NotFound, format!("unknown lane: {lane_id}"))
             })?;
-        let old_key = gate_ip_key(&inner.lanes[idx]);
         let ip = (!public_ip.trim().is_empty()).then(|| public_ip.to_string());
         inner.lanes[idx].set_ok(ip, None, None, now);
-        let new_key = gate_ip_key(&inner.lanes[idx]);
-        // Only a deliberate mark_gate_ok call reaches here: a recovery probe
-        // 200 (or an explicit operator admission). That is proof the current
-        // /64 serves, so release the group and every lane that shares it.
-        inner.lanes[idx].gate_status = 200;
+        inner.lanes[idx].gate_status = 0;
         inner.lanes[idx].last_error = None;
-        let proof_key = new_key.clone().or(old_key.clone());
-        let mut removed = false;
-        let Some(key) = proof_key else {
-            return Ok(());
-        };
-        if inner.gate_refused_ips.remove(&key).is_some() {
-            removed = true;
-        }
-        for (i, lane) in inner.lanes.iter_mut().enumerate() {
-            if i != idx
-                && lane.gate_status == 429
-                && gate_ip_key(lane).as_deref() == Some(key.as_str())
-            {
-                lane.gate_status = 0;
-                lane.last_error = None;
-            }
-        }
-        let map = inner.gate_refused_ips.clone();
         let runtime = runtime_of(&inner.lanes[idx]);
         drop(inner);
         self.driver.note_gate_ok(&runtime);
-        if removed {
-            self.persist_gate_refusals(&map);
-        }
         Ok(())
-    }
-
-    fn persist_gate_refusals(&self, _map: &HashMap<String, i64>) {
-        // Intentionally not persisted. A stale group block surviving a
-        // restart kept the whole pool answering 429 until someone restarted
-        // it again; live refusals belong to this process only.
     }
 
     /// Mark a transport/probe failure explicitly (e.g. the gate saw no bytes).
@@ -3523,8 +3394,6 @@ fn best_candidate(
     lanes: &[Lane],
     rr: usize,
     seen: &HashSet<String>,
-    allow_gate_refused: bool,
-    refused_groups: &HashMap<String, i64>,
     exclude: &HashSet<usize>,
     only: Option<&HashSet<usize>>,
 ) -> Option<(usize, bool)> {
@@ -3545,17 +3414,6 @@ fn best_candidate(
         }
         let lane = &lanes[idx];
         if !lane.is_available() || lane.draining || lane.retired {
-            continue;
-        }
-        let group_refused = match lane.group64.as_deref().filter(|group| !group.is_empty()) {
-            Some(group) => refused_groups.contains_key(group),
-            None => lane
-                .public_ip
-                .as_deref()
-                .and_then(gate_group_key)
-                .is_some_and(|group| refused_groups.contains_key(&group)),
-        };
-        if !allow_gate_refused && (lane.gate_refused() || group_refused) {
             continue;
         }
         if best_any
@@ -4156,92 +4014,13 @@ mod tests {
     }
 
     #[test]
-    fn gate_refusal_removes_lane_until_a_probe_admits_it() {
+    fn gate_refusal_is_not_a_pool_withholding_verdict() {
         let manager = mock_manager(2);
         manager.mark_gate_refused("lane-0").unwrap();
-        let refused = {
-            let inner = lock(&manager.inner);
-            inner
-                .lanes
-                .iter()
-                .find(|lane| lane.id == "lane-0")
-                .cloned()
-                .unwrap()
-        };
-        assert!(refused.gate_refused());
-        for _ in 0..6 {
-            assert_ne!(
-                manager.acquire().unwrap().id,
-                "lane-0",
-                "a gate-refused lane must never be leased to a user turn"
-            );
-        }
+        let lane = manager.lane("lane-0").unwrap();
+        assert_eq!(lane.gate_status, 0, "pool must not hold a gate refusal");
         manager.mark_gate_ok("lane-0", "").unwrap();
-        let admitted = {
-            let inner = lock(&manager.inner);
-            inner
-                .lanes
-                .iter()
-                .find(|lane| lane.id == "lane-0")
-                .cloned()
-                .unwrap()
-        };
-        assert!(!admitted.gate_refused());
-        let mut seen = false;
-        for _ in 0..6 {
-            if manager.acquire().unwrap().id == "lane-0" {
-                seen = true;
-            }
-        }
-        assert!(seen, "probe 200 must return the lane to the pick set");
-    }
-
-    #[test]
-    fn gate_refusal_ttl_expiry_never_readmits_to_clients_only_to_probe_acquire() {
-        let manager = mock_manager(2);
-        let ip = manager.lane("lane-0").unwrap().public_ip.unwrap();
-        let group = crate::lane::group64(&ip).unwrap();
-        manager.mark_gate_refused("lane-0").unwrap();
-        assert_eq!(manager.lane("lane-0").unwrap().gate_status, 429);
-        // Expire the refusal TTL without a probe 200.
-        {
-            let mut inner = lock(&manager.inner);
-            let expired = now_ms() - 1;
-            for until in inner.gate_refused_ips.values_mut() {
-                *until = expired;
-            }
-        }
-        // Normal client acquire must skip the still-refused lane even after
-        // the group TTL expired. With two lanes, repeatedly acquiring lands
-        // on lane-1 only (and never reopens lane-0).
-        for _ in 0..6 {
-            assert_ne!(
-                manager.acquire().unwrap().id,
-                "lane-0",
-                "expired TTL re-admitted a burned egress to client turns"
-            );
-        }
-        {
-            let inner = lock(&manager.inner);
-            assert!(!inner.gate_refused_ips.contains_key(&group));
-        }
-        assert_eq!(manager.lane("lane-0").unwrap().gate_status, 429);
-        let probe = manager
-            .acquire_leases_for_probe(1, 30, None, None, &["lane-0".into()], &[])
-            .unwrap();
-        assert_eq!(probe.len(), 1);
-        assert_eq!(probe[0].backend_id, "lane-0");
-        manager.release_leases(&[probe[0].lease_id.clone()]).unwrap();
-        // Only a verified 200 probe readmits it to client traffic.
-        manager.mark_gate_ok("lane-0", "").unwrap();
-        assert_eq!(manager.lane("lane-0").unwrap().gate_status, 200);
-        let mut seen = false;
-        for _ in 0..6 {
-            if manager.acquire().unwrap().id == "lane-0" {
-                seen = true;
-            }
-        }
-        assert!(seen, "mark_gate_ok must admit the lane again");
+        assert_eq!(manager.lane("lane-0").unwrap().gate_status, 0);
     }
 
     #[test]
@@ -4971,46 +4750,9 @@ mod tests {
     }
 
     #[test]
-    fn mark_ok_does_not_clear_gate_429_inside_a_refused_64_group() {
+    fn mark_ok_resets_gate_status_after_any_mark() {
         let manager = mock_manager(1);
-        let ip = manager.lane("lane-0").unwrap().public_ip.unwrap();
-        let group = group64(&ip).unwrap();
-        manager.mark_gate_refused("lane-0").unwrap();
-        assert_eq!(manager.lane("lane-0").unwrap().gate_status, 429);
-
-        // Same /64, different /128: the group is still refused, so the lane
-        // must stay gate_status 429.
-        let same_group = format!("{group}::ff");
-        manager
-            .mark_ok(
-                "lane-0",
-                ProbeInfo {
-                    public_ip: Some(same_group),
-                    colo: Some("MOCK".into()),
-                    country: None,
-                    endpoint: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            manager.lane("lane-0").unwrap().gate_status,
-            429,
-            "a /128 inside the refused /64 cleared the gate verdict"
-        );
-        assert!(lock(&manager.inner).gate_refused_ips.contains_key(&group));
-
-        // A different /64 is not refused: the gate verdict clears.
-        manager
-            .mark_ok(
-                "lane-0",
-                ProbeInfo {
-                    public_ip: Some("2a09:bac:ffff:eeee::1".into()),
-                    colo: Some("MOCK".into()),
-                    country: None,
-                    endpoint: None,
-                },
-            )
-            .unwrap();
+        manager.mark_gate_ok("lane-0", "").unwrap();
         assert_eq!(manager.lane("lane-0").unwrap().gate_status, 0);
     }
 

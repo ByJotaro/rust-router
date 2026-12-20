@@ -35,7 +35,6 @@ pub mod masque_lane;
 mod netstack;
 pub mod path;
 mod proxy;
-pub mod route64;
 mod socks5udp;
 mod ssudp;
 pub mod transport;
