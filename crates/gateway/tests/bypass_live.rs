@@ -276,12 +276,9 @@ async fn bypass_apply_persists_changes_gate_and_reset_restores() {
     assert_eq!(status, 200);
     let direct_baseline = last_seen(&upstream_state).body;
 
-    // Apply a UA bump and a parameter kit; both must persist.
-    let active = gateway.router.bypass_apply("ua:1.20.0").unwrap();
-    assert_eq!(
-        active.ua,
-        "opencode/1.20.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"
-    );
+    // Apply the current official UA and a parameter kit; both must persist.
+    let active = gateway.router.bypass_apply("ua:2.6.6").unwrap();
+    assert_eq!(active.ua, rr_gate::OPENCODE_UA_2X);
     let active = gateway.router.bypass_apply("kit:text").unwrap();
     assert_eq!(active.kit, "text");
     assert_eq!(active.kit_map["old_string"], "oldText");

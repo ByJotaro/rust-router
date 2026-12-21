@@ -755,8 +755,19 @@ impl PoolClient {
             // Fresh leases get the full TTL; the first renewal is one interval
             // after acquire.
             let mut delay = Duration::from_secs(60);
+            let started = Instant::now();
             loop {
                 tokio::time::sleep(delay).await;
+                // A request can outlive its release (leaked stream/early
+                // return). Stop renewing past the stream cap so a forgotten
+                // lease expires instead of keeping a drained lane alive.
+                if started.elapsed() >= Duration::from_secs(35 * 60) {
+                    tracing::debug!(
+                        lease = %lease,
+                        "lease heartbeat lifetime cap reached; renewals stopped"
+                    );
+                    break;
+                }
                 let body = Bytes::from(
                     json!({"lease_ids": [lease.clone()], "ttl_s": 300}).to_string(),
                 );

@@ -3684,10 +3684,13 @@ name = "rr-gate"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
+ "getrandom 0.2.17",
  "rcgen",
  "rr-common",
  "rr-net",
  "serde_json",
+ "sha1",
  "shaped-rustls",
  "tokio",
  "webpki-roots",
@@ -3699,6 +3702,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "flate2",
  "futures-util",
  "http",
  "http-body-util",

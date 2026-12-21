@@ -16,6 +16,86 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Hard memory caps for the stack processes. A Windows Job Object limit counts
+# committed memory; when a leaking process crosses the cap the allocation
+# fails inside that process instead of starving Windows / the pagefile.
+$script:WrouterMemoryMB = 1536
+$script:ArouterMemoryMB = 1536
+$script:WatcherMemoryMB = 256
+if ($env:RR_WROUTER_MEMORY_MB -match '^\d+$' -and [int]$env:RR_WROUTER_MEMORY_MB -ge 128) { $script:WrouterMemoryMB = [int]$env:RR_WROUTER_MEMORY_MB }
+if ($env:RR_AROUTER_MEMORY_MB -match '^\d+$' -and [int]$env:RR_AROUTER_MEMORY_MB -ge 128) { $script:ArouterMemoryMB = [int]$env:RR_AROUTER_MEMORY_MB }
+$jobLimitSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class RustRouterJobLimit {
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateJobObjectW(IntPtr attrs, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    public static int Apply(int pid, long memoryBytes, bool allowBreakaway) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        try {
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x100 | 0x200 | (allowBreakaway ? 0x800u : 0u);
+            info.ProcessMemoryLimit = (UIntPtr)(ulong)memoryBytes;
+            info.JobMemoryLimit = (UIntPtr)(ulong)memoryBytes;
+            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(info))) return Marshal.GetLastWin32Error();
+            IntPtr h = OpenProcess(0x0001 | 0x0100 | 0x0400, false, pid);
+            if (h == IntPtr.Zero) return Marshal.GetLastWin32Error();
+            bool ok = AssignProcessToJobObject(job, h);
+            int err = ok ? 0 : Marshal.GetLastWin32Error();
+            CloseHandle(h);
+            return err;
+        } finally { CloseHandle(job); }
+    }
+}
+'@
+if (-not ('RustRouterJobLimit' -as [type])) { Add-Type -TypeDefinition $jobLimitSource }
+function Set-RouterJobLimit {
+    param([int]$ProcessId, [int]$LimitMB, [string]$Name, [switch]$AllowBreakaway)
+    try {
+        $err = [RustRouterJobLimit]::Apply($ProcessId, [int64]$LimitMB * 1MB, $AllowBreakaway.IsPresent)
+        if ($err -ne 0) {
+            Write-Warning "job memory limit failed for $Name pid=${ProcessId}: win32=$err"
+        } else {
+            Write-Host "memory limit $Name pid=${ProcessId} ${LimitMB}MB"
+        }
+    } catch {
+        Write-Warning "job memory limit error for $Name pid=${ProcessId}: $($_.Exception.Message)"
+    }
+}
+
 # OMP sessions export AI_ROUTER_CLI_HEDGE=2; children inherit it and every
 # client turn would upload the body twice, doubling load/quota burn. The Rust
 # stack runs one real request per attempt (hedge is opt-in only from a clean
@@ -32,24 +112,21 @@ foreach ($name in @(
 )) {
 Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
 }
- if ($Restart -and -not $PreflightOnly) {
-     & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
-     Start-Sleep -Seconds 1
- }
 function Start-RouteWatcher {
     $run = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RustRouterWatcher429' -ErrorAction SilentlyContinue).'RustRouterWatcher429'
     if (-not $run) { return }
-    $existing = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { [string]$_.CommandLine -like '*route429_watcher.py*' })
-    if ($existing.Count -gt 0) { return }
     $scriptFile = Join-Path $PSScriptRoot 'route429_watcher.py'
     if (-not (Test-Path -LiteralPath $scriptFile)) { return }
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { [string]$_.CommandLine -like "*$scriptFile*" })
+    if ($existing.Count -gt 0) { return }
     $pythonw = 'C:\Users\jotaro\AppData\Local\Programs\Python\Python312\pythonw.exe'
     if ($run -match '^\s*"([^"]+)"') { $pythonw = $Matches[1] } elseif ($run -match '^(\S+)') { $pythonw = $Matches[1] }
     if (Test-Path -LiteralPath $pythonw) {
-        Start-Process -FilePath $pythonw -ArgumentList @("`"$scriptFile`"") -WindowStyle Hidden `
+        $watcherProc = Start-Process -FilePath $pythonw -ArgumentList @("`"$scriptFile`"") -WindowStyle Hidden `
             -RedirectStandardOutput (Join-Path $runtimeHome 'logs\route429-watcher.out.log') `
-            -RedirectStandardError (Join-Path $runtimeHome 'logs\route429-watcher.err.log')
+            -RedirectStandardError (Join-Path $runtimeHome 'logs\route429-watcher.err.log') -PassThru
+        if ($watcherProc) { Set-RouterJobLimit -ProcessId $watcherProc.Id -LimitMB $script:WatcherMemoryMB -Name 'route429-watcher' -AllowBreakaway }
         Write-Host 'restarted route429 watcher'
     }
 }
@@ -635,11 +712,27 @@ if ($StopLegacy) {
         throw "interfering guard tasks are enabled: $($activeGuards -join ', '); rerun with -StopLegacy -TakeOver (they are disabled and recorded for rollback)"
     }
     if ($TakeOver) {
-        $record = [ordered]@{ tasks = @(); run = @{}; kill_switches = @() }
+        $record = @{ tasks = @(); run = @{}; kill_switches = @() }
+        if (Test-Path -LiteralPath $takeoverFile) {
+            try {
+                $old = Get-Content -Raw -LiteralPath $takeoverFile | ConvertFrom-Json
+                if ($old.tasks) { $record.tasks = @($old.tasks) }
+                if ($old.kill_switches) { $record.kill_switches = @($old.kill_switches) }
+                if ($old.run) {
+                    foreach ($prop in $old.run.PSObject.Properties) {
+                        $record.run[$prop.Name] = [string]$prop.Value
+                    }
+                }
+            } catch {
+                Write-Warning "could not read existing takeover record: $($_.Exception.Message)"
+            }
+        }
         foreach ($name in $guardTasks) {
             $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
             if (-not $task) { continue }
-            $record.tasks += [ordered]@{ name = $name; state = [string]$task.State }
+            if (-not ($record.tasks | Where-Object { $_.name -eq $name })) {
+                $record.tasks += @{ name = $name; state = [string]$task.State }
+            }
             if ($task.State -eq 'Disabled') { continue }
             Write-Host "disabling guard task $name (state $($task.State))"
             if (-not $WhatIf) {
@@ -669,7 +762,9 @@ if ($StopLegacy) {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $oldRun = (Get-ItemProperty -Path $runKey -Name 'ai-router' -ErrorAction SilentlyContinue).'ai-router'
         if ($oldRun) {
-            $record.run['ai-router'] = [string]$oldRun
+            if (-not $record.run.ContainsKey('ai-router')) {
+                $record.run['ai-router'] = [string]$oldRun
+            }
             Write-Host 'removing Go ai-router user autostart (recorded for rollback)'
             if (-not $WhatIf) { Remove-ItemProperty -Path $runKey -Name 'ai-router' -ErrorAction SilentlyContinue }
         }
@@ -702,10 +797,24 @@ if ($StopLegacy) {
 }
 
 if ($WhatIf) {
+    if ($Restart) { Write-Host 'would stop the running Rust stack after preflight, then start it again' }
     Write-Host "would start $wrouter --config $runtimeWarp --data-root $warpState --allow-live-ports"
     Write-Host "would start $arouter --config $aiConfig --listen 127.0.0.1:9001 --ui-listen 127.0.0.1:9002 --data-root $aiState --pool-url http://127.0.0.1:8787"
     return
 }
+
+$launcherMutex = [System.Threading.Mutex]::new($false, 'Local\RustRouterStackLauncher')
+$launcherOwned = $false
+try {
+    $launcherOwned = $launcherMutex.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    $launcherOwned = $true
+}
+if (-not $launcherOwned) {
+    $launcherMutex.Dispose()
+    throw 'another start-rust-stack.ps1 run is already in progress'
+}
+try {
 
 if (-not $StopLegacy) {
     $liveProcesses = @(Get-LiveStackProcesses)
@@ -733,6 +842,12 @@ if (-not $StopLegacy) {
     }
 }
 
+if ($Restart) {
+    Write-Host 'preflight passed: stopping the running Rust stack before deploy'
+    & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
+    Start-Sleep -Milliseconds 500
+}
+
  # No external mihomo process: native MASQUE lanes run inside wrouter.
  
 # Wait briefly for stopped processes to release :8787/:9001/:9002/:1080/:8118.
@@ -753,15 +868,19 @@ if ($busyPorts.Count -gt 0) {
     throw "port already in use: $($busyPorts -join ', '); rerun with -StopLegacy for cutover"
 }
 
+$wrouterProc = $null
+$arouterProc = $null
+try {
 $env:STORAGE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')
 $env:WROUTER_ALLOW_LIVE_PORTS = '1'
 
 $wrouterArgs = @('--config', $runtimeWarp, '--data-root', $warpState, '--allow-live-ports')
 if (-not $NoPanel) { $wrouterArgs += '--gui' }
-Start-Process -FilePath $wrouter -WindowStyle Hidden `
+$wrouterProc = Start-Process -FilePath $wrouter -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs 'wrouter.out.log') `
     -RedirectStandardError (Join-Path $logs 'wrouter.err.log') `
-    -ArgumentList $wrouterArgs
+    -ArgumentList $wrouterArgs -PassThru
+if ($wrouterProc) { Set-RouterJobLimit -ProcessId $wrouterProc.Id -LimitMB $script:WrouterMemoryMB -Name 'wrouter' }
 
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
@@ -809,23 +928,26 @@ if ($legacyAgain) { Start-Sleep -Milliseconds 500 }
 $env:AROUTER_ALLOW_LIVE_PORTS = '1'
 $env:AROUTER_UI_TOKEN = $adminToken
 $env:AROUTER_ADMIN_TOKEN = $adminToken
+# Secrets travel by environment, not argv: Win32_Process command lines are
+# world-readable to every local process.
+$env:AROUTER_POOL_TOKEN = $poolToken
 $arouterArgs = @(
     '--config', $aiConfig,
     '--listen', '127.0.0.1:9001',
     '--ui-listen', '127.0.0.1:9002',
     '--data-root', $aiState,
     '--pool-url', 'http://127.0.0.1:8787',
-    '--pool-token', $poolToken,
     '--pool-api', 'v2',
     '--no-mock'
 )
 if (-not $NoPanel) {
     $arouterArgs += @('--gui', '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1'))
 }
-Start-Process -FilePath $arouter -WindowStyle Hidden `
+$arouterProc = Start-Process -FilePath $arouter -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs 'arouter.out.log') `
     -RedirectStandardError (Join-Path $logs 'arouter.err.log') `
-    -ArgumentList $arouterArgs
+    -ArgumentList $arouterArgs -PassThru
+if ($arouterProc) { Set-RouterJobLimit -ProcessId $arouterProc.Id -LimitMB $script:ArouterMemoryMB -Name 'arouter' }
 
 $gatewayReady = $false
 for ($i = 0; $i -lt 60; $i++) {
@@ -839,3 +961,24 @@ if (-not $gatewayReady) { throw "gateway UI did not become ready; see $logs\arou
 
  Write-Host "rust stack up: wrouter :8787 (GUI embedded)  gateway :9001 + UI :9002 (GUI embedded)  logs $logs"
 Start-RouteWatcher
+} catch {
+    # A half-started stack must not leave one daemon serving/binding while the
+    # launcher reports failure: the next run would then hit a busy port and the
+    # orphan would keep consuming a lane budget.
+    foreach ($proc in @($arouterProc, $wrouterProc)) {
+        if ($proc) {
+            try {
+                if (-not $proc.HasExited) {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+    }
+    throw
+}
+} finally {
+    if ($launcherOwned) {
+        try { [void]$launcherMutex.ReleaseMutex() } catch { }
+    }
+    $launcherMutex.Dispose()
+}

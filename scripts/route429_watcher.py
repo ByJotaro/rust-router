@@ -22,6 +22,91 @@ import urllib.request
 from pathlib import Path
 
 import psutil
+import ctypes
+import ctypes.wintypes as _wt
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", _wt.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", _wt.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", _wt.DWORD),
+        ("SchedulingClass", _wt.DWORD),
+    ]
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+def _kernel32():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = _wt.HANDLE
+    k.CreateJobObjectW.argtypes = [_wt.LPVOID, _wt.LPCWSTR]
+    k.SetInformationJobObject.restype = _wt.BOOL
+    k.SetInformationJobObject.argtypes = [_wt.HANDLE, ctypes.c_int, _wt.LPVOID, _wt.DWORD]
+    k.AssignProcessToJobObject.restype = _wt.BOOL
+    k.AssignProcessToJobObject.argtypes = [_wt.HANDLE, _wt.HANDLE]
+    k.OpenProcess.restype = _wt.HANDLE
+    k.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    k.CloseHandle.restype = _wt.BOOL
+    k.CloseHandle.argtypes = [_wt.HANDLE]
+    return k
+
+def apply_job_memory_limit(pid: int, memory_mb: int, allow_breakaway: bool = False) -> int:
+    """Cap committed memory for pid (and children) with a Windows Job Object.
+
+    The job stays alive through the process reference after the handles are
+    closed. Returns 0 on success, otherwise the Win32 error code.
+    """
+    k = _kernel32()
+    job = k.CreateJobObjectW(None, None)
+    if not job:
+        return ctypes.get_last_error()
+    try:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        flags = 0x100 | 0x200  # PROCESS_MEMORY | JOB_MEMORY
+        if allow_breakaway:
+            # The watcher must be able to spawn the router outside its own
+            # 256MB job; the children still get their own 1536MB cap.
+            flags |= 0x800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        info.BasicLimitInformation.LimitFlags = flags
+        info.ProcessMemoryLimit = int(memory_mb) * 1024 * 1024
+        info.JobMemoryLimit = int(memory_mb) * 1024 * 1024
+        if not k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            return ctypes.get_last_error()
+        h = k.OpenProcess(0x0001 | 0x0100 | 0x0400, False, int(pid))
+        if not h:
+            return ctypes.get_last_error()
+        try:
+            ok = k.AssignProcessToJobObject(job, h)
+            return 0 if ok else ctypes.get_last_error()
+        finally:
+            k.CloseHandle(h)
+    finally:
+        k.CloseHandle(job)
+
+ROUTER_MEMORY_MB = int(os.environ.get("RR_ROUTER_MEMORY_MB", "1536"))
+WATCHER_MEMORY_MB = int(os.environ.get("RR_WATCHER_MEMORY_MB", "256"))
 
 ROOT = Path(r"D:\С_PROJECTS\rust-router")
 DIST = ROOT / "dist"
@@ -43,6 +128,9 @@ BUN = r"C:\Users\jotaro\.bun\bin\bun.exe"
 PROBE = SCRIPTS / "route64_probe.mjs"
 SESSIONS = Path(r"C:\Users\jotaro\.omp\agent\sessions")
 CREATE_NO_WINDOW = 0x08000000
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+WATCHER_MUTEX_NAME = "Local\\RustRouterWatcher429"
+_watcher_mutex = None
 
 AR_ARGS = [
     "--config", str(AR_CFG),
@@ -50,7 +138,6 @@ AR_ARGS = [
     "--ui-listen", "127.0.0.1:9002",
     "--data-root", str(AR_DATA),
     "--pool-url", POOL_API,
-    "--pool-token", "__TOKEN__",
     "--pool-api", "v2",
     "--no-mock",
     "--allow-live-ports",
@@ -256,6 +343,14 @@ def pool_token() -> str:
         return ""
 
 
+def admin_token() -> str:
+    try:
+        m = re.search(r"(?m)^\s*admin_token:\s*(\S+)", AR_CFG.read_text(encoding="utf-8"))
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
+
+
 def http_json(url: str, method: str = "GET", body: dict | None = None, token: str = ""):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     data = None
@@ -269,7 +364,19 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, token: st
 
 def go_stack_alive() -> bool:
     """A rollback Go stack owns the live ports; never fight it with Rust."""
-    return bool(procs_named("warp-router.exe") or procs_named("ai-router.exe"))
+    local = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\jotaro\AppData\Local"))
+    live = {
+        os.path.normcase(os.path.abspath(str(local / "warp-router" / "warp-router.exe"))),
+        os.path.normcase(os.path.abspath(str(local / "ai-router" / "ai-router.exe"))),
+    }
+    for p in psutil.process_iter(["exe"]):
+        try:
+            exe = p.info.get("exe")
+            if exe and os.path.normcase(os.path.abspath(exe)) in live:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return False
 
 
 def procs_named(name: str):
@@ -284,18 +391,45 @@ def procs_named(name: str):
     return out
 
 
-def kill_named(name: str):
+def live_router_procs(name: str):
+    """Only the production Rust routers, never a test stand from OMP_TMP."""
+    low = name.lower()
+    if low not in ("wrouter.exe", "arouter.exe"):
+        return []
+    prod_data = (str(W_DATA).lower(), str(AR_DATA).lower())
+    markers = prod_data + (
+        "127.0.0.1:8787",
+        "127.0.0.1:9001",
+        "127.0.0.1:9002",
+    )
+    out = []
     for p in procs_named(name):
+        try:
+            cmd = " ".join(p.info.get("cmdline") or [])
+            lowcmd = cmd.replace("/", "\\").lower()
+            if "omp_tmp" in lowcmd or ".run\\test" in lowcmd:
+                continue
+            if "--data-root" in lowcmd and not any(root in lowcmd for root in prod_data):
+                continue
+            if any(marker in lowcmd for marker in markers):
+                out.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
+
+
+def kill_named(name: str):
+    for p in live_router_procs(name):
         try:
             p.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     deadline = time.time() + 5
-    while time.time() < deadline and procs_named(name):
+    while time.time() < deadline and live_router_procs(name):
         time.sleep(0.2)
 
 
-def spawn(exe: Path, args: list[str], err_path: Path, env_extra: dict[str, str]):
+def spawn(exe: Path, args: list[str], err_path: Path, env_extra: dict[str, str], memory_mb: int = ROUTER_MEMORY_MB):
     env = os.environ.copy()
     for name in PANEL_TEST_ENV:
         env.pop(name, None)
@@ -303,22 +437,55 @@ def spawn(exe: Path, args: list[str], err_path: Path, env_extra: dict[str, str])
     LOGS.mkdir(parents=True, exist_ok=True)
     out = open(LOGS / (exe.stem + "-live.out.log"), "ab")
     err = open(err_path, "ab")
-    subprocess.Popen(
-        [str(exe)] + args,
-        cwd=str(ROOT),
-        env=env,
-        stdout=out,
-        stderr=err,
-        stdin=subprocess.DEVNULL,
-        creationflags=CREATE_NO_WINDOW,
-        close_fds=True,
-    )
+    flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+    try:
+        proc = subprocess.Popen(
+            [str(exe)] + args,
+            cwd=str(ROOT),
+            env=env,
+            stdout=out,
+            stderr=err,
+            stdin=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    except OSError as e:
+        # Older watcher jobs did not set BREAKAWAY_OK. Fall back to spawning
+        # inside the watcher's job instead of losing the router entirely; the
+        # next launcher run installs the breakaway-capable job.
+        log(f"breakaway spawn denied for {exe.name} ({e}); spawning inside watcher job")
+        proc = subprocess.Popen(
+            [str(exe)] + args,
+            cwd=str(ROOT),
+            env=env,
+            stdout=out,
+            stderr=err,
+            stdin=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+            close_fds=True,
+        )
+    finally:
+        out.close()
+        err.close()
+    limit_err = apply_job_memory_limit(proc.pid, memory_mb)
+    if limit_err:
+        log(f"memory limit failed for {exe.name} pid={proc.pid}: win32={limit_err}")
 
 
 def start_arouter():
     token = pool_token()
-    args = [token if a == "__TOKEN__" else a for a in AR_ARGS]
-    spawn(DIST / "arouter.exe", args, LOGS / "arouter-live.err.log", {"AROUTER_ALLOW_LIVE_PORTS": "1"})
+    admin = admin_token()
+    spawn(
+        DIST / "arouter.exe",
+        AR_ARGS,
+        LOGS / "arouter-live.err.log",
+        {
+            "AROUTER_ALLOW_LIVE_PORTS": "1",
+            "AROUTER_POOL_TOKEN": token,
+            "AROUTER_UI_TOKEN": admin,
+            "AROUTER_ADMIN_TOKEN": admin,
+        },
+    )
     log("START arouter.exe")
 
 
@@ -575,9 +742,25 @@ def scan_sessions():
     return len(active), recent, errs
 
 
+def acquire_watcher_mutex():
+    k = _kernel32()
+    h = k.CreateMutexW(None, False, WATCHER_MUTEX_NAME)
+    if not h:
+        return None, ctypes.get_last_error()
+    err = ctypes.get_last_error()
+    if err == 183:  # ERROR_ALREADY_EXISTS
+        k.CloseHandle(h)
+        return None, err
+    return h, 0
+
+
 def main():
-    global last_wake, last_mlink_check
+    global last_wake, last_mlink_check, _watcher_mutex
     LOGS.mkdir(parents=True, exist_ok=True)
+    _watcher_mutex, mutex_err = acquire_watcher_mutex()
+    if not _watcher_mutex:
+        log(f"watcher mutex busy (win32={mutex_err}); exiting")
+        return 0 if mutex_err == 183 else 1
     for p in procs_named("pythonw.exe") + procs_named("python.exe"):
         try:
             cmd = " ".join(p.info.get("cmdline") or [])
@@ -598,6 +781,13 @@ def main():
             pass
     PIDFILE.write_text(str(os.getpid()))
     log(f"watcher started pid={os.getpid()}")
+    try:
+        limit_err = apply_job_memory_limit(
+            os.getpid(), WATCHER_MEMORY_MB, allow_breakaway=True
+        )
+        log(f"memory limit watcher pid={os.getpid()} {WATCHER_MEMORY_MB}MB err={limit_err}")
+    except Exception as e:
+        log(f"memory limit watcher failed: {e}")
     last_repair = 0.0
     last_state = ""
     last_summary = 0.0
@@ -615,9 +805,9 @@ def main():
                 time.sleep(5)
                 continue
             # 1. Process liveness.
-            if not procs_named("wrouter.exe"):
+            if not live_router_procs("wrouter.exe"):
                 start_wrouter()
-            if not procs_named("arouter.exe"):
+            if not live_router_procs("arouter.exe"):
                 start_arouter()
 
             # 2. Pool snapshot health: only a dead process or an empty pool
@@ -701,8 +891,8 @@ def main():
                 "consecutive_429": st.get("consecutive_429", 0),
                 "wave_429": st.get("wave_429", 0),
                 "last_wake": last_wake,
-                "arouter_pids": [p.pid for p in procs_named("arouter.exe")],
-                "wrouter_pids": [p.pid for p in procs_named("wrouter.exe")],
+                "arouter_pids": [p.pid for p in live_router_procs("arouter.exe")],
+                "wrouter_pids": [p.pid for p in live_router_procs("wrouter.exe")],
             }
             try:
                 STATEFILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

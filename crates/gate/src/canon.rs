@@ -47,11 +47,14 @@ fn now_unix_secs() -> i64 {
 
 /// The canonical head for this machine.
 ///
-/// Measured 2026-12-18 21:2xZ on the live route64 lane: the gate answers 429
-/// for `<env>` dates Dec 17 and Dec 18 (8/8 each), while Dec 16 and older
-/// (3, 4, 7, 10, 30 days back) answer 200 8/8. The provider's date check
-/// lags by at least two calendar days. Use seven days back so the head is
-/// always safely in the past regardless of the hourly boundary.
+/// A/B on freshly admitted lanes (2026-12-20 22:40Z) with BOTH header sets
+/// (old 1.19 shape and the new 2.6.6/gzip shape): a canonical `<env>` head
+/// carrying today's UTC date answered 429 DayScale on every request, while
+/// dates 1..7 days back answered 200 on the same lane milliseconds later.
+/// The official 2.6.6 system prompt is a different head (the date sits inside
+/// the instructions, not at the opening `<env>`), so it is admitted with its
+/// local date; our canonical head must stay seven days back so it is always
+/// safely inside the admitted range regardless of the hourly boundary.
 pub fn canon_env_block_now() -> String {
     let platform = match std::env::consts::OS {
         "windows" => "win32",
@@ -59,7 +62,11 @@ pub fn canon_env_block_now() -> String {
         other => other,
     };
     let is_git_repo = std::path::Path::new("/workspace/.git").is_dir();
-    canon_env_block(now_unix_secs().saturating_sub(7 * 86_400), platform, is_git_repo)
+    canon_env_block(
+        now_unix_secs().saturating_sub(7 * 86_400),
+        platform,
+        is_git_repo,
+    )
 }
 
 /// `true` when a system message already carries the gate-matching head: the
@@ -108,10 +115,21 @@ pub fn broken_canon_marker() -> String {
 pub const CANON_SYSTEM_MARKER_PLAIN: &str =
     "You are opencode, an interactive CLI tool that helps users with software engineering tasks.";
 
-/// The official title-generation prompt opens with this sentence. The gate
-/// admits a tool-less title turn carrying exactly this prompt, so the body
-/// must not get an env head or injected tools.
-pub const TITLE_SYSTEM_PREFIX: &str = "You are a title generator.";
+/// The official 2.6.6 title-generation prompt opens with this sentence. The
+/// gate admits a tool-less title turn carrying exactly this prompt, so the
+/// body must not get an env head or injected tools.
+pub const TITLE_SYSTEM_PREFIX: &str =
+    "You name conversations so the user can find them later in a list of past sessions.";
+
+/// Legacy 1.19.x title prompt. Kept so an old client body still has its title
+/// system message stripped instead of being canonicalized as a chat turn.
+pub const LEGACY_TITLE_SYSTEM_PREFIX: &str = "You are a title generator.";
+
+/// `true` when `text` opens with either the current or legacy title prompt.
+pub fn is_title_prompt(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(TITLE_SYSTEM_PREFIX) || text.starts_with(LEGACY_TITLE_SYSTEM_PREFIX)
+}
 
 fn starts_with_persona(text: &str) -> bool {
     let text = text.trim_start();
@@ -138,6 +156,30 @@ pub fn is_gated_free_model(model: &str) -> bool {
         .unwrap_or(model)
         .to_ascii_lowercase();
     AGENT_GATE_MODELS.contains(&base.as_str()) || base.ends_with("-free")
+}
+
+/// `true` when the body is the official tool-less title turn: its first
+/// system message opens with [`TITLE_SYSTEM_PREFIX`] and it carries fewer
+/// than two tools. Such a body is passed through untouched; canonicalizing
+/// it would add an `<env>` head and probe tools the official CLI never sends.
+pub fn is_title_turn(body: &[u8]) -> bool {
+    let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let no_tools = top
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_none_or(|tools| tools.len() < 2);
+    if !no_tools {
+        return false;
+    }
+    top.get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.first())
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.trim_start().starts_with(TITLE_SYSTEM_PREFIX))
 }
 
 /// Serialize objects with keys in byte-sorted order. The workspace enables
@@ -178,6 +220,9 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
     {
         return body.to_vec();
     }
+    if is_title_turn(body) {
+        return body.to_vec();
+    }
     let Some(Value::Array(mut messages)) = top.remove("messages") else {
         return body.to_vec();
     };
@@ -205,8 +250,10 @@ pub fn with_canonical_system(body: &[u8], canon_head: &str) -> Vec<u8> {
             continue;
         };
         // A real OMP session carries today's date in its <env> block. The
-        // gate refuses that exact date, so rewrite it to yesterday before the
-        // head/persona checks and keep the surrounding context intact.
+        // gate refuses a canonical head with today's UTC date (measured on
+        // fresh lanes with both header sets), so rewrite it to the safe past
+        // date before the head/persona checks and keep the surrounding
+        // context intact.
         if text.contains(&today_line) || text.contains(&yesterday_line) {
             text = text
                 .replace(&today_line, &safe_line)
@@ -316,6 +363,9 @@ pub fn break_canon_marker_outside_system(body: &[u8]) -> Vec<u8> {
 /// guarantee the canonical head first. The two steps are separate on the Go
 /// side; the transport must do both.
 pub fn canonicalize_body(body: &[u8], canon_head: &str) -> Vec<u8> {
+    if is_title_turn(body) {
+        return body.to_vec();
+    }
     let sanitized = break_canon_marker_outside_system(body);
     with_canonical_system(&sanitized, canon_head)
 }
@@ -502,6 +552,41 @@ mod tests {
         assert_eq!(go_date(0), "Thu Jan 1 1970");
         assert_eq!(go_date(1_796_947_200), "Fri Dec 11 2026");
         assert_eq!(go_date(1_796_947_200 + 86_400), "Sat Dec 12 2026");
+    }
+
+    #[test]
+    fn title_turn_is_passed_through_untouched() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash-free",
+            "messages": [
+                {"role": "system", "content": format!("{}\n\nYou will receive the first message of a conversation.", TITLE_SYSTEM_PREFIX)},
+                {"role": "user", "content": "Here is the first message of the conversation:\n\n<message>\nsay ok\n</message>"}
+            ],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        assert!(is_title_turn(&raw));
+        assert_eq!(canonicalize_body(&raw, "HEAD"), raw);
+    }
+
+    #[test]
+    fn canonical_head_backdates_todays_utc_date() {
+        let now = now_unix_secs();
+        let today = format!("Today's date: {}", go_date(now));
+        let safe = format!("Today's date: {}", go_date(now.saturating_sub(7 * 86_400)));
+        let body = json!({
+            "model": "deepseek-v4.1-flash-free",
+            "messages": [
+                {"role": "system", "content": format!("<env>\n  Working directory: /workspace\n  Workspace root folder: /workspace\n  {today}\n</env>")},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let out = canonicalize_body(&raw, "HEAD");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&safe), "the canonical head must carry the safe past date: {text}");
+        assert!(!text.contains(&today), "today's UTC date must not survive in the canonical head");
     }
 
     #[test]

@@ -29,5 +29,6 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 rr-gate = { path = "../gate", features = ["testing"] }

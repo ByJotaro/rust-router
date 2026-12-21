@@ -260,7 +260,7 @@ async fn bypass_run_apply_reset_round_trip_through_the_ui_api() {
     let rows = state["data"]["rows"].as_array().expect("rows");
     assert!(!rows.is_empty(), "sweep produced no variant rows: {state}");
     assert!(
-        rows.iter().any(|row| row["id"] == "ua:1.19.4"),
+        rows.iter().any(|row| row["id"] == "ua:2.6.6"),
         "panel row shape is missing the UA variant: {state}"
     );
     assert!(
@@ -278,23 +278,19 @@ async fn bypass_run_apply_reset_round_trip_through_the_ui_api() {
         pool_state.events.lock().unwrap()
     );
 
-    let applied = ui_action(ui, json!({"action": "bypass_apply", "id": "ua:1.19.4"})).await;
+    let applied = ui_action(ui, json!({"action": "bypass_apply", "id": "ua:2.6.6"})).await;
     assert_eq!(applied["ok"], true, "{applied}");
-    assert_eq!(applied["data"]["applied_id"], "ua:1.19.4", "{applied}");
-    assert!(
-        applied["data"]["active"]["ua"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("opencode/1.19.4"),
-        "the live identity must carry the adopted UA: {applied}"
+    assert_eq!(applied["data"]["applied_id"], "ua:2.6.6", "{applied}");
+    assert_eq!(
+        applied["data"]["active"]["ua"].as_str().unwrap_or_default(),
+        rr_gate::OPENCODE_UA_2X,
+        "the live identity must carry the current official UA: {applied}"
     );
     let file = data_root.join("bypass_override.json");
     let persisted: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert!(
-        persisted["ua"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("opencode/1.19.4"),
+    assert_eq!(
+        persisted["ua"].as_str().unwrap_or_default(),
+        rr_gate::OPENCODE_UA_2X,
         "apply must persist to {}: {persisted}",
         file.display()
     );

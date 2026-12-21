@@ -1139,13 +1139,14 @@ impl PoolManager {
         let seen: HashSet<String> = inner.recent.iter().cloned().collect();
         let src = &inner.lanes;
         let n = src.len();
-        let chosen = best_candidate(
-            src,
-            inner.rr,
-            &seen,
-            &HashSet::new(),
-            None,
-        );
+        let redrawing: HashSet<usize> = inner
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| inner.redrawing.contains(&lane.id))
+            .map(|(idx, _)| idx)
+            .collect();
+        let chosen = best_candidate(src, inner.rr, &seen, &redrawing, None);
         let (idx, unique) = match chosen {
             Some((idx, unique)) => (idx, unique),
             None => {
@@ -1297,7 +1298,10 @@ impl PoolManager {
             .lanes
             .iter()
             .enumerate()
-            .filter(|(_, lane)| excluded_ids.iter().any(|id| id == &lane.id))
+            .filter(|(_, lane)| {
+                excluded_ids.iter().any(|id| id == &lane.id)
+                    || inner.redrawing.contains(&lane.id)
+            })
             .map(|(idx, _)| idx)
             .collect();
         let only_preferred: Option<HashSet<usize>> = if preferred_ids.is_empty() {
@@ -1409,22 +1413,33 @@ impl PoolManager {
     }
 
     pub fn release_leases(&self, ids: &[String]) -> Result<(Vec<String>, Vec<String>), PoolError> {
-        let mut inner = lock(&self.inner);
-        if !inner.enabled {
-            return Err(PoolError::disabled());
-        }
-        let mut released = Vec::new();
-        let mut unknown = Vec::new();
-        for id in ids {
-            if inner.leases.remove(id).is_some() {
-                released.push(id.clone());
-            } else {
-                unknown.push(id.clone());
+        let (released, unknown) = {
+            let mut inner = lock(&self.inner);
+            if !inner.enabled {
+                return Err(PoolError::disabled());
             }
+            let mut released = Vec::new();
+            let mut unknown = Vec::new();
+            for id in ids {
+                if inner.leases.remove(id).is_some() {
+                    released.push(id.clone());
+                } else {
+                    unknown.push(id.clone());
+                }
+            }
+            inner.release_total = inner
+                .release_total
+                .saturating_add(released.len() as u64);
+            (released, unknown)
+        };
+        // A replaced lane whose last stream just ended is idle right now.
+        // Waiting for the health tick (or the full drain window) kept the
+        // eight replacement slots occupied for two minutes, so every later
+        // redraw answered 409 "replacement slots exhausted". Retire it on the
+        // release path instead.
+        if !released.is_empty() {
+            self.reap_draining(now_ms());
         }
-        inner.release_total = inner
-            .release_total
-            .saturating_add(released.len() as u64);
         Ok((released, unknown))
     }
 
@@ -1751,10 +1766,9 @@ impl PoolManager {
                 if !lane.draining || lane.retired {
                     continue;
                 }
-                let deadline = lane.drain_deadline_ms.unwrap_or(now);
-                if deadline > now {
-                    continue;
-                }
+                // Never yank a tunnel that still owns a live stream, even
+                // past the soft drain deadline. The lease TTL/heartbeat bounds
+                // the wait; retiring on the deadline alone cut long SSE turns.
                 if live_lease_count_locked(&inner, &lane.id, now) > 0 {
                     continue;
                 }
@@ -1779,6 +1793,12 @@ impl PoolManager {
                 None
             };
             if let Some(id) = retired_id {
+                // The retired lane can never serve another request. Drop its
+                // remaining lease rows so they stop counting as live and can
+                // never pin a future drain or replacement slot.
+                inner
+                    .leases
+                    .retain(|_, lease| lease.backend_id != id);
                 emit_locked(
                     &mut inner,
                     "pool.replaced_lane_retired",
@@ -1812,6 +1832,9 @@ impl PoolManager {
                 return None;
             }
             if matches!(inner.starting.get(&lane.id), Some((g, _)) if *g == lane.generation) {
+                return None;
+            }
+            if !ignore_redrawing && live_lease_count_locked(&inner, &lane.id, now) > 0 {
                 return None;
             }
         }
@@ -1958,8 +1981,16 @@ impl PoolManager {
                 lane.fails = 0;
                 lane.account = plan.fallback_account.clone();
                 lane.rotations = plan.old_rotations;
+                let lane_id = lane.id.clone();
+                let generation = lane.generation;
                 let mut runtime = runtime_of(lane);
                 runtime.avoid_account = false;
+                // Reinstall the in-flight start token for the restore
+                // generation. Without it health_tick/prune could launch a
+                // second start/stop on this slot while the restore runs.
+                inner
+                    .starting
+                    .insert(lane_id, (generation, now_ms()));
                 runtime
             };
             // Release anything the failed replacement left behind before the
@@ -1976,7 +2007,10 @@ impl PoolManager {
                     }
                     return true;
                 }
-                Err(err) => last_error = err,
+                Err(err) => {
+                    self.release_starting(&restore.id, restore.generation);
+                    last_error = err;
+                }
             }
         }
         let now = now_ms();
@@ -3986,6 +4020,49 @@ mod tests {
         assert!(manager.release("lane-0").is_ok());
         let err = manager.release("nope").unwrap_err();
         assert_eq!(err.kind, PoolErrorKind::UnknownLease);
+    }
+
+    #[test]
+    fn acquire_skips_a_lane_that_is_being_redrawn() {
+        let manager = mock_manager(2);
+        lock(&manager.inner).redrawing.insert("lane-0".into());
+        for _ in 0..6 {
+            assert_eq!(manager.acquire().unwrap().id, "lane-1");
+        }
+        let batch = manager.acquire_leases(2, 30, None, None).unwrap();
+        assert!(batch.iter().all(|lease| lease.backend_id != "lane-0"));
+    }
+
+    #[test]
+    fn restart_is_refused_while_a_lane_has_a_live_lease_or_redraw() {
+        let manager = mock_manager(2);
+        let leases = manager.acquire_leases(1, 30, None, None).unwrap();
+        let lease = &leases[0];
+        let slot = {
+            let inner = lock(&manager.inner);
+            inner
+                .lanes
+                .iter()
+                .position(|lane| lane.id == lease.backend_id)
+                .expect("leased lane must exist")
+        };
+        assert!(
+            manager.prepare_restart(slot, false, false, false).is_none(),
+            "a lane with a live lease must not be restarted"
+        );
+        manager.release_leases(&[lease.lease_id.clone()]).unwrap();
+        lock(&manager.inner)
+            .redrawing
+            .insert(lease.backend_id.clone());
+        assert!(
+            manager.prepare_restart(slot, false, false, false).is_none(),
+            "a lane already redrawing must not be restarted twice"
+        );
+        lock(&manager.inner).redrawing.remove(&lease.backend_id);
+        assert!(
+            manager.prepare_restart(slot, false, false, false).is_some(),
+            "an idle lane may be restarted"
+        );
     }
 
     #[test]

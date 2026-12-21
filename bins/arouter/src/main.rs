@@ -305,6 +305,12 @@ async fn run_backend(
     if let Some(url) = args.pool_url.take() {
         cfg.pool_url = Some(url);
     }
+    if let Ok(token) = std::env::var("AROUTER_POOL_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            cfg.pool_token = Some(token.to_string());
+        }
+    }
     if let Some(token) = args.pool_token.take() {
         cfg.pool_token = Some(token);
     }

@@ -54,7 +54,7 @@ async fn variant_upstream(headers: HeaderMap) -> Response {
         .get("user-agent")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if ua.contains("opencode/1.20.0") {
+    if ua.contains(rr_gate::OPENCODE_UA_2X) {
         sse()
     } else {
         limited()
@@ -312,7 +312,7 @@ async fn bypass_aba_verdicts_use_the_same_lane_and_never_mutate_the_book() {
             .find(|row| row.variant == id)
             .unwrap_or_else(|| panic!("missing row {id}; rows: {:?}", state.rows))
     };
-    let ua = row("ua:1.20.0");
+    let ua = row("ua:2.6.6");
     assert_eq!(ua.results.len(), 2);
     let unlocked = ua
         .results

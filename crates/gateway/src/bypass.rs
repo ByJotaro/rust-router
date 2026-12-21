@@ -27,8 +27,21 @@ use serde_json::{json, Map, Value};
 use crate::server::Gateway;
 
 pub const DEFAULT_BYPASS_MODEL: &str = "deepseek-v4.1-flash-free";
-const UA_SUFFIX: &str = "ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4";
-const UA_VERSIONS: [&str; 4] = ["1.19.4", "1.19.5", "1.19.7", "1.20.0"];
+/// UA variants the bypass panel may apply and the loader accepts. The router
+/// rotates through `OPENCODE_UA_CANDIDATES` on a day-scale 429; old 1.19.x /
+/// 2.4.x / 2.5.x identities are admitted again because the gate flips its
+/// accepted generation during the day.
+const UA_VARIANTS: [(&str, &str); 9] = [
+    ("2.6.6", "opencode/latest/2.6.6/cli"),
+    ("2.4.3", "opencode/2.4.3/cli"),
+    ("2.5.1", "opencode/2.5.1/cli"),
+    ("latest-2.5.1", "opencode/latest/2.5.1/cli"),
+    ("1.19.7", "opencode/1.19.7 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"),
+    ("1.19.6", "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"),
+    ("1.19.5", "opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"),
+    ("1.19.4", "opencode/1.19.4 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"),
+    ("1.20.0", "opencode/1.20.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"),
+];
 const TEMPLATE_CACHE: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------- tool kits --
@@ -134,12 +147,12 @@ pub fn catalog(template: Option<&BypassTemplate>) -> Vec<BypassVariant> {
         label: "current identity".into(),
         ..BypassVariant::default()
     }];
-    for version in UA_VERSIONS {
+    for (version, ua) in UA_VARIANTS {
         out.push(BypassVariant {
             id: format!("ua:{version}"),
             axis: "ua".into(),
-            value: format!("opencode/{version} {UA_SUFFIX}"),
-            label: format!("UA opencode/{version}"),
+            value: ua.to_string(),
+            label: format!("UA {ua}"),
             ..BypassVariant::default()
         });
     }
@@ -336,8 +349,12 @@ fn resolve_kit(active: &BypassActive) -> BypassKit {
 }
 
 fn validate_active(active: &BypassActive) -> Result<(), String> {
-    if !active.ua.is_empty() && !active.ua.starts_with("opencode/") {
-        return Err(format!("UA must start with opencode/: {:?}", active.ua));
+    if !active.ua.is_empty() && !rr_gate::OPENCODE_UA_CANDIDATES.contains(&active.ua.as_str()) {
+        return Err(format!(
+            "UA must be a known OpenCode identity {:?}: {:?}",
+            rr_gate::OPENCODE_UA_CANDIDATES,
+            active.ua
+        ));
     }
     if !active.kit_map.is_empty() && !valid_kit_map(&active.kit_map) {
         return Err("invalid rename map: entries must be non-empty and key != value".into());
@@ -413,23 +430,11 @@ impl BypassStore {
             return;
         };
         // Corrupt values are dropped the way the Go loader drops them: a bad
-        // UA falls back to the default identity, a bad map to no kit.
-        if !active.ua.is_empty() && !active.ua.starts_with("opencode/") {
+        // UA falls back to the default identity, a bad map to no kit. Known
+        // generations (including the persisted 2.4.3/2.5.x/1.19.x overrides)
+        // stay valid for the day-scale rotation.
+        if !active.ua.is_empty() && !rr_gate::OPENCODE_UA_CANDIDATES.contains(&active.ua.as_str()) {
             active.ua.clear();
-        }
-        // The free gate now returns FreeUsageLimitError for the old 1.x CLI
-        // UA even on a fresh /64 (measured 2026-12-18: 5/5 429 for 1.19.6,
-        // 5/5 200 for opencode/latest/2.5.1/cli through the same route64
-        // source). A persisted old override must not brick every attempt;
-        // clear it so the active_ua() default (OPENCODE_UA_2X) applies.
-        if active.ua.starts_with("opencode/1.") {
-            active.ua.clear();
-        }
-        // A persisted `opencode/latest/<ver>/cli` identity is now refused
-        // with 429 on full OMP bodies; keep the same version without the
-        // moving `latest` tag so a restart cannot reintroduce the wall.
-        if let Some(rest) = active.ua.strip_prefix("opencode/latest/") {
-            active.ua = format!("opencode/{rest}");
         }
         if !active.kit_map.is_empty() && !valid_kit_map(&active.kit_map) {
             active.kit.clear();
@@ -1638,13 +1643,12 @@ mod tests {
         let catalog = catalog(None);
         assert_eq!(catalog[0].id, "current");
         assert_eq!(catalog[0].axis, "base");
-        for version in UA_VERSIONS {
+        for (version, ua) in UA_VARIANTS {
             let variant = catalog
                 .iter()
                 .find(|variant| variant.id == format!("ua:{version}"))
                 .expect("UA variant");
-            assert!(variant.value.starts_with("opencode/"));
-            assert!(variant.value.contains("runtime/bun"));
+            assert_eq!(variant.value, ua);
         }
         let text = catalog
             .iter()

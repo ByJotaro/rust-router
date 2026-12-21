@@ -94,16 +94,21 @@ impl GatewayError {
                         }
                     }
                     429 => {
-                        let day_scale = retry_after_s(retry_after)
-                            .map(|s| s >= 3600)
+                        let retry_after = retry_after_s(retry_after);
+                        let day_scale = retry_after
+                            .map(|s| s >= rr_gate::QUOTA_WALL_MIN_RA)
                             .unwrap_or(false)
                             || lower.contains("daily")
                             || lower.contains("per day")
                             || lower.contains("quota");
                         if day_scale {
                             GateErrorKind::Account
-                        } else {
+                        } else if retry_after
+                            .is_some_and(|s| s <= rr_gate::SHORT_WINDOW_MAX_RA)
+                        {
                             GateErrorKind::ShortWindow
+                        } else {
+                            GateErrorKind::Session
                         }
                     }
                     503 if lower.contains("no usable egress")

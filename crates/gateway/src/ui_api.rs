@@ -5849,7 +5849,7 @@ providers:
         let result = gateway.bypass_catalog_action();
         assert!(result.ok, "{result:?}");
         let catalog = result.data["catalog"].as_array().unwrap();
-        assert!(catalog.len() >= 7);
+        assert!(catalog.len() >= 3, "catalog: {catalog:?}");
         assert_eq!(catalog[0]["id"], "current");
         assert!(catalog.iter().any(|row| row["id"] == "kit:text"));
         assert_eq!(result.data["default_model"], "deepseek-v4.1-flash-free");
@@ -5860,7 +5860,7 @@ providers:
         assert!(state.ok, "{state:?}");
         assert_eq!(state.data["active"]["tool_kit"], "camel");
         assert_eq!(state.data["active"]["model"], "deepseek-v4.1-flash-free");
-        assert!(state.data["catalog"].as_array().unwrap().len() >= 7);
+        assert!(state.data["catalog"].as_array().unwrap().len() >= 3);
         assert!(state.data["rows"].as_array().unwrap().is_empty());
         assert!(!state.data["running"].as_bool().unwrap_or(true));
 

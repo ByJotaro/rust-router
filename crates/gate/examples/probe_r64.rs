@@ -20,12 +20,14 @@ async fn main() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
     let seed = format!("probe-{now}");
     let body = gate_probe_body("deepseek-v4.1-flash-free");
+    let (wire_body, encoding) = rr_gate::encode_gate_body(&body);
     let headers = opencode_cli_headers(
         "opencode.ai",
         &ua,
         Some(&mint_cli_id("msg_", &seed, now)),
         Some(&mint_session(&seed, now)),
-        body.len(),
+        wire_body.len(),
+        encoding,
     );
     let req = GateRequest::new(
         Some(proxy),
@@ -34,7 +36,7 @@ async fn main() {
         "POST",
         path,
         headers,
-        body,
+        wire_body,
         true,
     );
     match client.execute(req).await {

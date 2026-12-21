@@ -82,8 +82,15 @@ pub(crate) async fn probe_with(
         let msg = mint_cli_id("msg_", &session, now);
         let body = gate_probe_body(model);
         let shape_ok = crate::canon::gated_shape_complete(&body, true);
-        let headers: Headers =
-            opencode_cli_headers(host, OPENCODE_UA_2X, Some(&msg), Some(&session), body.len());
+        let (wire_body, encoding) = crate::headers::encode_gate_body(&body);
+        let headers: Headers = opencode_cli_headers(
+            host,
+            OPENCODE_UA_2X,
+            Some(&msg),
+            Some(&session),
+            wire_body.len(),
+            encoding,
+        );
         let req = GateRequest::new(
             proxy,
             host,
@@ -91,7 +98,7 @@ pub(crate) async fn probe_with(
             "POST",
             CHAT_COMPLETIONS_PATH,
             headers,
-            body,
+            wire_body,
             shape_ok,
         );
         let client = GateClient::with_timeouts(

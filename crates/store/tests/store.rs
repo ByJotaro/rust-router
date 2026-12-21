@@ -282,6 +282,7 @@ fn lanes_and_accounts_crud() {
             score: 0.9,
             last_ok_ms: Some(123),
             last_error: None,
+            gate_status: 0,
         },
         Lane {
             id: "l2".into(),
@@ -292,6 +293,7 @@ fn lanes_and_accounts_crud() {
             score: 0.0,
             last_ok_ms: None,
             last_error: Some("429".into()),
+            gate_status: 0,
         },
     ];
     store.replace_lanes(&lanes, 7).unwrap();

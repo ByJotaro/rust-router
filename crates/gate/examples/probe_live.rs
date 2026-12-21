@@ -118,8 +118,15 @@ async fn main() {
         let seed = format!("{lane}|rr-gate-probe");
         let session = mint_session(&seed, now);
         let msg = mint_cli_id("msg_", &session, now);
-        let headers: Headers =
-            opencode_cli_headers("opencode.ai", UA, Some(&msg), Some(&session), body.len());
+        let (wire_body, encoding) = rr_gate::encode_gate_body(&body);
+        let headers: Headers = opencode_cli_headers(
+            "opencode.ai",
+            UA,
+            Some(&msg),
+            Some(&session),
+            wire_body.len(),
+            encoding,
+        );
         let req = GateRequest::new(
             Some(lane.clone()),
             "opencode.ai",
@@ -127,7 +134,7 @@ async fn main() {
             "POST",
             path.clone(),
             headers,
-            body.clone(),
+            wire_body,
             shape_ok,
         );
         let capture = Arc::new(HelloCapture::default());

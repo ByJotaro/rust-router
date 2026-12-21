@@ -12,6 +12,7 @@ param(
     [int]$Lanes = 12,
     [string]$AccountsDir = (Join-Path $env:LOCALAPPDATA 'warp-router\data\accounts'),
     [string]$AiConfig = (Join-Path $env:LOCALAPPDATA 'ai-router\config.yaml'),
+    [string]$BinDir = '',
     [switch]$NoPanel,
     [switch]$Restart,
     [switch]$WarpOnly
@@ -20,7 +21,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $run = Join-Path $repo '.run\test'
-$bin = Join-Path $repo 'dist'
+$bin = if ($BinDir) { $BinDir } else { Join-Path $repo 'dist' }
 $wrouter = Join-Path $bin 'wrouter.exe'
 $arouter = Join-Path $bin 'arouter.exe'
 $panel = Join-Path $bin 'panel.exe'
@@ -88,6 +89,7 @@ pool:
   rotation: sticky_destination
   rotation_ttl_s: 600
   health_interval_ms: 2000
+  paths_file: "$((Join-Path $repo 'deploy\paths_ss_live.txt') -replace '\\','/')"
 proxy:
   enabled: false
   http_listen: 127.0.0.1:28060

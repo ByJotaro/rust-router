@@ -43,28 +43,179 @@ use crate::stream::Usage;
 use crate::tools::set_model;
 
 const DEFAULT_ATTEMPTS: u32 = 4;
-/// Round-robin offset into `OPENCODE_UA_CANDIDATES` for the free gate.
-/// A 429 advances it; a 200 keeps it. Provider gate generations flip during
-/// the day (2.5.1 -> 1.19.x measured 2026-12-18), so pinning one UA makes
-/// every turn 429 until a restart.
-static GATE_UA_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
-fn gate_ua_current(bypass: &BypassStore) -> String {
-    let explicit = bypass.active().ua;
-    let candidates = rr_gate::OPENCODE_UA_CANDIDATES;
-    let offset = GATE_UA_OFFSET.load(Ordering::Relaxed);
-    if explicit.is_empty() {
-        return candidates[offset % candidates.len()].to_string();
-    }
-    if offset == 0 {
-        return explicit;
-    }
-    let base = candidates.iter().position(|ua| *ua == explicit.as_str()).unwrap_or(candidates.len() - 1);
-    candidates[(base + offset) % candidates.len()].to_string()
+/// Probe outcomes judged per UA generation. A generation that answers only
+/// 429s over a full window is walled and must yield to the next candidate;
+/// one 200 in the window proves the generation still serves and blocks
+/// rotation. Client turns do not rotate UA: they only move lanes into
+/// recovery, and recovery probes are the single owner of this decision.
+const GATE_UA_PROBE_WINDOW_MS: i64 = 5 * 60 * 1000;
+const GATE_UA_PROBE_MAX_SAMPLES: usize = 64;
+const GATE_UA_ROTATE_MIN_SAMPLES: usize = 4;
+const GATE_UA_ROTATE_MIN_429: usize = 3;
+const GATE_UA_ROTATE_429_PCT: usize = 75;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UaProbeOutcome {
+    Ok,
+    RateLimited,
+    Other,
 }
 
-fn advance_gate_ua() {
-    GATE_UA_OFFSET.fetch_add(1, Ordering::Relaxed);
+#[derive(Clone, Copy, Debug)]
+struct UaProbeSample {
+    at_ms: i64,
+    outcome: UaProbeOutcome,
+}
+
+#[derive(Debug, Default)]
+struct UaProbeWindow {
+    samples: VecDeque<UaProbeSample>,
+}
+
+impl UaProbeWindow {
+    fn record(&mut self, now_ms: i64, outcome: UaProbeOutcome) {
+        let cutoff = now_ms.saturating_sub(GATE_UA_PROBE_WINDOW_MS);
+        while self.samples.front().is_some_and(|sample| sample.at_ms < cutoff) {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(UaProbeSample {
+            at_ms: now_ms,
+            outcome,
+        });
+        while self.samples.len() > GATE_UA_PROBE_MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Rotate only on a full window with no 200 and a 429 majority. A
+    /// two-strike rule would chase noise; a single early 200 keeps the
+    /// generation alive.
+    fn should_rotate(&self, now_ms: i64) -> bool {
+        let cutoff = now_ms.saturating_sub(GATE_UA_PROBE_WINDOW_MS);
+        let mut total = 0usize;
+        let mut ok = 0usize;
+        let mut rate_limited = 0usize;
+        for sample in &self.samples {
+            if sample.at_ms < cutoff {
+                continue;
+            }
+            total += 1;
+            match sample.outcome {
+                UaProbeOutcome::Ok => ok += 1,
+                UaProbeOutcome::RateLimited => rate_limited += 1,
+                UaProbeOutcome::Other => {}
+            }
+        }
+        total >= GATE_UA_ROTATE_MIN_SAMPLES
+            && ok == 0
+            && rate_limited >= GATE_UA_ROTATE_MIN_429
+            && rate_limited * 100 >= total * GATE_UA_ROTATE_429_PCT
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProviderUaState {
+    offset: usize,
+    windows: HashMap<String, UaProbeWindow>,
+}
+
+#[derive(Debug, Default)]
+struct GateUaState {
+    providers: HashMap<String, ProviderUaState>,
+}
+
+/// Per-provider UA generation. The explicit valid override is the base; the
+/// runtime offset is advanced only by the probe window above. Keeping the
+/// state in one lock means concurrent turns and probes see one generation,
+/// and a late probe of an older generation cannot rotate the current one.
+#[derive(Debug)]
+struct GateUaBook {
+    state: Mutex<GateUaState>,
+}
+
+impl GateUaBook {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateUaState::default()),
+        })
+    }
+
+    fn base_index(bypass: &BypassStore) -> usize {
+        let explicit = bypass.active().ua;
+        if explicit.is_empty() {
+            return 0;
+        }
+        rr_gate::OPENCODE_UA_CANDIDATES
+            .iter()
+            .position(|ua| *ua == explicit.as_str())
+            .unwrap_or(0)
+    }
+
+    fn current(&self, bypass: &BypassStore, provider: &str) -> String {
+        let candidates = rr_gate::OPENCODE_UA_CANDIDATES;
+        let base = Self::base_index(bypass);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let offset = state
+            .providers
+            .get(provider)
+            .map(|entry| entry.offset)
+            .unwrap_or(0);
+        candidates[(base + offset) % candidates.len()].to_string()
+    }
+
+    /// Record one probe outcome against the UA that actually carried it.
+    /// Returns the next UA when this probe completed a wall for the current
+    /// generation.
+    fn observe_probe(
+        &self,
+        bypass: &BypassStore,
+        provider: &str,
+        ua_sent: &str,
+        outcome: UaProbeOutcome,
+        now_ms: i64,
+    ) -> Option<String> {
+        let candidates = rr_gate::OPENCODE_UA_CANDIDATES;
+        let base = Self::base_index(bypass);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state.providers.entry(provider.to_string()).or_default();
+        entry
+            .windows
+            .entry(ua_sent.to_string())
+            .or_default()
+            .record(now_ms, outcome);
+        let current_index = (base + entry.offset) % candidates.len();
+        let current = candidates[current_index];
+        if current != ua_sent {
+            return None;
+        }
+        let rotate = entry
+            .windows
+            .get(current)
+            .is_some_and(|window| window.should_rotate(now_ms));
+        if !rotate {
+            return None;
+        }
+        entry.offset = (entry.offset + 1) % candidates.len();
+        let next_index = (base + entry.offset) % candidates.len();
+        let next = candidates[next_index].to_string();
+        entry
+            .windows
+            .insert(next.clone(), UaProbeWindow::default());
+        tracing::warn!(
+            provider,
+            from = %current,
+            to = %next,
+            "gate UA probe window is walled; rotating UA generation"
+        );
+        Some(next)
+    }
 }
 
 /// Upper bound on gate attempts in one sweep. A day-scale wall can refuse the
@@ -72,15 +223,16 @@ fn advance_gate_ua() {
 /// entire 45 s budget. 32 covers the measured successful tail while ending a
 /// hopeless sweep in a few seconds instead of holding the client for 45 s.
 const GATE_ATTEMPTS_DEFAULT: u32 = 32;
-/// One gate sweep walks the whole lane table. The old 12-attempt cap stopped
-/// exactly before the serving lane on a large body; the live Go sweep is
-/// bounded by elapsed time. A 429 session swap retires the pair but keeps the
-/// turn's original deadline, so the whole turn stays one budget.
-const GATE_SWEEP_BUDGET: Duration = Duration::from_secs(25);
-/// Big bodies (>256 KB) take longer to upload, and a stalled lane can eat
-/// the whole attempt cap. 45 s leaves room for a second full attempt on a
-/// fresh lane instead of returning 502 after one 20 s timeout + 10 s tail.
-const GATE_SWEEP_BUDGET_BIG: Duration = Duration::from_secs(90);
+/// One gate sweep walks the whole lane table. The live Go sweep is bounded
+/// by elapsed time; one budget covers every body size, so a large prompt
+/// cannot hold the client for 90 s while a small probe is ready. A 429
+/// session swap retires the pair but keeps the turn's original deadline, so
+/// the whole turn stays one budget.
+const GATE_SWEEP_BUDGET: Duration = Duration::from_secs(30);
+/// How long a turn waits for the main pool to produce a serving lane. When
+/// every proven lane is busy or in recovery, the request waits here instead
+/// of failing immediately; recovery probes return lanes within this window.
+const GATE_ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 /// Concurrent client turns allowed on one lane. A lane carries many fresh
 /// sessions, but one egress should not absorb the whole fleet's traffic.
 /// When the proven serving set is thin, allow more overlap per lane instead
@@ -102,14 +254,86 @@ fn gate_lane_max_inflight(serving: usize) -> usize {
     }
 }
 
+/// Precedence of sweep verdicts. A later lane must not downgrade a real gate
+/// verdict: one 400 "Model is unavailable" after a 429 previously turned the
+/// whole turn into 400 and disabled the exhausted-fleet rotation.
+fn gateway_error_rank(err: &GatewayError) -> u8 {
+    if let GatewayError::Upstream { message, .. } = err {
+        let lower = message.to_ascii_lowercase();
+        if lower.starts_with("no serving lane")
+            || lower.contains("no usable egress")
+            || lower.contains("no ready egress")
+            || lower.contains("pool exhausted")
+            || lower.contains("pool acquire failed")
+        {
+            return 0;
+        }
+        if message.starts_with("circuit open for provider")
+            || lower.contains("model is unavailable")
+            || lower.contains("sweep timed out")
+        {
+            return 2;
+        }
+    }
+    match err {
+        GatewayError::Upstream {
+            status,
+            message,
+            retry_after,
+            ..
+        } => {
+            let lower = message.to_ascii_lowercase();
+            match *status {
+                401 | 403 => 6,
+                400 => 6,
+                429 => {
+                    let retry_after_s = retry_after
+                        .as_deref()
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .filter(|value| *value > 0);
+                    let day_scale = retry_after_s
+                        .is_some_and(|seconds| seconds >= rr_gate::QUOTA_WALL_MIN_RA)
+                        || lower.contains("daily")
+                        || lower.contains("per day")
+                        || lower.contains("quota");
+                    if day_scale {
+                        5
+                    } else if retry_after_s
+                        .is_some_and(|seconds| seconds <= rr_gate::SHORT_WINDOW_MAX_RA)
+                    {
+                        4
+                    } else {
+                        3
+                    }
+                }
+                408 | 500..=599 => 2,
+                _ => 2,
+            }
+        }
+        GatewayError::Transport(_) | GatewayError::Redirect(_) => 1,
+        GatewayError::NoCandidates { .. }
+        | GatewayError::ModelLocked { .. }
+        | GatewayError::BadRequest(_)
+        | GatewayError::Unauthorized(_)
+        | GatewayError::Forbidden(_) => 6,
+    }
+}
+
+fn record_gate_error(last_err: &mut Option<GatewayError>, err: GatewayError) {
+    let replace = last_err
+        .as_ref()
+        .map(|current| gateway_error_rank(&err) > gateway_error_rank(current))
+        .unwrap_or(true);
+    if replace {
+        *last_err = Some(err);
+    }
+}
+
 /// Record a transport failure without masking a real gate verdict already
 /// seen in this sweep. A 429 (or a provider 4xx) is the answer the client
 /// must see; one reset/TLS failure on a later lane must not turn it into 502.
 fn record_transport_error(last_err: &mut Option<GatewayError>, err: GatewayError) {
-    if matches!(last_err, Some(GatewayError::Upstream { .. })) {
-        return;
-    }
-    *last_err = Some(err);
+    record_gate_error(last_err, err);
 }
 
 /// How long an admitted lane stays in the serving book without a new 200.
@@ -159,11 +383,18 @@ impl GateBook {
     }
 
     /// A client 200 admits or keeps the lane in the main pool.
+    ///
+    /// It must NOT clear `recovering`: a turn that was already in flight when
+    /// another turn refused this lane can still finish 200 after the lane was
+    /// moved to recovery. Re-admitting it there would hand fresh client
+    /// traffic to a burned egress; only a shaped probe 200 does that.
     fn note_ok(&mut self, lane_id: &str, now: i64) {
         let entry = self.entry_mut(lane_id);
+        if entry.recovering {
+            return;
+        }
         entry.ok_at = now;
         entry.streak = 0;
-        entry.recovering = false;
         entry.parked_until = 0;
     }
 
@@ -222,12 +453,27 @@ impl GateBook {
         self.lanes.values().filter(|entry| entry.recovering).count()
     }
 
-    fn fresh_serving_count(&self, _now: i64, _window_ms: i64) -> usize {
-        self.serving_count()
+    fn fresh_serving_count(&self, now: i64, window_ms: i64) -> usize {
+        self.lanes
+            .values()
+            .filter(|entry| {
+                entry.ok_at > 0
+                    && !entry.recovering
+                    && now.saturating_sub(entry.ok_at) <= window_ms
+            })
+            .count()
     }
 
-    fn fresh_serving_keys(&self, _now: i64, _window_ms: i64) -> HashSet<String> {
-        self.serving_keys()
+    fn fresh_serving_keys(&self, now: i64, window_ms: i64) -> HashSet<String> {
+        self.lanes
+            .iter()
+            .filter(|(_, entry)| {
+                entry.ok_at > 0
+                    && !entry.recovering
+                    && now.saturating_sub(entry.ok_at) <= window_ms
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn serving_keys(&self) -> HashSet<String> {
@@ -271,28 +517,467 @@ fn write_gate_book(path: &std::path::Path, snapshot: &HashMap<String, i64>) {
     }
 }
 
-/// Default cap on concurrent probe/redraw jobs in the recovery pool.
-/// `RR_GATE_RECOVERY_CONCURRENCY` overrides it (1..=64). With few main lanes
-/// recovery must work faster to restore capacity; with a healthy main pool it
-/// stays gentle so the fleet is not hammered by handshakes.
-const GATE_RECOVERY_MAX: usize = 4;
+/// Everything one recovery action needs. Cloning this context lets a probe
+/// and a redraw run independently: a busy lane never holds a probe worker.
+#[derive(Clone)]
+struct RecoveryTask {
+    pool: Arc<PoolClient>,
+    client: Arc<rr_gate::GateClient>,
+    host: String,
+    port: u16,
+    path: String,
+    model: String,
+    provider: String,
+    tracker: Arc<LaneTracker>,
+    gate_book: Arc<Mutex<GateBook>>,
+    lane_id: String,
+    proxy: String,
+    public_ip: String,
+    /// Probe failures for this lane, used only for background retry spacing.
+    failures: u32,
+}
 
-fn gate_recovery_max(serving: usize) -> usize {
-    if let Some(value) = std::env::var("RR_GATE_RECOVERY_CONCURRENCY")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Admitted,
+    /// Re-probe the same lane after backoff; no redraw and no new identity.
+    Backoff,
+    /// The probe window proved this UA generation walled. Re-probe the same
+    /// lane with the next generation instead of redrawing every lane.
+    RotateUa,
+    /// The lane's egress/session identity is spent: redraw it.
+    Redraw,
+}
+
+/// Two queues, two independent workers:
+/// * probes: [`gate_probe_max`] concurrent shaped probes, rising as the
+///   proven main pool shrinks;
+/// * redraws: [`gate_redraw_max`] concurrent redraws, never blocking a probe
+///   worker while a lane still has a live client stream.
+///
+/// A probe 429 hands the lane to the redraw queue and frees its probe slot
+/// immediately. The redraw worker skips busy lanes and keeps servicing other
+/// lanes, so one slow stream cannot stall the recovery pool.
+struct RecoveryScheduler {
+    gate_book: Arc<Mutex<GateBook>>,
+    bypass: Arc<BypassStore>,
+    gate_ua: Arc<GateUaBook>,
+    probe_queue: AsyncMutex<VecDeque<RecoveryTask>>,
+    redraw_queue: AsyncMutex<VecDeque<RecoveryTask>>,
+    /// One recovery job per lane. Sweeps and the replenisher can race to
+    /// enqueue the same lane; a duplicate would spend two probes and two
+    /// redraws on one identity.
+    pending: Mutex<HashSet<String>>,
+    active_probes: AtomicUsize,
+    active_redraws: AtomicUsize,
+    probe_wake: tokio::sync::Notify,
+    redraw_wake: tokio::sync::Notify,
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryScheduler {
+    fn new(
+        gate_book: Arc<Mutex<GateBook>>,
+        bypass: Arc<BypassStore>,
+        gate_ua: Arc<GateUaBook>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            gate_book,
+            bypass,
+            gate_ua,
+            probe_queue: AsyncMutex::new(VecDeque::new()),
+            redraw_queue: AsyncMutex::new(VecDeque::new()),
+            pending: Mutex::new(HashSet::new()),
+            active_probes: AtomicUsize::new(0),
+            active_redraws: AtomicUsize::new(0),
+            probe_wake: tokio::sync::Notify::new(),
+            redraw_wake: tokio::sync::Notify::new(),
+            started: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn clear_pending(&self, lane_id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(lane_id);
+    }
+
+    fn claim_pending(&self, lane_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(lane_id.to_string())
+    }
+
+    fn move_pending(&self, old_id: &str, new_id: &str) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.remove(old_id);
+        pending.insert(new_id.to_string());
+    }
+
+    fn ensure_workers(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.started.store(false, Ordering::SeqCst);
+            return;
+        }
+        let probe_worker = self.clone();
+        tokio::spawn(async move { probe_worker.probe_loop().await });
+        let redraw_worker = self.clone();
+        tokio::spawn(async move { redraw_worker.redraw_loop().await });
+    }
+
+    /// Queue a probe only when this lane has no recovery job in flight.
+    async fn enqueue_probe(self: &Arc<Self>, task: RecoveryTask) {
+        if !self.claim_pending(&task.lane_id) {
+            return;
+        }
+        self.push_probe(task).await;
+    }
+
+    /// Internal requeue for a lane that already owns the pending slot.
+    async fn push_probe(self: &Arc<Self>, task: RecoveryTask) {
+        self.probe_queue.lock().await.push_back(task);
+        self.probe_wake.notify_one();
+        self.ensure_workers();
+    }
+
+    async fn enqueue_redraw(self: &Arc<Self>, task: RecoveryTask) {
+        self.redraw_queue.lock().await.push_back(task);
+        self.redraw_wake.notify_one();
+        self.ensure_workers();
+    }
+
+    /// Active plus queued probes. The replenisher uses this instead of the
+    /// recovering-lane count, so lanes waiting for a redraw do not starve
+    /// probes on other lanes.
+    async fn probe_load(&self) -> usize {
+        self.active_probes.load(Ordering::SeqCst) + self.probe_queue.lock().await.len()
+    }
+
+    async fn probe_loop(self: Arc<Self>) {
+        loop {
+            let max_probes = gate_probe_max(
+                self.gate_book
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .serving_count(),
+            );
+            if self.active_probes.load(Ordering::SeqCst) >= max_probes {
+                self.probe_wake.notified().await;
+                continue;
+            }
+            let next = self.probe_queue.lock().await.pop_front();
+            let Some(task) = next else {
+                self.probe_wake.notified().await;
+                continue;
+            };
+            self.active_probes.fetch_add(1, Ordering::SeqCst);
+            let worker = self.clone();
+            tokio::spawn(async move {
+                let outcome = worker.run_probe(&task).await;
+                worker.active_probes.fetch_sub(1, Ordering::SeqCst);
+                worker.probe_wake.notify_one();
+                match outcome {
+                    ProbeOutcome::Admitted => worker.clear_pending(&task.lane_id),
+                    ProbeOutcome::Redraw => worker.enqueue_redraw(task).await,
+                    ProbeOutcome::Backoff => worker.retry_probe_after_failure(task, false),
+                    ProbeOutcome::RotateUa => worker.retry_probe_after_failure(task, true),
+                }
+            });
+        }
+    }
+
+    async fn run_probe(&self, task: &RecoveryTask) -> ProbeOutcome {
+        let body = Bytes::from(rr_gate::gate_probe_body(&task.model));
+        let (wire_body, encoding) = rr_gate::encode_gate_body(&body);
+        let user_agent = self.gate_ua.current(&self.bypass, &task.provider);
+        let headers = gate_headers(
+            &task.host,
+            &gate_seed(&Some(task.proxy.clone()), 0),
+            wire_body.len(),
+            &user_agent,
+            None,
+            encoding,
+        );
+        let request = rr_gate::GateRequest::new(
+            Some(task.proxy.clone()),
+            &task.host,
+            task.port,
+            "POST",
+            &task.path,
+            headers,
+            wire_body,
+            true,
+        );
+        match task.client.execute(request).await {
+            Ok(response) if response.status == 200 => {
+                let _ = self.gate_ua.observe_probe(
+                    &self.bypass,
+                    &task.provider,
+                    &user_agent,
+                    UaProbeOutcome::Ok,
+                    unix_ms(),
+                );
+                if let Err(e) = task.pool.mark_gate_ok(&task.lane_id, &task.public_ip).await {
+                    tracing::warn!(lane = %task.lane_id, error = %e, "recovery: mark gate_ok failed");
+                }
+                task.gate_book
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .note_probe_ok(&task.lane_id, unix_ms());
+                tracing::info!(lane = %task.lane_id, "recovery: lane admitted to main on probe 200");
+                ProbeOutcome::Admitted
+            }
+            Ok(response) => {
+                let refusal = response.classification.as_ref().map(|c| c.refusal);
+                let rotated = self
+                    .gate_ua
+                    .observe_probe(
+                        &self.bypass,
+                        &task.provider,
+                        &user_agent,
+                        if response.status == 429 {
+                            UaProbeOutcome::RateLimited
+                        } else {
+                            UaProbeOutcome::Other
+                        },
+                        unix_ms(),
+                    )
+                    .is_some();
+                let outcome = if rotated {
+                    ProbeOutcome::RotateUa
+                } else {
+                    match refusal {
+                        Some(rr_gate::Refusal::ShortWindow) => ProbeOutcome::Backoff,
+                        Some(rr_gate::Refusal::FreeUsageLimit)
+                        | Some(rr_gate::Refusal::Group) => ProbeOutcome::Redraw,
+                        // A day-scale 429 is a UA/session-generation verdict:
+                        // rotate on the probe window, never redraw every lane.
+                        Some(rr_gate::Refusal::DayScale) => ProbeOutcome::Backoff,
+                        _ => ProbeOutcome::Backoff,
+                    }
+                };
+                tracing::debug!(
+                    lane = %task.lane_id,
+                    status = response.status,
+                    ?refusal,
+                    ?outcome,
+                    "recovery: probe not 200"
+                );
+                outcome
+            }
+            Err(e) => {
+                let _ = self.gate_ua.observe_probe(
+                    &self.bypass,
+                    &task.provider,
+                    &user_agent,
+                    UaProbeOutcome::Other,
+                    unix_ms(),
+                );
+                tracing::debug!(
+                    lane = %task.lane_id,
+                    error = %e,
+                    "recovery: probe failed; backing off"
+                );
+                ProbeOutcome::Backoff
+            }
+        }
+    }
+
+    async fn redraw_loop(self: Arc<Self>) {
+        loop {
+            let max_redraws = gate_redraw_max(
+                self.gate_book
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .serving_count(),
+            );
+            if self.active_redraws.load(Ordering::SeqCst) >= max_redraws {
+                self.redraw_wake.notified().await;
+                continue;
+            }
+            let next = self.redraw_queue.lock().await.pop_front();
+            let Some(task) = next else {
+                self.redraw_wake.notified().await;
+                continue;
+            };
+            if lane_busy_in(&task.tracker, &task.lane_id) {
+                // The client stream still owns this egress. Put the lane back
+                // and service another redraw; a short pause keeps a queue of
+                // busy lanes from spinning the worker.
+                self.redraw_queue.lock().await.push_back(task);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            self.active_redraws.fetch_add(1, Ordering::SeqCst);
+            let worker = self.clone();
+            tokio::spawn(async move {
+                worker.run_redraw(task).await;
+                worker.active_redraws.fetch_sub(1, Ordering::SeqCst);
+                worker.redraw_wake.notify_one();
+            });
+        }
+    }
+
+    /// Run one redraw and, when it really rotated, probe the new identity.
+    /// A rolled-back redraw is a failure, not success: retrying the same
+    /// burned identity immediately is what kept the recovery queue spinning.
+    async fn run_redraw(self: &Arc<Self>, task: RecoveryTask) {
+        match task.pool.redraw_outcome(Some(&task.lane_id)).await {
+            Ok(outcome) => {
+                if !outcome.rotated
+                    || (!outcome.state.trim().is_empty()
+                        && !outcome.state.eq_ignore_ascii_case("up"))
+                {
+                    tracing::warn!(
+                        lane = %task.lane_id,
+                        state = %outcome.state,
+                        rotated = outcome.rotated,
+                        "recovery: redraw rolled back or lane not up; backing off"
+                    );
+                    self.retry_probe_after_failure(task, false);
+                    return;
+                }
+                let new_id = if outcome.lane_id.trim().is_empty() {
+                    task.lane_id.clone()
+                } else {
+                    outcome.lane_id.clone()
+                };
+                if new_id != task.lane_id {
+                    task.gate_book
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .replace_recovery(&task.lane_id, &new_id);
+                }
+                let proxy = if outcome.proxy_url.trim().is_empty() {
+                    task.proxy.clone()
+                } else {
+                    outcome.proxy_url
+                };
+                let public_ip = if outcome.public_ip.trim().is_empty() {
+                    task.public_ip.clone()
+                } else {
+                    outcome.public_ip
+                };
+                tracing::info!(
+                    lane = %new_id,
+                    state = %outcome.state,
+                    rotated = outcome.rotated,
+                    public_ip = %public_ip,
+                    "recovery: lane redrawn; probing again with fresh ids"
+                );
+                self.move_pending(&task.lane_id, &new_id);
+                self.push_probe(RecoveryTask {
+                    lane_id: new_id,
+                    proxy,
+                    public_ip,
+                    failures: 0,
+                    ..task
+                })
+                .await;
+            }
+            Err(e) => {
+                if is_static_lane_redraw_error(&e) {
+                    tracing::debug!(
+                        lane = %task.lane_id,
+                        "recovery: static lane cannot redraw; retrying probe"
+                    );
+                } else if e.contains("draining after replacement")
+                    || e.contains("is retired")
+                    || e.contains("unknown lane")
+                    || e.contains("slot not found")
+                {
+                    tracing::debug!(
+                        lane = %task.lane_id,
+                        error = %e,
+                        "recovery: lane was replaced/retired"
+                    );
+                } else {
+                    tracing::warn!(
+                        lane = %task.lane_id,
+                        error = %e,
+                        "recovery: redraw failed; retrying probe"
+                    );
+                }
+                self.retry_probe_after_failure(task, false);
+            }
+        }
+    }
+
+    fn retry_probe_after_failure(self: &Arc<Self>, task: RecoveryTask, fresh_ua: bool) {
+        let failures = if fresh_ua {
+            0
+        } else {
+            task.failures.saturating_add(1)
+        };
+        let delay = if fresh_ua {
+            Duration::from_millis(100)
+        } else {
+            recovery_backoff(failures, &task.lane_id)
+        };
+        let retry = RecoveryTask { failures, ..task };
+        let worker = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            worker.push_probe(retry).await;
+        });
+    }
+}
+
+/// Concurrent shaped probes in the recovery pool. Probes are cheap HTTP
+/// requests through an already-started lane, so the budget rises as the
+/// proven main pool shrinks: a small main pool must be refilled quickly, a
+/// healthy one should not be hammered by background probes.
+/// `RR_GATE_PROBE_CONCURRENCY` overrides the table (1..=32).
+fn gate_probe_max(serving: usize) -> usize {
+    if let Some(value) = std::env::var("RR_GATE_PROBE_CONCURRENCY")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
     {
-        return value.clamp(1, 64);
+        return value.clamp(1, 32);
     }
-    // WARP handshakes are expensive and share transport paths; more than a
-    // handful at once caused lane-start timeouts under the daily wall, while
-    // a single worker scans 200 lanes too slowly. Fewer when main is healthy.
     match serving {
-        0..=2 => GATE_RECOVERY_MAX,
-        3..=7 => 3,
-        8..=23 => 2,
-        _ => 1,
+        0..=1 => 16,
+        2..=3 => 12,
+        4..=7 => 10,
+        8..=15 => 6,
+        16..=23 => 5,
+        _ => 4,
     }
+}
+
+/// Concurrent redraws. A redraw is a WARP handshake and must stay bounded
+/// even when the probe budget grows: 429 lanes queue here while probes keep
+/// flowing to other lanes. `RR_GATE_REDRAW_CONCURRENCY` overrides it
+/// (1..=16).
+fn gate_redraw_max(serving: usize) -> usize {
+    if let Some(value) = std::env::var("RR_GATE_REDRAW_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        return value.clamp(1, 16);
+    }
+    match serving {
+        0..=7 => 4,
+        8..=23 => 3,
+        _ => 2,
+    }
+}
+
+/// How many new probes to enqueue. `probe_load` is active plus queued
+/// probes, not the number of recovering lanes: a lane waiting for a redraw
+/// must not consume a probe slot. This is what lets a 429 lane go to redraw
+/// while another free lane is probed immediately.
+fn recovery_probe_budget(goal: usize, serving: usize, probe_load: usize) -> usize {
+    goal.saturating_sub(serving)
+        .min(gate_probe_max(serving).saturating_sub(probe_load))
 }
 
 /// Startup probe provider/model. The recovery scheduler must fill the main
@@ -341,7 +1026,10 @@ const GATE_SERVING_TARGET: usize = 36;
 
 fn replenisher_fill_target(serving: usize) -> usize {
     if serving < 8 {
-        8
+        // A cold book needs a fast ramp: allow a full probe wave instead of
+        // eight serial admissions. Once 8 lanes serve, the steady target is
+        // the warm set below.
+        16
     } else if serving < GATE_SERVING_TARGET {
         GATE_SERVING_TARGET
     } else {
@@ -349,67 +1037,16 @@ fn replenisher_fill_target(serving: usize) -> usize {
     }
 }
 
-fn recovery_interval(fresh_serving: usize, recovering: usize) -> Duration {
-    if let Ok(value) = std::env::var("RR_GATE_RECOVERY_INTERVAL_MS") {
-        if let Ok(ms) = value.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(100, 10_000));
-        }
-    }
-    // A pending recovery backlog means demand for fresh lanes exceeds the
-    // admission rate; keep the pacer brisk (the fixed semaphore still bounds
-    // concurrency). When the fresh book is healthy, slow background churn.
-    if recovering >= 4 {
-        return Duration::from_millis(1_000);
-    }
-    let ms = match fresh_serving {
-        0..=3 => 500,
-        4..=11 => 1_000,
-        12..=23 => 2_000,
-        _ => 3_000,
-    };
-    Duration::from_millis(ms)
-}
-
-/// Serialize redraw starts globally at one per interval. Reserve the next
-/// start timestamp under the lock and sleep outside it so queued jobs do not
-/// block the mutex while waiting, while starts still stay paced.
-async fn pace_recovery(pacer: &Arc<tokio::sync::Mutex<Instant>>, interval: Duration) {
-    let wait = {
-        let mut next = pacer.lock().await;
-        let now = Instant::now();
-        let when = if *next > now { *next } else { now };
-        *next = when + interval;
-        when.saturating_duration_since(now)
-    };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
-    }
-}
-
-/// Acquire one recovery worker from the fixed GATE_RECOVERY_MAX pool.
-async fn acquire_recovery_permit(
-    slots: &Arc<tokio::sync::Semaphore>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    // Await the fixed worker pool instead of polling try_acquire every 40 ms;
-    // redraw starts are paced separately by `pace_recovery`.
-    slots.clone().acquire_owned().await.ok()
-}
-const GATE_BIG_BODY: usize = 256 * 1024;
 /// After the first day-scale refusal, a silent lane gets a 3 s dial budget
 /// for CONNECT/TLS and the response head instead of the client's 8 s / 25 s
 /// bounds, so the walk covers many more lanes before the sweep deadline.
 const GATE_DAY_DIAL_BUDGET: Duration = Duration::from_secs(3);
 const GATE_SESSION_SWAP_BOUND: Duration = Duration::from_secs(50);
 const GATE_ATTEMPT_MIN: Duration = Duration::from_secs(3);
-// One stalled lane must not consume the whole sweep: after 15 s the attempt
-// is aborted and the next lane gets the turn.
-const GATE_ATTEMPT_MAX: Duration = Duration::from_secs(15);
-/// A big upload (> GATE_BIG_BODY, OMP turns are 150-250k prompt tokens) needs
-/// connect + write + response head. 20 s aborted ~1 MB uploads under load and
-/// retried them (measured 19:55Z: 28 s 502 "gate attempt timed out" with
-/// attempts=1 while the model needed 30 s TTFB). Give the upload and header
-/// phase 45 s and the sweep 90 s (two attempts).
-const GATE_BIG_ATTEMPT_MAX: Duration = Duration::from_secs(45);
+// One stalled lane must not consume the whole sweep: after 20 s the attempt
+// is aborted and the next lane gets the turn. The same bound covers a 1 MB
+// upload and a small probe: a big body must not get its own 90 s window.
+const GATE_ATTEMPT_MAX: Duration = Duration::from_secs(20);
 /// A refused lane is held out of the pick set until its recovery probe
 /// answers 200. The value is only a safety net for a lost recovery task and
 /// copies the Go recovery park's 10 min ceiling; the probe clears it long
@@ -1020,11 +1657,10 @@ pub struct Router {
     /// A 429 removes a lane from the serving set and marks it recovering
     /// atomically; only a client 200 or a probe 200 returns it.
     gate_book: Arc<Mutex<GateBook>>,
-    /// Global cap on concurrent redraw+probe recovery jobs. A day-scale
-    /// sweep can refuse many lanes at once; unlimited jobs would flood WARP
-    /// handshakes and starve live streams.
-    gate_recovery_slots: Arc<tokio::sync::Semaphore>,
-    gate_recovery_pacer: Arc<tokio::sync::Mutex<Instant>>,
+    /// Bounded recovery: shaped probes and redraws run on independent
+    /// queues, so a busy lane never blocks a probe worker and a day-scale
+    /// sweep cannot flood WARP with handshakes.
+    recovery_scheduler: Arc<RecoveryScheduler>,
     /// Persisted lane-id -> last 200 (ms) so a restart does not throw away
     /// the serving book and pay a 20-lane cold sweep on the first turn.
     gate_ok_path: Option<std::path::PathBuf>,
@@ -1056,8 +1692,11 @@ pub struct Router {
     /// Monotonic tick for `round-robin` and the weighted/p2c tie-break.
     routing_tick: AtomicU64,
     /// Persisted manual bypass identity (UA / tool-kit rename) shared by the
-    /// live gate path and the panel.
-    pub(crate) bypass: BypassStore,
+    /// live gate path and the panel. Shared with the recovery scheduler so
+    /// probes pick up the same UA generation.
+    pub(crate) bypass: Arc<BypassStore>,
+    /// Per-provider UA generation driven by recovery-probe windows.
+    gate_ua: Arc<GateUaBook>,
     /// One background sweep slot per router.
     pub(crate) bypass_runtime: BypassRuntime,
 }
@@ -1067,9 +1706,7 @@ pub struct Router {
 /// remaining deadline.
 struct GateSweepState {
     deadline: Instant,
-    budget: Duration,
     swaps: u32,
-    shift: bool,
     day_scale: bool,
     last_429: bool,
     race_armed: bool,
@@ -1077,10 +1714,7 @@ struct GateSweepState {
     /// `hedge_width_for`). 1 disables the race.
     hedge_w: usize,
     refused_lanes: HashSet<String>,
-    /// The free gate flips its expected UA generation during the day; a
-    /// day-scale 429 advances the candidate once per sweep so a flip cannot
-    /// pin the router to one refused UA until restart.
-    ua_rotated: bool,
+
 }
 
 /// One round of candidate resolution: the primary model first, then each
@@ -1497,6 +2131,9 @@ fn breaker_worthy(err: Option<&GatewayError>) -> bool {
                     return false;
                 }
             }
+            if *status == 429 && message.to_lowercase().starts_with("no serving lane") {
+                return false;
+            }
             *status == 429 || (500..=599).contains(status)
         }
         Some(GatewayError::Transport(_)) | Some(GatewayError::Redirect(_)) => true,
@@ -1670,7 +2307,7 @@ impl Router {
         // earlier run replace the mock provider table.
         let overlay_path = (!cfg.mock && !cfg.data_root.trim().is_empty())
             .then(|| std::path::Path::new(cfg.data_root.trim()).join("providers.yaml"));
-        let bypass = BypassStore::new(cfg.data_root.trim());
+        let bypass = Arc::new(BypassStore::new(cfg.data_root.trim()));
         let gate_ok_path = (!cfg.mock && !cfg.data_root.trim().is_empty())
             .then(|| std::path::Path::new(cfg.data_root.trim()).join("gate_ok.json"));
         let gate_lane_ok_loaded: HashMap<String, i64> = gate_ok_path
@@ -1701,6 +2338,10 @@ impl Router {
             }
         }
         let initial_probe_target = default_gate_probe_target(&providers);
+        let gate_book = Arc::new(Mutex::new(GateBook::from_serving(gate_lane_ok_loaded)));
+        let gate_ua = GateUaBook::new();
+        let recovery_scheduler =
+            RecoveryScheduler::new(gate_book.clone(), bypass.clone(), gate_ua.clone());
         Self {
             cfg,
             providers: RwLock::new(providers),
@@ -1712,9 +2353,8 @@ impl Router {
             runtimes: Mutex::new(HashMap::new()),
             pool: None,
             gate_clients: Mutex::new(HashMap::new()),
-            gate_book: Arc::new(Mutex::new(GateBook::from_serving(gate_lane_ok_loaded))),
-            gate_recovery_slots: Arc::new(tokio::sync::Semaphore::new(gate_recovery_max(0))),
-            gate_recovery_pacer: Arc::new(tokio::sync::Mutex::new(Instant::now())),
+            gate_book,
+            recovery_scheduler,
             gate_ok_path,
             gate_ok_flush_ms: AtomicI64::new(0),
             gate_probe_target: Mutex::new(initial_probe_target),
@@ -1726,6 +2366,7 @@ impl Router {
             breaker_policy,
             routing_tick: AtomicU64::new(1),
             bypass,
+            gate_ua,
             bypass_runtime: BypassRuntime::default(),
         }
     }
@@ -1825,6 +2466,7 @@ impl Router {
         {
             let lower = message.to_lowercase();
             if message.starts_with("circuit open for provider")
+                || lower.contains("no serving lane")
                 || lower.contains("no usable egress")
                 || lower.contains("pool acquire failed")
                 || lower.contains("no ready egress")
@@ -1915,11 +2557,10 @@ impl Router {
     ) -> Result<PoolLane, String> {
         // Client turns lease ONLY from the main (proven) pool. A cold or
         // recovering lane never receives a client body; it must first answer
-        // a shaped probe 200 and enter main. Wait briefly for such a lane
-        // when main is busy/empty instead of substituting an unproven one.
-        let wait_until = deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(8))
-            .min(Instant::now() + Duration::from_secs(8));
+        // a shaped probe 200 and enter main. When main is busy/empty, hold
+        // the turn until the sweep deadline (30 s) so the first recovered
+        // lane serves it instead of returning an immediate 503.
+        let wait_until = deadline.unwrap_or_else(|| Instant::now() + GATE_ACQUIRE_WAIT);
         loop {
             let now = unix_ms();
             let (excluded, serving) = {
@@ -1948,7 +2589,9 @@ impl Router {
                 .await
             {
                 Ok(lane) => {
-                    if !candidates.contains(&lane.id) {
+                    if !candidates.contains(&lane.id)
+                        || self.gate_lane_excluded(&lane.id, refused)
+                    {
                         let _ = pool.release(&lane.lease_id).await;
                     } else {
                         let active = self
@@ -2023,71 +2666,23 @@ impl Router {
                 return;
             }
         };
-        self.spawn_recovery_job(
-            pool,
-            client,
-            host,
-            port,
-            path,
-            lane.id.clone(),
-            lane.proxy_url.clone(),
-            lane.public_ip.clone(),
-            model.to_string(),
-            gate_ua_current(&self.bypass),
-        );
-    }
-
-    /// Spawn one recovery job for a lane already marked recovering. The job
-    /// does probe -> 200 admits -> otherwise redraw immediately -> probe again.
-    /// It never sleeps between refusals, never parks the lane, and every
-    /// request mints fresh session/message ids. On exit both the initial and
-    /// the final lane id leave the recovering set so the scheduler can pick
-    /// the lane again on its next tick.
-    fn spawn_recovery_job(
-        &self,
-        pool: Arc<PoolClient>,
-        client: Arc<rr_gate::GateClient>,
-        host: String,
-        port: u16,
-        path: String,
-        lane_id: String,
-        proxy: String,
-        public_ip: String,
-        model: String,
-        user_agent: String,
-    ) {
-        let gate_book = self.gate_book.clone();
-        let tracker = self.lane_activity.clone();
-        let job = RecoveryJob {
-            pool,
-            client,
-            host,
-            port,
-            path,
-            lane_id: lane_id.clone(),
-            proxy,
-            public_ip,
-            model,
-            user_agent,
-            tracker,
-            gate_book: gate_book.clone(),
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let initial = lane_id;
-                let final_id = job.run().await;
-                let mut book = gate_book
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                book.leave_recovery(&initial);
-                book.leave_recovery(&final_id);
-            });
-        } else {
-            self.gate_book
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .leave_recovery(&lane_id);
-        }
+        self.recovery_scheduler
+            .enqueue_probe(RecoveryTask {
+                pool,
+                client,
+                host,
+                port,
+                path,
+                lane_id: lane.id.clone(),
+                proxy: lane.proxy_url.clone(),
+                public_ip: lane.public_ip.clone(),
+                model: model.to_string(),
+                provider: provider.name.clone(),
+                tracker: self.lane_activity.clone(),
+                gate_book: self.gate_book.clone(),
+                failures: 0,
+            })
+            .await;
     }
 
     /// Fleet rotation after a sweep in which every walked lane refused a
@@ -2370,13 +2965,12 @@ impl Router {
     }
 
     /// Recovery scheduler. Every pool lane that is not in the main pool and
-    /// not already being probed is dispatched to a recovery job, up to the
-    /// adaptive concurrency (3 when main is empty, less when healthy) in
-    /// flight. Jobs have no
-    /// park, no backoff, no gate refusal and no TTL: probe 200 moves the lane
-    /// into main immediately; any refusal triggers an immediate redraw and a
-    /// fresh-id probe. The scheduler keeps refilling freed slots for the whole
-    /// process lifetime, including at startup before the first client turn.
+    /// not already recovering is queued for a shaped probe, up to the adaptive
+    /// concurrency (up to four probes when main is empty, fewer when healthy).
+    /// Probe 200 admits the lane into main; any refusal queues a redraw on a
+    /// separate single worker, so busy streams never occupy probe slots.
+    /// The scheduler keeps refilling freed slots for the whole process
+    /// lifetime, including at startup before the first client turn.
     pub fn spawn_replenisher(self: &Arc<Self>) {
         let Some(pool) = self.pool.clone() else {
             return;
@@ -2402,6 +2996,7 @@ impl Router {
                 let Some((provider_name, model)) = target else {
                     continue;
                 };
+                let probe_provider = provider_name.clone();
                 let provider = match this
                     .providers_snapshot()
                     .into_iter()
@@ -2422,22 +3017,47 @@ impl Router {
                     Ok(snap) => snap,
                     Err(_) => continue,
                 };
-                let (serving, recovering, rec_count) = {
-                    let book = this
+                let now = unix_ms();
+                let live_up: HashSet<String> = snap
+                    .view
+                    .lanes
+                    .iter()
+                    .filter(|lane| matches!(lane.state, rr_common::LaneState::Up))
+                    .map(|lane| lane.id.clone())
+                    .collect();
+                let present: HashSet<String> =
+                    snap.view.lanes.iter().map(|lane| lane.id.clone()).collect();
+                let (serving, recovering) = {
+                    let mut book = this
                         .gate_book
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Reconcile against the pool view: a lane the pool
+                    // replaced, retired or took down must not stay in the
+                    // serving set with an id strict acquire can no longer
+                    // lease. A recovering lane that still exists stays until
+                    // its own task finishes.
+                    book.lanes.retain(|id, entry| {
+                        if entry.recovering {
+                            present.contains(id)
+                        } else {
+                            live_up.contains(id)
+                        }
+                    });
                     (
                         book.serving_keys(),
-                        book.snapshot_excluded(unix_ms()),
-                        book.recovering_count(),
+                        book.snapshot_excluded(now),
                     )
                 };
-                let max_jobs = gate_recovery_max(serving.len());
-                if rec_count >= max_jobs {
+                let goal = replenisher_fill_target(serving.len());
+                if goal == 0 || serving.len() >= goal {
                     continue;
                 }
-                let mut budget = max_jobs - rec_count;
+                let probe_load = this.recovery_scheduler.probe_load().await;
+                let mut budget = recovery_probe_budget(goal, serving.len(), probe_load);
+                if budget == 0 {
+                    continue;
+                }
                 let mut seen_groups: HashSet<String> = HashSet::new();
                 let lanes = &snap.view.lanes;
                 let lane_count = lanes.len();
@@ -2486,18 +3106,23 @@ impl Router {
                     }
                     cursor = (idx + 1) % lane_count;
                     budget -= 1;
-                    this.spawn_recovery_job(
-                        pool.clone(),
-                        client.clone(),
-                        host.clone(),
-                        port,
-                        path.clone(),
-                        lane.id.clone(),
-                        lane.proxy.clone(),
-                        lane.public_ip.clone(),
-                        model.clone(),
-                        gate_ua_current(&this.bypass),
-                    );
+                    this.recovery_scheduler
+                        .enqueue_probe(RecoveryTask {
+                            pool: pool.clone(),
+                            client: client.clone(),
+                            host: host.clone(),
+                            port,
+                            path: path.clone(),
+                            lane_id: lane.id.clone(),
+                            proxy: lane.proxy.clone(),
+                            public_ip: lane.public_ip.clone(),
+                            model: model.clone(),
+                            provider: probe_provider.clone(),
+                            tracker: this.lane_activity.clone(),
+                            gate_book: this.gate_book.clone(),
+                            failures: 0,
+                        })
+                        .await;
                 }
             }
         });
@@ -2911,9 +3536,12 @@ impl Router {
             let plan_requested = plan.requested.clone();
             let plan_depth = plan.depth;
             if plan.depth > 0 && self.lockout_denied(&plan_model) {
-                last_err = Some(GatewayError::ModelLocked {
-                    model: plan_model.clone(),
-                });
+                record_gate_error(
+                    &mut last_err,
+                    GatewayError::ModelLocked {
+                        model: plan_model.clone(),
+                    },
+                );
                 continue;
             }
             for provider in plan.candidates {
@@ -2932,13 +3560,16 @@ impl Router {
                         until_ms,
                         "provider circuit open: skipping candidate"
                     );
-                    last_err = Some(GatewayError::Upstream {
-                        status: 503,
-                        message: format!("circuit open for provider {}", provider.name),
-                        retry_after: Some(retry_after),
-                        attempts,
-                        retry_ms: started.elapsed().as_millis() as u64,
-                    });
+                    record_gate_error(
+                        &mut last_err,
+                        GatewayError::Upstream {
+                            status: 503,
+                            message: format!("circuit open for provider {}", provider.name),
+                            retry_after: Some(retry_after),
+                            attempts,
+                            retry_ms: started.elapsed().as_millis() as u64,
+                        },
+                    );
                     continue;
                 }
                 let mut upstream_body = Bytes::from(set_model(&body, &plan_model));
@@ -2964,22 +3595,14 @@ impl Router {
                 // One real upload per attempt by default, for every body
                 // size. A second racer is opt-in only via the hedge env.
                 let mut gate_state = if provider.uses_gate() {
-                    let budget = if body.len() > GATE_BIG_BODY {
-                        GATE_SWEEP_BUDGET_BIG
-                    } else {
-                        GATE_SWEEP_BUDGET
-                    };
                     Some(GateSweepState {
-                        deadline: Instant::now() + budget,
-                        budget,
+                        deadline: Instant::now() + GATE_SWEEP_BUDGET,
                         swaps: 0,
-                        shift: false,
                         day_scale: false,
                         last_429: false,
                         race_armed: hedge_force(),
                         hedge_w: hedge_width_for(),
                         refused_lanes: avoided_lanes.clone(),
-                        ua_rotated: false,
                     })
                 } else {
                     None
@@ -3004,15 +3627,10 @@ impl Router {
                     attempts += 1;
                     let attempt_started = Instant::now();
                     // The per-attempt timeout wraps connect + write + response
-                    // head. A ~1 MB upload can need more than 15 s on a slow
-                    // lane, so big bodies may use the remaining sweep budget
-                    // (still capped by GATE_BIG_ATTEMPT_MAX and the sweep
-                    // deadline); small bodies keep the 15 s stall bound.
-                    let attempt_cap = if body.len() > GATE_BIG_BODY {
-                        GATE_BIG_ATTEMPT_MAX
-                    } else {
-                        GATE_ATTEMPT_MAX
-                    };
+                    // head. One cap covers every body size: a big upload must
+                    // not hold the turn for 45-90 s while other lanes are
+                    // ready.
+                    let attempt_cap = GATE_ATTEMPT_MAX;
                     let deadline = attempt_started
                         + match gate_state.as_ref() {
                             Some(state) => state
@@ -3064,10 +3682,13 @@ impl Router {
                                 upstream_body = Bytes::from(rr_responses::json_bytes(&value))
                             }
                             Err(e) => {
-                                last_err = Some(GatewayError::Transport(format!(
-                                    "chat->responses conversion failed for {}: {e}",
-                                    provider.name
-                                )));
+                                record_gate_error(
+                                    &mut last_err,
+                                    GatewayError::Transport(format!(
+                                        "chat->responses conversion failed for {}: {e}",
+                                        provider.name
+                                    )),
+                                );
                                 break;
                             }
                         }
@@ -3084,18 +3705,24 @@ impl Router {
                         let uri: Uri = match url.parse() {
                             Ok(uri) => uri,
                             Err(e) => {
-                                last_err = Some(GatewayError::Transport(format!(
-                                    "invalid upstream url {url}: {e}"
-                                )));
+                                record_gate_error(
+                                    &mut last_err,
+                                    GatewayError::Transport(format!(
+                                        "invalid upstream url {url}: {e}"
+                                    )),
+                                );
                                 break;
                             }
                         };
                         let host = match uri.host() {
                             Some(host) => host.to_string(),
                             None => {
-                                last_err = Some(GatewayError::Transport(format!(
-                                    "upstream url {url} has no host"
-                                )));
+                                record_gate_error(
+                                    &mut last_err,
+                                    GatewayError::Transport(format!(
+                                        "upstream url {url} has no host"
+                                    )),
+                                );
                                 break;
                             }
                         };
@@ -3125,7 +3752,7 @@ impl Router {
                         let client = match self.gate_client(&provider) {
                             Ok(client) => client,
                             Err(e) => {
-                                last_err = Some(GatewayError::Transport(e));
+                                record_gate_error(&mut last_err, GatewayError::Transport(e));
                                 break;
                             }
                         };
@@ -3175,8 +3802,9 @@ impl Router {
                                         // Return it as 429: OMP retries a rate_limit_error
                                         // on its own schedule, while a 503 can stop a
                                         // session after one attempt.
-                                        if last_err.is_none() {
-                                            last_err = Some(GatewayError::Upstream {
+                                        record_gate_error(
+                                            &mut last_err,
+                                            GatewayError::Upstream {
                                                 status: 429,
                                                 message: if e.starts_with("no serving lane") {
                                                     e
@@ -3186,8 +3814,8 @@ impl Router {
                                                 retry_after: Some("1".into()),
                                                 attempts,
                                                 retry_ms: started.elapsed().as_millis() as u64,
-                                            });
-                                        }
+                                            },
+                                        );
                                         break;
                                     }
                                 }
@@ -3213,21 +3841,18 @@ impl Router {
                         let mut upstream_body = Bytes::from(
                             crate::tools::normalize_gate_output_cap(&upstream_body, 32_000),
                         );
-                        // After the first refusal of a sweep the live
-                        // transport shifts ordinary spaces inside JSON
-                        // strings to U+00A0; later lanes see the same body
-                        // shape the gate admits from the official CLI.
-                        if gate_state.as_ref().is_some_and(|state| state.shift) {
-                            if let Some(shifted) = shift_json_spaces(&upstream_body) {
-                                upstream_body = Bytes::from(shifted);
-                            }
-                        }
                         let gate_body = if responses_lane {
                             upstream_body
                         } else {
                             canonical_gate_body(&upstream_body, true)
                         };
-                        let gate_ua = gate_ua_current(&self.bypass);
+                        // The official 2.6.6 CLI gzips every JSON POST to the
+                        // opencode provider on an opencode.ai host. Send the
+                        // same wire shape: compressed body, Content-Encoding:
+                        // gzip, and the compressed Content-Length.
+                        let (wire_body, content_encoding) =
+                            rr_gate::encode_gate_body(&gate_body);
+                        let gate_ua = self.gate_ua.current(&self.bypass, &provider.name);
                         // Fresh session and request id for every attempt: the
                         // gate charges the pair (session, egress); a pinned id
                         // turns the next request on the lane into a day-scale
@@ -3235,9 +3860,10 @@ impl Router {
                         let primary_headers = gate_headers(
                             &host,
                             &gate_seed(&proxy, attempt),
-                            gate_body.len(),
+                            wire_body.len(),
                             &gate_ua,
                             None,
+                            content_encoding,
                         );
                         let shape_ok = rr_gate::gated_shape_complete(&gate_body, true);
                         let mut record_headers = primary_headers.clone();
@@ -3248,7 +3874,7 @@ impl Router {
                             "POST",
                             path.clone(),
                             primary_headers,
-                            gate_body.clone(),
+                            wire_body.clone(),
                             shape_ok,
                         );
                         // The hedge: once a refusal armed the race (or a big
@@ -3333,9 +3959,10 @@ impl Router {
                                             &Some(proxy2.clone()),
                                             attempt + 0x4000 * (extra.len() as u32 + 1),
                                         ),
-                                        gate_body.len(),
+                                        wire_body.len(),
                                         &gate_ua,
                                         None,
+                                        content_encoding,
                                     );
                                     let request2 = rr_gate::GateRequest::new(
                                         Some(proxy2.clone()),
@@ -3344,7 +3971,7 @@ impl Router {
                                         "POST",
                                         path.clone(),
                                         headers2.clone(),
-                                        gate_body.clone(),
+                                        wire_body.clone(),
                                         shape_ok,
                                     );
                                     let guard2 = self.lane_use(&lane2.id);
@@ -3848,13 +4475,16 @@ impl Router {
                                 );
                                 let terminal_gate = status == 403
                                     && message.to_lowercase().contains("account gate:");
-                                last_err = Some(GatewayError::Upstream {
-                                    status,
-                                    message,
-                                    retry_after,
-                                    attempts,
-                                    retry_ms: started.elapsed().as_millis() as u64,
-                                });
+                                record_gate_error(
+                                    &mut last_err,
+                                    GatewayError::Upstream {
+                                        status,
+                                        message,
+                                        retry_after,
+                                        attempts,
+                                        retry_ms: started.elapsed().as_millis() as u64,
+                                    },
+                                );
                                 // A shape refusal is a verdict on the request,
                                 // not on the egress: never mark or redraw the
                                 // lane, and do not replay the same body.
@@ -3878,25 +4508,7 @@ impl Router {
                                 if status == 429 {
                                     let day_scale =
                                         matches!(refusal, Some(rr_gate::Refusal::DayScale));
-                                    let rotate_ua = day_scale
-                                        && gate_state.as_mut().is_some_and(|state| {
-                                            if state.ua_rotated {
-                                                false
-                                            } else {
-                                                state.ua_rotated = true;
-                                                true
-                                            }
-                                        });
-                                    if rotate_ua {
-                                        advance_gate_ua();
-                                        tracing::info!(
-                                            ua = %gate_ua_current(&self.bypass),
-                                            attempt,
-                                            "gate day-scale 429: advancing UA generation"
-                                        );
-                                    }
                                     if let Some(state) = gate_state.as_mut() {
-                                        state.shift = true;
                                         state.last_429 = true;
                                         if day_scale {
                                             state.day_scale = true;
@@ -4020,15 +4632,16 @@ impl Router {
                                     // The sweep budget ran out. Keep the last
                                     // gate verdict (429/400) if there was one
                                     // instead of masking it with a 502/504.
-                                    if last_err.is_none() {
-                                        last_err = Some(GatewayError::Upstream {
+                                    record_gate_error(
+                                        &mut last_err,
+                                        GatewayError::Upstream {
                                             status: 504,
                                             message: "gate sweep timed out before an answer".into(),
                                             retry_after: None,
                                             attempts,
                                             retry_ms: started.elapsed().as_millis() as u64,
-                                        });
-                                    }
+                                        },
+                                    );
                                     break;
                                 }
                                 record_transport_error(
@@ -4601,10 +5214,16 @@ impl Drop for LeaseGuard {
 /// full tool list, so its body is preserved; a minimal client (curl, a smoke
 /// request) gets the same gate probe tools rather than a 400/429.
 fn canonical_gate_body(body: &[u8], stream: bool) -> Bytes {
-    // The gate refuses the title-generator prompt: with tools as a system
-    // message it answers HTTP 400, and anywhere in the body it answers 429 on
-    // every lane (measured). Drop that prompt only; the title turn still
-    // carries its user messages and gets the canonical env head below.
+    // The 2.6.6 title turn is a tool-less body with the official title
+    // prompt. The gate admits it as-is; injecting an env head or probe tools
+    // changes a shape the official CLI never sends.
+    if rr_gate::is_title_turn(body) {
+        return Bytes::copy_from_slice(body);
+    }
+    // The gate refuses the legacy title-generator prompt: with tools as a
+    // system message it answers HTTP 400, and anywhere in the body it answers
+    // 429 on every lane (measured). Drop that prompt only; the title turn
+    // still carries its user messages and gets the canonical env head below.
     let body = drop_title_system_prompt(body);
     let canon_head = rr_gate::canon_env_block_now();
     let shaped = rr_gate::canonicalize_body(&body, &canon_head);
@@ -4676,9 +5295,7 @@ fn drop_title_system_prompt(body: &[u8]) -> Vec<u8> {
                 && message
                     .get("content")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|text| {
-                        text.trim_start().starts_with(rr_gate::TITLE_SYSTEM_PREFIX)
-                    });
+                    .is_some_and(rr_gate::is_title_prompt);
             if is_title && !dropped {
                 dropped = true;
                 return false;
@@ -5300,6 +5917,7 @@ fn gate_headers(
     body_len: usize,
     user_agent: &str,
     session: Option<&str>,
+    content_encoding: Option<&str>,
 ) -> rr_net::Headers {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5309,7 +5927,14 @@ fn gate_headers(
         .map(str::to_owned)
         .unwrap_or_else(|| rr_gate::mint_session(seed, unix_ms));
     let request = rr_gate::mint_cli_id("msg_", seed, unix_ms);
-    rr_gate::opencode_cli_headers(host, user_agent, Some(&request), Some(&session), body_len)
+    rr_gate::opencode_cli_headers(
+        host,
+        user_agent,
+        Some(&request),
+        Some(&session),
+        body_len,
+        content_encoding,
+    )
 }
 
 fn gate_seed(proxy: &Option<String>, attempt: u32) -> String {
@@ -5538,171 +6163,6 @@ fn gate_attempt_timeouts(
     }
 }
 
-/// One recovery pass for a non-main lane. Probe with a fresh session; on
-/// 200 the lane enters the main pool. On any other verdict redraw the lane
-/// immediately, then probe once more with another fresh session. There is no
-/// park, no gate refusal, no backoff and no attempt cap: if the second probe
-/// is still not 200 the scheduler re-picks the lane on its next tick.
-struct RecoveryJob {
-    pool: Arc<PoolClient>,
-    client: Arc<rr_gate::GateClient>,
-    host: String,
-    port: u16,
-    path: String,
-    lane_id: String,
-    proxy: String,
-    public_ip: String,
-    model: String,
-    user_agent: String,
-    tracker: Arc<LaneTracker>,
-    gate_book: Arc<Mutex<GateBook>>,
-}
-
-impl RecoveryJob {
-    /// Shaped gate probe with a brand-new session and request id. The seed
-    /// contains a process-wide sequence number, so every call on every lane
-    /// mints a different `ses_*` and `msg_*`.
-    async fn probe(&self, proxy: &str) -> Result<u16, String> {
-        let body = Bytes::from(rr_gate::gate_probe_body(&self.model));
-        let headers = gate_headers(
-            &self.host,
-            &gate_seed(&Some(proxy.to_string()), 0),
-            body.len(),
-            &self.user_agent,
-            None,
-        );
-        let request = rr_gate::GateRequest::new(
-            Some(proxy.to_string()),
-            &self.host,
-            self.port,
-            "POST",
-            &self.path,
-            headers,
-            body,
-            true,
-        );
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(response.status)
-    }
-
-    async fn admit(&self, lane_id: &str, public_ip: &str) -> String {
-        if let Err(e) = self.pool.mark_gate_ok(lane_id, public_ip).await {
-            tracing::warn!(lane = %lane_id, error = %e, "recovery: mark gate_ok failed");
-        }
-        self.gate_book
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note_probe_ok(lane_id, unix_ms());
-        tracing::info!(lane = %lane_id, "recovery: lane admitted to main on probe 200");
-        lane_id.to_string()
-    }
-
-    async fn run(self) -> String {
-        let mut lane_id = self.lane_id.clone();
-        let mut proxy = self.proxy.clone();
-        let mut public_ip = self.public_ip.clone();
-
-        match self.probe(&proxy).await {
-            Ok(200) => return self.admit(&lane_id, &public_ip).await,
-            Ok(status) => tracing::debug!(
-                lane = %lane_id,
-                status,
-                "recovery: probe not 200; redrawing immediately"
-            ),
-            Err(e) => tracing::debug!(
-                lane = %lane_id,
-                error = %e,
-                "recovery: probe failed; redrawing immediately"
-            ),
-        }
-
-        // Never redraw a lane while a client stream still holds it; drain
-        // briefly, then rotate at once. This is a drain, not a park.
-        while lane_busy_in(&self.tracker, &lane_id) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        match self.pool.redraw_outcome(Some(&lane_id)).await {
-            Ok(outcome) => {
-                let new_id = if outcome.lane_id.trim().is_empty() {
-                    lane_id.clone()
-                } else {
-                    outcome.lane_id.clone()
-                };
-                if new_id != lane_id {
-                    self.gate_book
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .replace_recovery(&lane_id, &new_id);
-                    lane_id = new_id;
-                }
-                if !outcome.proxy_url.trim().is_empty() {
-                    proxy = outcome.proxy_url;
-                }
-                if !outcome.public_ip.trim().is_empty() {
-                    public_ip = outcome.public_ip;
-                }
-                tracing::info!(
-                    lane = %lane_id,
-                    state = %outcome.state,
-                    rotated = outcome.rotated,
-                    public_ip = %public_ip,
-                    "recovery: lane redrawn; probing again with fresh ids"
-                );
-            }
-            Err(e) => {
-                if is_static_lane_redraw_error(&e) {
-                    tracing::debug!(
-                        lane = %lane_id,
-                        "recovery: static lane cannot redraw; requeueing probe"
-                    );
-                } else if e.contains("draining after replacement")
-                    || e.contains("is retired")
-                    || e.contains("unknown lane")
-                    || e.contains("slot not found")
-                {
-                    tracing::debug!(
-                        lane = %lane_id,
-                        error = %e,
-                        "recovery: lane was replaced/retired"
-                    );
-                } else {
-                    tracing::warn!(
-                        lane = %lane_id,
-                        error = %e,
-                        "recovery: redraw failed; requeueing probe"
-                    );
-                }
-                return lane_id;
-            }
-        }
-
-        match self.probe(&proxy).await {
-            Ok(200) => self.admit(&lane_id, &public_ip).await,
-            Ok(status) => {
-                tracing::debug!(
-                    lane = %lane_id,
-                    status,
-                    "recovery: probe still not 200; requeueing"
-                );
-                lane_id
-            }
-            Err(e) => {
-                tracing::debug!(
-                    lane = %lane_id,
-                    error = %e,
-                    "recovery: second probe failed; requeueing"
-                );
-                lane_id
-            }
-        }
-    }
-}
-
 /// Jittered exponential backoff for background lane recovery. The first
 /// retry waits ~2 s; a repeatedly refused lane backs off to ~30 s so recovery
 /// stops flooding WARP handshakes/CPU while still eventually retrying.
@@ -5723,62 +6183,6 @@ fn recovery_backoff(failures: u32, lane_id: &str) -> Duration {
     Duration::from_millis(base_ms + jitter_ms)
 }
 
-/// Go `shiftJSONSpaces`: after the first 429 in a sweep, ordinary spaces
-/// inside JSON strings become U+00A0. The gate's detector keys on the byte
-/// shape of the official body, and the swap costs nothing.
-fn shift_json_spaces(body: &[u8]) -> Option<Vec<u8>> {
-    if body.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(body.len() + body.len() / 8);
-    let mut in_string = false;
-    let mut changed = false;
-    let mut i = 0;
-    while i < body.len() {
-        let c = body[i];
-        if !in_string {
-            if c == b'"' {
-                in_string = true;
-            }
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == b'\\' {
-            out.push(c);
-            if i + 1 < body.len() {
-                i += 1;
-                out.push(body[i]);
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_string = false;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == b' '
-            && i > 0
-            && i + 1 < body.len()
-            && is_word_byte(body[i - 1])
-            && is_word_byte(body[i + 1])
-        {
-            out.extend_from_slice(&[0xC2, 0xA0]);
-            changed = true;
-            i += 1;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    changed.then_some(out)
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
 
 #[cfg(test)]
 mod tests {
@@ -5836,13 +6240,111 @@ mod tests {
     }
 
     #[test]
-    fn replenisher_fill_target_ramps_8_36_then_stops() {
-        assert_eq!(replenisher_fill_target(0), 8);
-        assert_eq!(replenisher_fill_target(7), 8);
+    fn replenisher_fill_target_ramps_16_36_then_stops() {
+        assert_eq!(replenisher_fill_target(0), 16);
+        assert_eq!(replenisher_fill_target(7), 16);
         assert_eq!(replenisher_fill_target(8), GATE_SERVING_TARGET);
         assert_eq!(replenisher_fill_target(35), GATE_SERVING_TARGET);
         assert_eq!(replenisher_fill_target(36), 0);
         assert_eq!(replenisher_fill_target(60), 0);
+    }
+
+    #[test]
+    fn probe_limit_rises_as_the_main_pool_shrinks() {
+        assert_eq!(gate_probe_max(0), 16);
+        assert_eq!(gate_probe_max(2), 12);
+        assert_eq!(gate_probe_max(7), 10);
+        assert_eq!(gate_probe_max(15), 6);
+        assert_eq!(gate_probe_max(23), 5);
+        assert_eq!(gate_probe_max(36), 4);
+        assert!(gate_probe_max(0) > gate_probe_max(36));
+    }
+
+    #[test]
+    fn redraw_limit_stays_bounded_while_probes_scale() {
+        assert_eq!(gate_redraw_max(0), 4);
+        assert_eq!(gate_redraw_max(8), 3);
+        assert_eq!(gate_redraw_max(36), 2);
+        assert!(gate_probe_max(0) > gate_redraw_max(0));
+    }
+
+    #[test]
+    fn probe_budget_counts_queued_probes_not_recovering_lanes() {
+        // Eight free lanes with no probes in flight: the probe cap is 6 at
+        // this serving level, so six probes start and two lanes wait.
+        assert_eq!(recovery_probe_budget(16, 8, 0), 6);
+        // A lane waiting for a redraw is not a queued probe: the budget is
+        // reduced only by probes that are actually in flight/queued.
+        assert_eq!(recovery_probe_budget(16, 8, 2), 4);
+        // A full probe wave stops until one finishes.
+        assert_eq!(recovery_probe_budget(16, 0, 16), 0);
+        // A healthy book does not probe at all.
+        assert_eq!(recovery_probe_budget(0, 36, 0), 0);
+    }
+
+    #[test]
+    fn ua_probe_window_rotates_only_on_a_full_walled_window() {
+        let mut window = UaProbeWindow::default();
+        for i in 0..3 {
+            window.record(1_000 + i, UaProbeOutcome::RateLimited);
+        }
+        assert!(!window.should_rotate(1_003));
+        window.record(1_004, UaProbeOutcome::RateLimited);
+        assert!(window.should_rotate(1_004));
+
+        // One admitted probe proves the generation still serves.
+        window.record(1_005, UaProbeOutcome::Ok);
+        assert!(!window.should_rotate(1_005));
+
+        // Samples older than the window do not count.
+        let late = 1_005 + GATE_UA_PROBE_WINDOW_MS + 1;
+        let mut expired = UaProbeWindow::default();
+        expired.record(1_000, UaProbeOutcome::RateLimited);
+        expired.record(1_001, UaProbeOutcome::RateLimited);
+        expired.record(1_002, UaProbeOutcome::RateLimited);
+        expired.record(late - GATE_UA_PROBE_WINDOW_MS + 1, UaProbeOutcome::Other);
+        assert!(!expired.should_rotate(late));
+    }
+
+    #[test]
+    fn gate_ua_book_rotates_after_window_and_ignores_late_old_generation() {
+        let bypass = BypassStore::new("");
+        let book = GateUaBook::new();
+        let first = book.current(&bypass, "opencode");
+        let first = first.as_str();
+        for i in 0..3 {
+            assert!(book
+                .observe_probe(
+                    &bypass,
+                    "opencode",
+                    first,
+                    UaProbeOutcome::RateLimited,
+                    10_000 + i,
+                )
+                .is_none());
+        }
+        let next = book
+            .observe_probe(
+                &bypass,
+                "opencode",
+                first,
+                UaProbeOutcome::RateLimited,
+                10_004,
+            )
+            .expect("a full 429-only window must rotate the provider UA");
+        assert_ne!(next, first);
+        assert_eq!(book.current(&bypass, "opencode"), next);
+        // A probe answered by the older generation cannot rotate the new one.
+        assert!(book
+            .observe_probe(
+                &bypass,
+                "opencode",
+                first,
+                UaProbeOutcome::RateLimited,
+                10_005,
+            )
+            .is_none());
+        assert_eq!(book.current(&bypass, "opencode"), next);
     }
     use super::*;
 
@@ -6079,23 +6581,41 @@ mod tests {
 
         let pool = PoolClient::new(format!("http://{pool_addr}"), None);
         let gate_book = Arc::new(Mutex::new(GateBook::default()));
-        let job = RecoveryJob {
-            pool,
-            client: Arc::new(rr_gate::GateClient::new(Arc::new(
-                rr_gate::transport::PlainTcp,
-            ))),
-            host: "127.0.0.1".into(),
-            port: upstream_addr.port(),
-            path: GATE_CHAT_PATH.into(),
-            lane_id: "lane-1".into(),
-            proxy: format!("http://{proxy_addr}"),
-            public_ip: "10.0.0.1".into(),
-            model: "m".into(),
-            user_agent: "opencode/2.5.1/cli".into(),
-            tracker: Arc::new(LaneTracker::default()),
-            gate_book: gate_book.clone(),
-        };
-        let _ = job.run().await;
+        let scheduler = RecoveryScheduler::new(
+            gate_book.clone(),
+            Arc::new(BypassStore::new("")),
+            GateUaBook::new(),
+        );
+        scheduler
+            .enqueue_probe(RecoveryTask {
+                pool,
+                client: Arc::new(rr_gate::GateClient::new(Arc::new(
+                    rr_gate::transport::PlainTcp,
+                ))),
+                host: "127.0.0.1".into(),
+                port: upstream_addr.port(),
+                path: GATE_CHAT_PATH.into(),
+                lane_id: "lane-1".into(),
+                proxy: format!("http://{proxy_addr}"),
+                public_ip: "10.0.0.1".into(),
+                model: "m".into(),
+                provider: "opencode".into(),
+                tracker: Arc::new(LaneTracker::default()),
+                gate_book: gate_book.clone(),
+                failures: 0,
+            })
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !fake
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "mark:gate_ok")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let events = fake.events.lock().unwrap().clone();
         let pos = |name: &str| events.iter().position(|event| event == name);
@@ -6131,29 +6651,10 @@ mod tests {
     }
  
     #[test]
-    fn space_shift_only_rewrites_word_gaps_inside_strings() {
-        let input =
-            br#"{"model":"m","messages":[{"role":"user","content":"two words \"quoted\" a b"}]}"#;
-        let shifted = shift_json_spaces(input).expect("a word gap must change");
-        let text = String::from_utf8(shifted).unwrap();
-        assert!(text.contains("two\u{a0}words"), "{text}");
-        assert!(text.contains("quoted"), "escaped text survives: {text}");
-        assert_eq!(
-            text.matches('\\').count(),
-            2,
-            "both escapes survive: {text}"
-        );
-        // A body without a word gap in a string is left byte-identical.
-        assert!(shift_json_spaces(br#"{"a":"b c"}"#).is_some());
-        assert!(shift_json_spaces(br#"{"a":"  "}"#).is_none());
-        assert!(shift_json_spaces(br#"{"a":1}"#).is_none());
-    }
-
-    #[test]
     fn gate_headers_mints_fresh_session_per_attempt() {
         let ua = "opencode/2.5.1/cli";
-        let a = gate_headers("opencode.ai", "seed-a", 128, ua, None);
-        let b = gate_headers("opencode.ai", "seed-b", 128, ua, None);
+        let a = gate_headers("opencode.ai", "seed-a", 128, ua, None, None);
+        let b = gate_headers("opencode.ai", "seed-b", 128, ua, None, None);
         let ses_a = a.get("x-opencode-session").unwrap();
         let ses_b = b.get("x-opencode-session").unwrap();
         assert!(
@@ -6170,10 +6671,12 @@ mod tests {
         );
         assert_eq!(a.get("x-opencode-session-id"), Some(ses_a));
         assert_eq!(b.get("x-opencode-session-id"), Some(ses_b));
-        let req_a = a.get("x-opencode-request").unwrap();
-        let req_b = b.get("x-opencode-request").unwrap();
-        assert!(req_a.starts_with("msg_") && req_b.starts_with("msg_"));
-        assert_ne!(req_a, req_b, "each attempt has a fresh message id");
+        let trace_a = a.get("traceparent").unwrap();
+        let trace_b = b.get("traceparent").unwrap();
+        assert_ne!(
+            trace_a, trace_b,
+            "each attempt has a fresh trace/span identity"
+        );
         let lane = Some("http://127.0.0.1:9401".to_string());
         assert_ne!(
             gate_seed(&lane, 0),
@@ -6186,6 +6689,7 @@ mod tests {
             128,
             ua,
             Some("ses_fixed_identity_000000000000"),
+            None,
         );
         assert_eq!(
             fixed.get("x-opencode-session"),
@@ -7568,10 +8072,25 @@ mod tests {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
+                    let gzip = req
+                        .headers()
+                        .get("content-encoding")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
                     let body = axum::body::to_bytes(req.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    let text = String::from_utf8_lossy(&body).to_string();
+                    let decoded = if gzip {
+                        use std::io::Read as _;
+                        let mut out = Vec::new();
+                        flate2::read::GzDecoder::new(&body[..])
+                            .read_to_end(&mut out)
+                            .map(|_| out)
+                            .unwrap_or_else(|_| body.to_vec())
+                    } else {
+                        body.to_vec()
+                    };
+                    let text = String::from_utf8_lossy(&decoded).to_string();
                     seen.lock().unwrap().push((lane.clone(), text));
                     if lane == "lane-1" && lane1_hits.fetch_add(1, Ordering::SeqCst) == 0 {
                         return axum::response::Response::builder()

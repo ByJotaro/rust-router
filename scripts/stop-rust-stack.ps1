@@ -1,5 +1,5 @@
 # Stop only the production Rust stack started by start-rust-stack.ps1.
-# Test stands use other data roots/ports and are deliberately left running.
+# Test stands use other data roots/ports (D:\OMP_TMP) and are deliberately left running.
 $ErrorActionPreference = 'Stop'
 $runtimeHome = if ($env:RR_HOME) { $env:RR_HOME } else { 'D:\rust-router' }
 $warpState = Join-Path $runtimeHome 'warp-router\state'
@@ -7,8 +7,10 @@ $aiState = Join-Path $runtimeHome 'ai-router\state'
 
 # A running route429 watcher respawns the stack while a cutover is in flight.
 # Pause it here; start-rust-stack restarts it only after the new stack is up.
+# Match the exact script path so a test stand's watcher is never touched.
+$watcherScript = Join-Path $PSScriptRoot 'route429_watcher.py'
 $watchers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { [string]$_.CommandLine -like '*route429_watcher.py*' }
+    Where-Object { [string]$_.CommandLine -like "*$watcherScript*" }
 foreach ($p in @($watchers)) {
     Write-Host "stopping route429 watcher pid=$($p.ProcessId)"
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -16,10 +18,16 @@ foreach ($p in @($watchers)) {
 
 $targets = Get-CimInstance Win32_Process | Where-Object {
     $cmd = [string]$_.CommandLine
-    ($_.Name -eq 'wrouter.exe' -and $cmd -like "*--data-root*$warpState*") -or
-    ($_.Name -eq 'arouter.exe' -and $cmd -like "*--data-root*$aiState*") -or
-    ($_.Name -eq 'panel.exe' -and $cmd -like '*--pool-api*127.0.0.1:8787*') -or
-    ($_.Name -eq 'wpanel.exe' -and $cmd -like '*--api*127.0.0.1:8787*')
+    if ($_.Name -notin @('wrouter.exe', 'arouter.exe', 'panel.exe', 'wpanel.exe')) { return $false }
+    if ($cmd -like '*OMP_TMP*') { return $false }
+    # Production match by data root, by live ports, or by the dist binaries
+    # (the watcher and the embedded GUI start them without --data-root).
+    ($cmd -like "*${warpState}*") -or
+    ($cmd -like "*${aiState}*") -or
+    ($cmd -like '*127.0.0.1:8787*') -or
+    ($cmd -like '*127.0.0.1:9001*') -or
+    ($cmd -like '*127.0.0.1:9002*') -or
+    ($cmd -like '*rust-router\dist\*')
 }
 $ids = @($targets | ForEach-Object { $_.ProcessId })
 foreach ($p in $targets) {
@@ -39,3 +47,4 @@ if ($ids.Count -gt 0) {
         Write-Warning ("stack processes still alive after 5s: {0}" -f (($alive | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ', '))
     }
 }
+Start-Sleep -Milliseconds 500
