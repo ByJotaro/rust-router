@@ -873,8 +873,13 @@ mod tests {
         let text = fs::read_to_string(dir.join("mock.log")).unwrap_or_default();
         assert_eq!(text.matches("started pid=").count(), 3, "log: {text}");
         assert_eq!(text.matches("respawned pid=").count(), 2, "log: {text}");
+        let exit_marker = if cfg!(windows) {
+            "exit code: 3"
+        } else {
+            "exit status: 3"
+        };
         assert!(
-            text.contains("exit code: 3"),
+            text.contains(exit_marker),
             "exit status not observed: {text}"
         );
         supervisor.stop();
