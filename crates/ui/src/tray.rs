@@ -28,6 +28,7 @@ pub fn set_wake(ctx: &crate::egui::Context) {
     install_wake(std::sync::Arc::new(move || ctx.request_repaint()));
 }
 
+#[cfg(windows)]
 pub(crate) fn wake() {
     let wake = WAKE.lock().ok().and_then(|guard| guard.clone());
     if let Some(wake) = wake {
