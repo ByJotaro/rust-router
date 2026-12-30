@@ -259,6 +259,8 @@ impl Inner {
         if let Some(job) = self.job.take() {
             job.terminate();
         }
+        #[cfg(unix)]
+        unix::kill_group(pid);
         let _ = child.kill();
         let _ = child.wait();
         let timeout = Duration::from_millis(self.spec.stop_timeout_ms.max(1));
