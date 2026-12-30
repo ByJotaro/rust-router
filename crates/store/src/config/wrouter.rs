@@ -1,6 +1,6 @@
 //! warp-router (`wrouter`) `config.yaml` schema.
 //!
-//! Mirrors `D:/С_PROJECTS/warp-router/.worktrees/impl/internal/config/config.go`.
+//! Mirrors the legacy warp-router Go config schema.
 //! Defaults match the Go `Defaults()` constructor and `Load()` migrations.
 //! Token generation is deliberately not done here: `validate()` rejects weak
 //! tokens so the owning binary can mint/persist a fresh 64-hex value once.

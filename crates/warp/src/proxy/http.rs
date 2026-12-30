@@ -1,16 +1,26 @@
 use std::io;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
+use super::cancel_or;
 use crate::netstack::DialFn;
 
 const MAX_HEAD: usize = 64 * 1024;
+/// Upper bound for receiving a complete request head before we give up.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) async fn handle(mut client: TcpStream, dial: DialFn) -> io::Result<()> {
+pub(crate) async fn handle(
+    mut client: TcpStream,
+    dial: DialFn,
+    cancel: CancellationToken,
+) -> io::Result<()> {
     client.set_nodelay(true).ok();
     let mut buf = BytesMut::with_capacity(8192);
+    let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
     let header_end = loop {
         if let Some(pos) = find_header_end(&buf) {
             break pos;
@@ -19,7 +29,22 @@ pub(crate) async fn handle(mut client: TcpStream, dial: DialFn) -> io::Result<()
             write_status(&mut client, 431, "Request Header Fields Too Large").await?;
             return Ok(());
         }
-        let n = client.read_buf(&mut buf).await?;
+        let read = cancel_or(
+            &cancel,
+            tokio::time::timeout_at(deadline, client.read_buf(&mut buf)),
+        )
+        .await;
+        let n = match read {
+            None => return Ok(()),
+            Some(Ok(Ok(n))) => n,
+            Some(Ok(Err(e))) => return Err(e),
+            Some(Err(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "http header timeout",
+                ))
+            }
+        };
         if n == 0 {
             return Ok(());
         }
@@ -50,17 +75,27 @@ pub(crate) async fn handle(mut client: TcpStream, dial: DialFn) -> io::Result<()
                 return Ok(());
             }
         };
-        let mut stream = match dial(host, port).await {
-            Ok(stream) => stream,
-            Err(_) => {
+        let mut stream = match cancel_or(&cancel, dial(host, port)).await {
+            None => return Ok(()),
+            Some(Ok(stream)) => stream,
+            Some(Err(_)) => {
                 write_status(&mut client, 502, "Bad Gateway").await?;
                 return Ok(());
             }
         };
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
+        let established = cancel_or(
+            &cancel,
+            client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
+        )
+        .await;
+        if !matches!(established, Some(Ok(()))) {
+            return Ok(());
+        }
+        let _ = cancel_or(
+            &cancel,
+            tokio::io::copy_bidirectional(&mut client, &mut stream),
+        )
+        .await;
         return Ok(());
     }
 
@@ -109,15 +144,22 @@ pub(crate) async fn handle(mut client: TcpStream, dial: DialFn) -> io::Result<()
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&rest);
 
-    let mut stream = match dial(host, port).await {
-        Ok(stream) => stream,
-        Err(_) => {
+    let mut stream = match cancel_or(&cancel, dial(host, port)).await {
+        None => return Ok(()),
+        Some(Ok(stream)) => stream,
+        Some(Err(_)) => {
             write_status(&mut client, 502, "Bad Gateway").await?;
             return Ok(());
         }
     };
-    stream.write_all(&out).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
+    if cancel_or(&cancel, stream.write_all(&out)).await.is_none() {
+        return Ok(());
+    }
+    let _ = cancel_or(
+        &cancel,
+        tokio::io::copy_bidirectional(&mut client, &mut stream),
+    )
+    .await;
     Ok(())
 }
 

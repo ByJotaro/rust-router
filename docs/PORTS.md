@@ -1,8 +1,9 @@
-# Test ports and forbidden live ports
+# Test ports and reserved ports
 
-Forbidden (live): 9001, 8787, 8750-8769, 8250-8269, 17890, 1080, 8118.
+Reserved deployment ports (**do not bind in tests/examples**): 9001, 8787,
+8750-8769, 8250-8269, 17890, 1080, 8118.
 
-Test:
+Test block:
 - wrouter API: 18787
 - wrouter lanes: 28000-28099
 - arouter gateway: 19001
@@ -11,11 +12,10 @@ Test:
 - WARP stand wrouter API: 18887
 - WARP stand arouter gateway: 18901
 - WARP stand UI API: 18902
-- ephemeral unit tests: 29000-29999
+- in-process tests: OS-assigned ephemeral loopback ports
 
-All listeners bind 127.0.0.1. Each test process uses `--data-root .run/<name>/`.
+All test/example listeners bind `127.0.0.1`. Each test process uses its own
+data root under `.run/<name>/` or another scratch directory.
 
-Cutover exception: `scripts/start-rust-stack.ps1 -StopLegacy -TakeOver` is the
-only supported path that binds the live ports (8787, 9001, 9002, 1080, 8118).
-It first stops the Go daemons and disables their guard tasks. Every test,
-example and agent stand remains on the test block above.
+Production deployments should choose ports explicitly and keep the reserved
+port block out of examples and test scripts.

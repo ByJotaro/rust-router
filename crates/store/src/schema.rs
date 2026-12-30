@@ -5,7 +5,7 @@
 //! are RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`); money is integer USD cents; token
 //! counts are raw integers.
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Control-plane tables. Applied by both [`crate::Store::open`] and
 /// [`crate::SqliteControlStore::open`] so a control-only process can create
@@ -79,6 +79,55 @@ CREATE TABLE IF NOT EXISTS control_lockouts (
 );
 "#;
 
+/// Durable wrouter control state. Applied by
+/// [`crate::wrouter::WrouterStore::open`] so `bins/wrouter` can run with its
+/// own `wrouter.db`; the gateway journal is not part of this database.
+///
+/// The Go daemon's JSON files remain the interchange format. Field notes:
+/// * `wrouter_state` is a singleton (`CHECK (id = 1)`) mirroring Go
+///   `state.json` plus the persisted selected endpoint;
+/// * `wrouter_accounts` mirrors `accounts/<id>/meta.json`; identity files stay
+///   on disk and are authoritative for existence;
+/// * `wrouter_endpoints` mirrors `endpoints.json` (the full scan cache).
+pub const WROUTER_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS wrouter_state (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    active_account_id   TEXT    NOT NULL DEFAULT '',
+    rotate_mode         TEXT    NOT NULL DEFAULT 'manual',
+    rotate_interval_s   INTEGER NOT NULL DEFAULT 0,
+    mode                TEXT    NOT NULL DEFAULT '',
+    pool_enabled        INTEGER NOT NULL DEFAULT 0,
+    pool_size           INTEGER NOT NULL DEFAULT 0,
+    pool_rotation       TEXT    NOT NULL DEFAULT '',
+    pool_countries_json TEXT    NOT NULL DEFAULT '[]',
+    selected_endpoint   TEXT    NOT NULL DEFAULT '',
+    updated_at          TEXT    NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS wrouter_accounts (
+    id          TEXT PRIMARY KEY,
+    created_at  TEXT NOT NULL DEFAULT '',
+    virtual_ip  TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL DEFAULT 'idle',
+    updated_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS wrouter_endpoints (
+    addr        TEXT PRIMARY KEY,
+    rtt_ms      INTEGER NOT NULL DEFAULT 0,
+    scanned_at  TEXT NOT NULL DEFAULT '',
+    colo        TEXT,
+    country     TEXT,
+    lat         REAL,
+    lon         REAL,
+    dead        INTEGER NOT NULL DEFAULT 0,
+    fail_count  INTEGER NOT NULL DEFAULT 0,
+    last_probe  TEXT,
+    last_ok     TEXT,
+    updated_at  TEXT NOT NULL DEFAULT ''
+);
+"#;
+
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -107,6 +156,7 @@ CREATE TABLE IF NOT EXISTS requests (
     waited_ms         INTEGER NOT NULL DEFAULT 0,
     attempts          INTEGER NOT NULL DEFAULT 0,
     retry_ms          INTEGER NOT NULL DEFAULT 0,
+    ttfb_ms           INTEGER NOT NULL DEFAULT 0,
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read        INTEGER NOT NULL DEFAULT 0,

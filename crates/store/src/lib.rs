@@ -16,6 +16,7 @@ pub mod db;
 pub mod importer;
 pub mod schema;
 pub mod secret;
+pub mod wrouter;
 
 pub use combo::{combo_steps_json, parse_combo_steps, ComboPreset, ComboStep};
 pub use config::{ArouterConfig, ConfigError, WrouterConfig};
@@ -31,3 +32,4 @@ pub use importer::{
     ImportReport,
 };
 pub use secret::{decrypt_secret, looks_encrypted};
+pub use wrouter::{WrouterAccount, WrouterEndpoint, WrouterSettings, WrouterStore};

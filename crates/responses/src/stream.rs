@@ -180,15 +180,15 @@ impl ChatToResponsesStream {
                 return out;
             }
         };
+        if let Some(usage) = value.get("usage").and_then(Usage::from_chat_usage) {
+            self.usage = Some(usage);
+        }
         if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
             let detail = ErrorDetail::from_value(err).unwrap_or_else(|| {
                 ErrorDetail::new("server_error", "server_error", "upstream error")
             });
             out.extend(self.fail(detail));
             return out;
-        }
-        if let Some(usage) = value.get("usage").and_then(Usage::from_chat_usage) {
-            self.usage = Some(usage);
         }
         if let Some(choice) = value
             .get("choices")
@@ -479,7 +479,10 @@ impl ChatToResponsesStream {
                     .iter()
                     .any(|candidate| candidate.starts_with(&name) && candidate != &name),
             ),
-            None => (!name.is_empty(), false),
+            // Without a declared set there is nothing to compare against yet:
+            // hold the fragment until a name arrives instead of dropping the
+            // call just because `id`/`arguments` come first in the delta.
+            None => (!name.is_empty(), name.is_empty()),
         };
         if !name_allowed && !name_prefix {
             self.calls[position].dropped = true;
@@ -892,6 +895,8 @@ fn merge_name(existing: &mut String, fragment: &str) {
         // repeated full name
     } else if fragment.starts_with(existing.as_str()) {
         *existing = fragment.to_string();
+    } else if existing.starts_with(fragment) {
+        // repeated earlier prefix (provider resent the start of the name)
     } else if existing.ends_with(fragment) {
         // repeated suffix
     } else {

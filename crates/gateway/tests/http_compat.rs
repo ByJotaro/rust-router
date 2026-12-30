@@ -6,7 +6,6 @@
 //! Only local ports are used; the provider is the in-crate mock.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,24 +27,15 @@ use tokio::net::TcpListener;
 const CAP: usize = 64 << 20;
 const ADMIN_TOKEN: &str = "admin-secret";
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(29100);
-
 async fn spawn(app: Router) -> SocketAddr {
-    for _ in 0..200 {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if port >= 29200 {
-            NEXT_PORT.store(29100, Ordering::Relaxed);
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            return addr;
-        }
-    }
-    panic!("no free test port in 29100-29199");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral loopback test port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }
 
 async fn stand(admin_token: Option<&str>) -> (SocketAddr, Arc<MemoryLedger>) {
@@ -58,7 +48,10 @@ async fn stand(admin_token: Option<&str>) -> (SocketAddr, Arc<MemoryLedger>) {
         virtual_keys: Vec::new(),
         control: Default::default(),
         ui_listen: None,
-        data_root: "D:/OMP_TMP/rr-gateway-test".into(),
+        data_root: std::env::temp_dir()
+            .join("rr-gateway-http-compat")
+            .display()
+            .to_string(),
         providers: vec![ProviderConfig {
             name: "mock".into(),
             base_url: format!("http://{mock_addr}/v1"),
@@ -135,7 +128,7 @@ async fn status_before_body_completes(addr: SocketAddr, path: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auth_rejects_before_body_read_and_cap_answers_413() {
+async fn auth_rejects_before_body_read_and_oversized_body_is_not_capped() {
     let (addr, _ledger) = stand(Some(ADMIN_TOKEN)).await;
 
     // No bearer at all with a 64 MiB content-length: 401, not 413/400.
@@ -145,34 +138,28 @@ async fn auth_rejects_before_body_read_and_cap_answers_413() {
     let raw = status_before_body_completes(addr, "/responses").await;
     assert!(raw.starts_with("HTTP/1.1 401"), "{raw}");
 
-    // Authenticated oversized chat body: Go's 413 shape.
+    // Bodies larger than the old 64 MiB Go cap are read, not rejected with
+    // 413: multi-MB image requests must reach the provider. This all-'a' body
+    // is invalid JSON, so both endpoints answer a normal 400.
     let (status, body) =
         post_path(addr, "/v1/chat/completions", Some(ADMIN_TOKEN), oversized()).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let err: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(err["error"]["code"], "payload_too_large");
+    assert_eq!(err["error"]["code"], "invalid_request");
     assert_eq!(err["error"]["type"], "invalid_request_error");
     assert!(
         err["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("exceeds 64MB"),
+            .contains("not valid JSON"),
         "{err}"
     );
 
-    // Authenticated oversized Responses body: Go's writeResponsesErr shape.
     let (status, body) = post_path(addr, "/v1/responses", Some(ADMIN_TOKEN), oversized()).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let err: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(err["error"]["code"], "payload_too_large");
+    assert_eq!(err["error"]["code"], "invalid_request");
     assert_eq!(err["error"]["type"], "invalid_request_error");
-    assert!(
-        err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("exceeds 64MB"),
-        "{err}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

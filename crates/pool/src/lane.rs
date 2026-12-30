@@ -116,6 +116,17 @@ pub struct Lane {
     /// Upstream qualification of the lane (opencode gate). 0 = not measured;
     /// the gate monitor, when configured, publishes 200/429/403 here.
     pub gate_status: i64,
+    /// Serving lane kept only for its live v2 leases while a replacement lane
+    /// on a new port handles fresh traffic. Draining lanes are never picked.
+    pub draining: bool,
+    /// When the drain deadline expires (ms). A lane with no live leases is
+    /// retired at the first health pass after this instant.
+    pub drain_deadline_ms: Option<i64>,
+    /// Set on a spare lane: the id of the lane it replaced.
+    pub replacement_of: Option<String>,
+    /// Tombstone/retired lane. Kept only so `slot == index` stays valid and
+    /// telemetry does not masquerade as a serving lane.
+    pub retired: bool,
 }
 
 impl Lane {
@@ -151,7 +162,23 @@ impl Lane {
             dup_tries: 0,
             direct: seed.managed,
             gate_status: 0,
+            draining: false,
+            drain_deadline_ms: None,
+            replacement_of: None,
+            retired: false,
         }
+    }
+
+    /// True while the lane may still be handed to new leases.
+    pub fn serving(&self) -> bool {
+        !self.draining && !self.retired && self.state == LaneState::Up
+    }
+
+    /// The gate refused this lane (429) and no probe has admitted it since.
+    /// A refused lane may still be transport-healthy, but it must not be
+    /// handed to a user turn.
+    pub fn gate_refused(&self) -> bool {
+        self.gate_status == 429
     }
 
     /// A lane can serve traffic when it is up. A cooled-down lane is not
@@ -179,6 +206,11 @@ impl Lane {
     ) {
         let was_up = self.state == LaneState::Up;
         self.state = LaneState::Up;
+        // A late client/mark success on a replaced lane must not resurrect it
+        // as a new-lease target: draining ends only when reap retires it.
+        if !self.draining {
+            self.drain_deadline_ms = None;
+        }
         if let Some(ip) = ip.filter(|s| !s.is_empty()) {
             self.group64 = group64(&ip);
             self.public_ip = Some(ip);
@@ -230,6 +262,7 @@ impl Lane {
             score: self.score,
             last_ok_ms: self.last_ok_ms,
             last_error: self.last_error.clone(),
+            gate_status: self.gate_status.max(0) as u16,
         }
     }
 }
@@ -421,6 +454,12 @@ pub struct BackendView {
     pub rotations: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub anycast: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_of: Option<String>,
 }
 
 impl BackendView {
@@ -437,6 +476,9 @@ impl BackendView {
             endpoint: lane.endpoint.clone(),
             rotations: lane.rotations,
             anycast,
+            managed: lane.managed,
+            draining: lane.draining,
+            replacement_of: lane.replacement_of.clone(),
         }
     }
 }

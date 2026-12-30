@@ -215,8 +215,7 @@ panel (local client) ---> arouter UI API
 - Pool disabled: structured `409`/typed error, not a fabricated lease.
 - No healthy backend: explicit no-healthy error, not a direct/live fallback.
 - Stub features (accounts, scanner, book reload, quota) return a visible
-  failure or honest empty result; they must not silently succeed. See
-  `docs/DROPPED.md`.
+  failure or honest empty result; they must not silently succeed.
 
 ## 8. Deployment checklist
 

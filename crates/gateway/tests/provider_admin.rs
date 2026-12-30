@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,25 +28,17 @@ use tokio::net::TcpListener;
 
 const UI_TOKEN: &str = "ui-secret";
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(29600);
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 async fn spawn(app: Router) -> SocketAddr {
-    for _ in 0..200 {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if port >= 29700 {
-            NEXT_PORT.store(29600, Ordering::Relaxed);
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            return addr;
-        }
-    }
-    panic!("no free test port in 29600-29699");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral loopback test port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }
 
 fn unique_root() -> PathBuf {
@@ -55,7 +47,7 @@ fn unique_root() -> PathBuf {
         .unwrap()
         .as_nanos();
     let seq = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-    let root = PathBuf::from("D:/OMP_TMP").join(format!(
+    let root = std::env::temp_dir().join(format!(
         "rr-gateway-provider-admin-{}-{stamp}-{seq}",
         std::process::id()
     ));

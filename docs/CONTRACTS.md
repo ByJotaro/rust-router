@@ -4,10 +4,10 @@ Status: **frozen v1**, 2026-12-11. Owner: CoderStore (`crates/store`, this
 document). Implementations: CoderPool (`bins/wrouter`), CoderGateway
 (`bins/arouter`), CoderPanel (`crates/ui`, `bins/panel`).
 
-Normative sources read for this freeze:
+Normative references for this freeze:
 
-- pool: `D:/С_PROJECTS/warp-router/.worktrees/impl/internal/{server,pool,service,config,accounts,activity,connlist,scanner}`
-- gateway/UI: `D:/src/ai-router/internal/{gateway,gui,store,config,events}`
+- pool and gateway/UI behavior is described by the contracts and docs in this
+  repository; the Rust implementation is authoritative for the public tree.
 - shared Rust DTOs: `crates/common/src/lib.rs`
 - config and SQLite schema: `crates/store/src/{config,schema,db}.rs`
 
@@ -1196,9 +1196,9 @@ The Rust gateway reads its own top-level subset (not the Go nested
   plus the target provider's `model_map` is the Go pin-path equivalent: the
   mapped id is rewritten on the wire, and the fallback is tried only when the
   primary failed with 408/425/429/5xx/transport.
-- `key_proxies` is preserved on a provider round-trip but not consulted: the
-  gate lane takes its egress from the pool lease, and direct providers carry
-  one static proxy. See `docs/DROPPED.md` (deferred).
+- `key_proxies` binds a provider key to a dedicated egress proxy. The gate
+  path uses the pinned proxy instead of the shared pool lease (and releases a
+  stale sticky lease); direct providers keep their configured proxy path.
 
 ---
 

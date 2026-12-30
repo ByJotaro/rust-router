@@ -734,6 +734,20 @@ struct PickedLane {
     runtime: LaneRuntime,
 }
 
+/// Keeps a draining lane alive while a non-leased proxy-front tunnel still
+/// uses it. Without this, the immediate drain reap after a gateway release can
+/// stop the lane under an active front connection.
+struct FrontHold {
+    pool: Arc<PoolManager>,
+    token: u64,
+}
+
+impl Drop for FrontHold {
+    fn drop(&mut self) {
+        self.pool.front_unhold(self.token);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickError {
     /// The pool is administratively disabled.
@@ -775,7 +789,11 @@ impl FrontPicker {
         if !status.enabled {
             return Err(PickError::Disabled);
         }
-        if !status.backends.iter().any(|backend| backend.state == "up") {
+        if !status
+            .backends
+            .iter()
+            .any(|backend| backend.state == "up" && !backend.draining)
+        {
             return Err(PickError::NoBackend);
         }
         let mut state = lock(&self.state);
@@ -856,7 +874,7 @@ impl FrontPicker {
         let mut index = state.rr % count;
         for _ in 0..count {
             let view = &backends[index];
-            if view.state == "up" && !exclude.contains(&view.id) {
+            if view.state == "up" && !view.draining && !exclude.contains(&view.id) {
                 state.rr = (index + 1) % count;
                 return Ok(picked_lane(index, view));
             }
@@ -871,10 +889,9 @@ fn live_backend<'a>(
     id: &str,
     rotations: u64,
 ) -> Option<(usize, &'a BackendView)> {
-    backends
-        .iter()
-        .enumerate()
-        .find(|(_, view)| view.id == id && view.state == "up" && view.rotations == rotations)
+    backends.iter().enumerate().find(|(_, view)| {
+        view.id == id && view.state == "up" && !view.draining && view.rotations == rotations
+    })
 }
 
 fn picked_lane(index: usize, view: &BackendView) -> PickedLane {
@@ -918,7 +935,7 @@ async fn connect_via_pool(
     picker: &FrontPicker,
     target: &str,
     attempt_cap: Duration,
-) -> Result<TunnelStream, ConnectFailure> {
+) -> Result<(TunnelStream, FrontHold), ConnectFailure> {
     let policy = picker.policy();
     let deadline = std::time::Instant::now() + policy.connect_budget;
     let attempt_cap = attempt_cap
@@ -943,10 +960,22 @@ async fn connect_via_pool(
             runtime,
             rotations: _,
         } = picked;
-        tried.insert(id);
+        // Hold the lane before dialing: a drain reap must not stop it between
+        // the pick and the completed tunnel. The hold shares the manager lock
+        // with reap_draining and refuses a lane that already started draining.
+        // Keep such a lane out of `tried` so a concurrent retirement does not
+        // shrink the remaining candidate set.
+        let Some(token) = picker.pool.front_hold(&id) else {
+            continue;
+        };
+        tried.insert(id.clone());
+        let hold = FrontHold {
+            pool: picker.pool.clone(),
+            token,
+        };
         let timeout = remaining.min(attempt_cap);
         match tokio::time::timeout(timeout, connector.connect(runtime, target.to_string())).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => return Ok((stream, hold)),
             Ok(Err(err)) => last_error = Some(err),
             Err(_) => {
                 last_error = Some(io::Error::new(
@@ -1163,7 +1192,8 @@ async fn handle_http(
         }
     };
 
-    let mut upstream = match connect_via_pool(&connector, &picker, &target, timeout).await {
+    let (mut upstream, _hold) = match connect_via_pool(&connector, &picker, &target, timeout).await
+    {
         Ok(stream) => stream,
         Err(ConnectFailure::Unavailable) => {
             metrics.record_rejected();
@@ -1347,7 +1377,8 @@ async fn handle_socks(
         return;
     }
 
-    let mut upstream = match connect_via_pool(&connector, &picker, &target, timeout).await {
+    let (mut upstream, _hold) = match connect_via_pool(&connector, &picker, &target, timeout).await
+    {
         Ok(stream) => stream,
         Err(ConnectFailure::Unavailable) => {
             metrics.record_rejected();
@@ -2332,6 +2363,38 @@ mod tests {
         assert_eq!(policy.mode, RotationMode::StickySlot);
         assert_eq!(policy.ttl, Duration::from_secs(42));
         assert_eq!(policy.connect_budget, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn round_robin_and_sticky_affinity_skip_a_draining_lane() {
+        fn view(id: &str, draining: bool) -> BackendView {
+            BackendView {
+                id: id.into(),
+                socks_addr: String::new(),
+                http_addr: "127.0.0.1:1".into(),
+                public_ip: None,
+                colo: None,
+                country: None,
+                state: "up".into(),
+                err: None,
+                endpoint: None,
+                rotations: 1,
+                anycast: false,
+                managed: true,
+                draining,
+                replacement_of: None,
+            }
+        }
+        let pool = static_pool(&["127.0.0.1:1".parse().unwrap()], true);
+        let picker = FrontPicker::new(pool, None);
+        let backends = vec![view("draining", true), view("live", false)];
+        let mut state = PickState::default();
+        let picked = picker
+            .round_robin(&backends, &mut state, &HashSet::new())
+            .expect("the live backend must be picked");
+        assert_eq!(picked.id, "live");
+        assert!(live_backend(&backends, "draining", 1).is_none());
+        assert!(live_backend(&backends, "live", 1).is_some());
     }
 
     #[test]

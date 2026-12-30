@@ -11,6 +11,9 @@ rr-net = { path = "../net" }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2"
+sha1 = "0.10"
 rustls = { package = "shaped-rustls", version = "0.23.4600" }
 webpki-roots = "1"
 

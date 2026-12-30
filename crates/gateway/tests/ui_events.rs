@@ -2,12 +2,12 @@
 //! `since`/`Last-Event-ID` replay, status/request/usage/log frames and a `gap`
 //! frame when the bounded replay ring has evicted the requested cursor.
 //!
-//! Local ports only (29000-29999), unique `D:/OMP_TMP` data roots; the mock
+//! Local ephemeral loopback ports, unique temporary data roots; the mock
 //! upstream is the in-crate provider.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,25 +29,17 @@ use tokio::net::{TcpListener, TcpStream};
 const UI_TOKEN: &str = "ui-secret";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(29500);
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 async fn spawn(app: Router) -> SocketAddr {
-    for _ in 0..200 {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if port >= 29600 {
-            NEXT_PORT.store(29500, Ordering::Relaxed);
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            return addr;
-        }
-    }
-    panic!("no free test port in 29500-29599");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral loopback test port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }
 
 fn unique_root(label: &str) -> PathBuf {
@@ -56,7 +48,7 @@ fn unique_root(label: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let seq = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-    let root = PathBuf::from("D:/OMP_TMP").join(format!(
+    let root = std::env::temp_dir().join(format!(
         "rr-gateway-{label}-{}-{stamp}-{seq}",
         std::process::id()
     ));

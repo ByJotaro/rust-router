@@ -1,4 +1,4 @@
-# One-command WARP stand: Rust warp-router + Rust ai-router (OpenAI API + UI).
+# One-command WARP stand: Rust wrouter + Rust arouter (OpenAI API + UI).
 # Everything the stand needs at runtime is written under .run\warp-stand.
 # Build products are the standard cargo target directory; no source lives outside
 # the repository.
@@ -22,7 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if (-not $DataRoot) { $DataRoot = 'D:\OMP_TMP\rust-router-warp-stand' }
+if (-not $DataRoot) { $DataRoot = Join-Path $root '.run\warp-stand' }
 $DataRoot = [IO.Path]::GetFullPath($DataRoot)
 $pidFile = Join-Path $DataRoot "pids.json"
 
@@ -81,10 +81,7 @@ $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Pa
 if (-not $WrouterExe) { $WrouterExe = Join-Path $targetDir "debug\wrouter.exe" }
 if (-not $ArouterExe) { $ArouterExe = Join-Path $targetDir "debug\arouter.exe" }
 
-$cargo = "cargo"
-if (Test-Path "D:\Rust\cargo\bin\cargo.exe") { $cargo = "D:\Rust\cargo\bin\cargo.exe" }
-if (Test-Path "D:\Rust\rustup") { $env:RUSTUP_HOME = "D:\Rust\rustup" }
-if (Test-Path "D:\Rust\cargo") { $env:CARGO_HOME = "D:\Rust\cargo" }
+$cargo = if ($env:CARGO) { $env:CARGO } else { "cargo" }
 
 if (-not $NoBuild) {
     $needBuild = (-not (Test-Path $WrouterExe)) -or (-not (Test-Path $ArouterExe))
@@ -145,8 +142,9 @@ ui_token: $UiToken
 data_root: $(& $yamlQuote (Join-Path $DataRoot "data"))
 ledger: sqlite
 mock: false
-pool_url: http://127.0.0.1:$WrouterPort
-pool_token: $PoolToken
+ pool_url: http://127.0.0.1:$WrouterPort
+ pool_token: $PoolToken
+ pool_api: v2
 
 providers:
   - name: opencode

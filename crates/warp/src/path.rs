@@ -552,6 +552,35 @@ impl PathSelector {
         fails
     }
 
+    /// Force the next `begin` for `lane` onto the next configured path
+    /// (round-robin from the path it just used). No cooldown is set: putting
+    /// every old path on cooldown drains the whole list into the direct
+    /// fallback, which hands back the same burned /64.
+    pub fn rotate_away(&self, lane: &str) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let mut ls = st.lanes.get(lane).cloned().unwrap_or_default();
+        let used = ls.path_id.or(ls.last_path_id);
+        release_active(&mut st.active, ls.path_id);
+        ls.path_id = None;
+        if self.paths.is_empty() {
+            st.lanes.insert(lane.to_string(), ls);
+            return;
+        }
+        let start = used.map(|id| (id + 1) % self.paths.len()).unwrap_or(0);
+        let mut pick = None;
+        for off in 0..self.paths.len() {
+            let id = (start + off) % self.paths.len();
+            if !cooling(&st, id, now) {
+                pick = Some(id);
+                break;
+            }
+        }
+        ls.last_path_id = pick;
+        ls.path_fails = 0;
+        st.lanes.insert(lane.to_string(), ls);
+    }
+
     /// Release the lane's active lease but keep its path/failure state so a
     /// restarted lane resumes on the same path where possible.
     pub fn release(&self, lane: &str) {

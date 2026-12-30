@@ -295,7 +295,7 @@ pub fn chat_completion_to_response(
     if let Some(err_value) = obj.and_then(|o| o.get("error")).filter(|v| !v.is_null()) {
         let detail = ErrorDetail::from_value(err_value)
             .unwrap_or_else(|| ErrorDetail::new("server_error", "server_error", "upstream error"));
-        return Ok(envelope(
+        let mut response = envelope(
             ctx,
             &response_id,
             created_at,
@@ -304,7 +304,13 @@ pub fn chat_completion_to_response(
             Usage::from_chat_body(&value).as_ref(),
             Some(&detail),
             None,
-        ));
+        );
+        // Go reports the chat body's model on failed responses as well; the
+        // request model is only the fallback when the body omits it.
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("model".into(), Value::String(model.clone()));
+        }
+        return Ok(response);
     }
 
     let choices = obj.and_then(|o| o.get("choices")).and_then(Value::as_array);

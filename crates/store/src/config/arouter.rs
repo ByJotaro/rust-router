@@ -1,6 +1,6 @@
 //! ai-router (`arouter`) `config.yaml` schema.
 //!
-//! Mirrors `D:/src/ai-router/internal/config/config.go`. Field names and
+//! Mirrors the legacy ai-router Go config schema. Field names and
 //! defaults are the YAML contract; `#[serde(default)]` on every structure
 //! keeps a hand-edited partial file loadable exactly like Go's overlay onto
 //! `Default()`.
@@ -224,7 +224,7 @@ pub struct BreakerConfig {
 impl Default for BreakerConfig {
     fn default() -> Self {
         Self {
-            max_failures: 5,
+            max_failures: -1,
             recovery_seconds: 30,
             half_open_successes: 2,
         }
@@ -263,7 +263,7 @@ pub struct LockoutConfig {
 impl Default for LockoutConfig {
     fn default() -> Self {
         Self {
-            max_failures: 10,
+            max_failures: -1,
             window_seconds: 300,
             lockout_seconds: 900,
         }

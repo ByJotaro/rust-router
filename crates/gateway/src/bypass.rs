@@ -27,8 +27,14 @@ use serde_json::{json, Map, Value};
 use crate::server::Gateway;
 
 pub const DEFAULT_BYPASS_MODEL: &str = "deepseek-v4.1-flash-free";
-const UA_SUFFIX: &str = "ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4";
-const UA_VERSIONS: [&str; 4] = ["1.19.4", "1.19.5", "1.19.7", "1.20.0"];
+/// UA variants the bypass panel may apply and the loader accepts. The router
+/// rotates through `OPENCODE_UA_CANDIDATES` on a day-scale 429; every entry
+/// is an official released 2.x identity.
+const UA_VARIANTS: [(&str, &str); 3] = [
+    ("2.6.6", "opencode/latest/2.6.6/cli"),
+    ("2.4.3", "opencode/latest/2.4.3/cli"),
+    ("2.5.1", "opencode/latest/2.5.1/cli"),
+];
 const TEMPLATE_CACHE: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------- tool kits --
@@ -134,12 +140,12 @@ pub fn catalog(template: Option<&BypassTemplate>) -> Vec<BypassVariant> {
         label: "current identity".into(),
         ..BypassVariant::default()
     }];
-    for version in UA_VERSIONS {
+    for (version, ua) in UA_VARIANTS {
         out.push(BypassVariant {
             id: format!("ua:{version}"),
             axis: "ua".into(),
-            value: format!("opencode/{version} {UA_SUFFIX}"),
-            label: format!("UA opencode/{version}"),
+            value: ua.to_string(),
+            label: format!("UA {ua}"),
             ..BypassVariant::default()
         });
     }
@@ -335,9 +341,24 @@ fn resolve_kit(active: &BypassActive) -> BypassKit {
     }
 }
 
+/// Bare 2.x strings were accepted by older builds; migrate them to the
+/// canonical `opencode/latest/<version>/cli` identity on load instead of
+/// silently dropping a persisted operator override.
+fn migrate_legacy_ua(ua: &str) -> Option<&'static str> {
+    match ua {
+        "opencode/2.4.3/cli" => Some("opencode/latest/2.4.3/cli"),
+        "opencode/2.5.1/cli" => Some("opencode/latest/2.5.1/cli"),
+        _ => None,
+    }
+}
+
 fn validate_active(active: &BypassActive) -> Result<(), String> {
-    if !active.ua.is_empty() && !active.ua.starts_with("opencode/") {
-        return Err(format!("UA must start with opencode/: {:?}", active.ua));
+    if !active.ua.is_empty() && !rr_gate::OPENCODE_UA_CANDIDATES.contains(&active.ua.as_str()) {
+        return Err(format!(
+            "UA must be a known OpenCode identity {:?}: {:?}",
+            rr_gate::OPENCODE_UA_CANDIDATES,
+            active.ua
+        ));
     }
     if !active.kit_map.is_empty() && !valid_kit_map(&active.kit_map) {
         return Err("invalid rename map: entries must be non-empty and key != value".into());
@@ -413,8 +434,13 @@ impl BypassStore {
             return;
         };
         // Corrupt values are dropped the way the Go loader drops them: a bad
-        // UA falls back to the default identity, a bad map to no kit.
-        if !active.ua.is_empty() && !active.ua.starts_with("opencode/") {
+        // UA falls back to the default identity, a bad map to no kit. Known
+        // 2.x generations (including persisted 2.4.3/2.5.1 overrides) stay
+        // valid for the day-scale rotation.
+        if let Some(canonical) = migrate_legacy_ua(&active.ua) {
+            active.ua = canonical.to_string();
+        }
+        if !active.ua.is_empty() && !rr_gate::OPENCODE_UA_CANDIDATES.contains(&active.ua.as_str()) {
             active.ua.clear();
         }
         if !active.kit_map.is_empty() && !valid_kit_map(&active.kit_map) {
@@ -517,12 +543,24 @@ impl BypassStore {
         self.set_active(active)
     }
 
-    /// Return the lane to the built-in identity.
+    /// Return the lane to the built-in identity. Reset is the inverse of
+    /// apply: it clears the override in memory AND removes the file. Calling
+    /// set_active here would immediately rewrite the default back to disk and
+    /// leave a file that looks like an active override.
     pub fn reset(&self) -> Result<BypassActive, String> {
+        let active = BypassActive::default();
+        self.ensure_loaded();
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.refresh(active.clone());
+        }
         if !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_file(file_path(&self.dir));
         }
-        self.set_active(BypassActive::default())
+        Ok(active)
     }
 
     /// Latest captured `.req` template, cached for two minutes.
@@ -1458,6 +1496,16 @@ impl Gateway {
                 })
             })
             .collect();
+        // The sweep snapshot freezes the identity it started with. Apply and
+        // reset change the live store while that snapshot stays in place, so
+        // the panel must read the store here or it shows a stale identity
+        // right after the operator adopts a variant.
+        let active = store.active();
+        let active_kit = if active.kit.is_empty() {
+            "camel".to_string()
+        } else {
+            active.kit.clone()
+        };
         json!({
             "running": state.running,
             "phase": state.phase.clone(),
@@ -1467,8 +1515,8 @@ impl Gateway {
             "all_params": state.all_params,
             "catalog": catalog,
             "active": {
-                "tool_kit": if state.active.kit.is_empty() { "camel" } else { &state.active.kit },
-                "ua": state.active.ua_or_default(),
+                "tool_kit": active_kit,
+                "ua": active.ua_or_default(),
                 "session": "",
                 "model": model.clone(),
             },
@@ -1587,7 +1635,7 @@ mod tests {
     use super::*;
 
     fn scratch_dir(label: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from("D:/OMP_TMP/2026-12-11_rr-parity/BypassLive").join(format!(
+        std::env::temp_dir().join("rr-bypass").join(format!(
             "rr-bypass-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1602,13 +1650,12 @@ mod tests {
         let catalog = catalog(None);
         assert_eq!(catalog[0].id, "current");
         assert_eq!(catalog[0].axis, "base");
-        for version in UA_VERSIONS {
+        for (version, ua) in UA_VARIANTS {
             let variant = catalog
                 .iter()
                 .find(|variant| variant.id == format!("ua:{version}"))
                 .expect("UA variant");
-            assert!(variant.value.starts_with("opencode/"));
-            assert!(variant.value.contains("runtime/bun"));
+            assert_eq!(variant.value, ua);
         }
         let text = catalog
             .iter()
@@ -1758,6 +1805,20 @@ Content-Type: application/json
         assert!(reset.ua.is_empty());
         assert!(reset.kit.is_empty());
         assert_eq!(reloaded.kit().id, "camel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_bare_ua_override_migrates_to_canonical() {
+        let dir = scratch_dir("legacy-ua");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bypass_override.json"),
+            br#"{"ua":"opencode/2.4.3/cli","kit":"camel"}"#,
+        )
+        .unwrap();
+        let store = BypassStore::new(dir.to_string_lossy());
+        assert_eq!(store.active().ua, "opencode/latest/2.4.3/cli");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

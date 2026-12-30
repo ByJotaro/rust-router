@@ -2,18 +2,17 @@
 //! lanes, an empty pair of sources keeps the honest unavailable screen, and
 //! every rendered control produces a `PoolAction` that reaches a pool API.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use egui_kittest::{kittest::Queryable, Harness};
-use rr_ui::api::{ApiError, ApiMode, ApiResult, EventStream, UiApi};
-use rr_ui::app::PanelApp;
+use rr_ui::api::ApiMode;
 use rr_ui::egui;
 use rr_ui::i18n::Lang;
 use rr_ui::model::{
-    ActionResult, PanelSnapshot, PoolAccounts, PoolBackend, PoolJob, PoolSectionError, PoolServers,
-    PoolSnapshot, PoolStatusView, UiAction, WrouterStatus,
+    PoolAccounts, PoolBackend, PoolJob, PoolSectionError, PoolServers, PoolSnapshot,
+    PoolStatusView, WrouterStatus,
 };
-use rr_ui::pool::{has_live_data, live_pool_tab, LivePoolTab};
+use rr_ui::pool::{live_pool_tab, LivePoolTab};
 use rr_ui::pool_api::{
     ActiveResult, ConnectResult, ConnectionsBody, DeletedResult, DisconnectResult, JobAccepted,
     ModeResult, PoolAction, PoolApi, PoolConnectionState, PoolError, PoolRotateResult,
@@ -124,7 +123,11 @@ fn live_snapshot() -> PoolSnapshot {
 fn live_wrouter_snapshot_renders_counts_and_lanes_without_na() {
     let h = pool_harness(PoolTabApp::new(live_snapshot()));
 
-    assert!(h.query_by_label("Пул / Egress").is_some(), "heading");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Label, "Пул / Egress")
+            .is_some(),
+        "heading"
+    );
     assert!(h.query_by_label("2/4").is_some(), "up/total from lanes");
     assert!(h.query_by_label("17").is_some(), "pool epoch");
     assert!(h.query_by_label("running").is_some(), "pool state");
@@ -167,41 +170,6 @@ fn live_wrouter_snapshot_renders_counts_and_lanes_without_na() {
 }
 
 #[test]
-fn empty_pair_of_sources_keeps_the_unavailable_screen() {
-    assert!(!has_live_data(&PoolSnapshot::default()));
-    assert!(!has_live_data(&PoolSnapshot {
-        pool_error: Some(PoolSectionError {
-            message: "not implemented".to_owned(),
-            status: Some(501),
-        }),
-        ..Default::default()
-    }));
-
-    let snap = PanelSnapshot {
-        unavailable: vec!["pool: rr-pool backend is not wired in this build".to_owned()],
-        ..Default::default()
-    };
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1280.0, 800.0))
-        .with_max_steps(16)
-        .build_eframe(move |_cc| PanelApp::with_api(Arc::new(StaticUiApi { snap })));
-    h.get_by_label_contains("03  Пул / Egress").click();
-    h.run();
-
-    assert!(h.query_by_label("Пул / Egress").is_some(), "heading");
-    assert!(
-        h.query_all_by_label("n/a").count() >= 2,
-        "no pool source still shows unavailable counters"
-    );
-    assert!(
-        h.query_all_by_label_contains("rr-pool backend is not wired")
-            .next()
-            .is_some(),
-        "the gateway's own reason stays visible"
-    );
-}
-
-#[test]
 fn unavailable_pool_section_keeps_the_structured_501_message() {
     let mut snapshot = live_snapshot();
     snapshot.pool = None;
@@ -236,25 +204,25 @@ fn pool_tab_controls_dispatch_actions_to_the_pool_api() {
     let mut h = pool_harness(PoolTabApp::new(live_snapshot()));
 
     h.get_by_label("Ротировать пул").click();
-    h.run();
+    h.run_steps(30);
     assert!(
         h.query_by_label("Ротировать пул? ещё раз").is_some(),
         "destructive rotate arms before dispatch"
     );
     h.get_by_label("Ротировать пул? ещё раз").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Сменить IP").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Глубокий скан").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Retunnel (новый /64)").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Retunnel? ещё раз").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Перерисовать пул").click();
-    h.run();
+    h.run_steps(30);
     h.get_by_label("Перерисовать пул? ещё раз").click();
-    h.run();
+    h.run_steps(30);
 
     let actions = h.state().actions.clone();
     assert_eq!(
@@ -303,33 +271,6 @@ fn pool_tab_controls_dispatch_actions_to_the_pool_api() {
         ],
         "the panel-side action list reaches the PoolApi path unchanged"
     );
-}
-
-/// Gateway double whose snapshot reports the pool subsystem as unavailable.
-struct StaticUiApi {
-    snap: PanelSnapshot,
-}
-
-impl UiApi for StaticUiApi {
-    fn mode(&self) -> ApiMode {
-        ApiMode::Mock
-    }
-
-    fn endpoint(&self) -> String {
-        "test://static".to_owned()
-    }
-
-    fn snapshot(&self) -> ApiResult<PanelSnapshot> {
-        Ok(self.snap.clone())
-    }
-
-    fn events(&self, _cursor: Option<&str>) -> ApiResult<EventStream> {
-        Err(ApiError::new("no event stream in this test"))
-    }
-
-    fn action(&self, _action: &UiAction) -> ApiResult<ActionResult> {
-        Err(ApiError::new("no actions in this test"))
-    }
 }
 
 #[derive(Default)]

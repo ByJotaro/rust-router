@@ -28,18 +28,24 @@
 pub mod account;
 mod driver;
 pub mod error;
+pub mod fleet;
 pub mod lane;
+pub mod masque;
+pub mod masque_accounts;
+pub mod masque_lane;
 mod netstack;
 pub mod path;
 mod proxy;
 mod socks5udp;
 mod ssudp;
 pub mod transport;
+pub mod upstream;
 
 pub use account::{list_accounts, register, register_sync, AccountInfo, Identity};
 pub use driver::{loopback, DriverLaneStatus, WarpDriver, WarpDriverConfig};
 pub use error::{Result, WarpError};
 pub use lane::{group64, parse_public_ip, EgressInfo, LaneConfig, LaneStatus, WarpLane};
+pub use masque_accounts::{load_masque_accounts, MasqueAccount};
 pub use path::{
     EndpointTarget, PathChoice, PathPolicy, PathSelector, Socks5Auth, Socks5Path, SsMethod, SsPath,
     TransportPath,

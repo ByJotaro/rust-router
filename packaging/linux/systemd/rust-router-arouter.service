@@ -1,0 +1,18 @@
+[Unit]
+Description=rust-router gateway daemon (arouter)
+Documentation=file:@DOCDIR@/README.md
+After=network-online.target rust-router-wrouter.service
+Wants=network-online.target rust-router-wrouter.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/rust-router/router.env
+# WROUTER_TOKEN is substituted by systemd from router.env; the pool URL is
+# loopback. --allow-live-ports is required because 9001/9002 are the live block.
+ExecStart=@BINDIR@/arouter --config %h/.config/rust-router/arouter.yaml --data-root %h/.local/share/rust-router/arouter --listen 127.0.0.1:9001 --ui-listen 127.0.0.1:9002 --pool-url http://127.0.0.1:8787 --pool-token ${WROUTER_TOKEN} --allow-live-ports
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,7 +1,7 @@
 //! Register one fresh Cloudflare WARP device into an accounts directory.
 //!
 //! ```text
-//! cargo run -p rr-warp --example register -- D:/OMP_TMP/<session>/accounts
+//! cargo run -p rr-warp --example register -- .run/accounts
 //! ```
 
 #[tokio::main]

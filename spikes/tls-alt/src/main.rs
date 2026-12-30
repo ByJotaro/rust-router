@@ -30,8 +30,8 @@ use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 const HOST: &str = "opencode.ai";
 
 // ---------------------------------------------------------------------------
-// Spec, transcribed from D:/src/ai-router/internal/route/transport_cli.go
-// cliHelloSpec() (captured 2026-10-22 by MITM).
+// Spec, transcribed from the legacy Go ai-router cliHelloSpec()
+// (captured 2026-10-22 by MITM).
 // ---------------------------------------------------------------------------
 
 const CIPHERS: [u16; 17] = [

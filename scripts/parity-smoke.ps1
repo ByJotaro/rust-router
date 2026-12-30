@@ -10,8 +10,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
-$run = if ($env:RR_STAND_ROOT) { $env:RR_STAND_ROOT } else { 'D:\OMP_TMP\rust-router-stand' }
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'D:/OMP_TMP/rust-router-stand-target' }
+$run = if ($env:RR_STAND_ROOT) { $env:RR_STAND_ROOT } else { Join-Path $repo '.run\stand' }
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 $bin = Join-Path $target 'debug'
 $ui = 'http://127.0.0.1:19002'
 $gw = 'http://127.0.0.1:19001'

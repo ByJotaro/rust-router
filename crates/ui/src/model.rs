@@ -173,6 +173,7 @@ pub enum ProviderState {
 pub struct ProviderView {
     pub name: String,
     pub kind: String,
+    pub tier: String,
     pub base_url: String,
     pub state: ProviderState,
     pub egress: String,
@@ -310,6 +311,9 @@ pub struct RequestRow {
     pub attempts: i64,
     pub waited_ms: i64,
     pub retry_ms: i64,
+    /// Time to first useful token (reasoning/content/tool delta), milliseconds
+    /// from request start. 0 for older rows or turns that produced no token.
+    pub ttfb_ms: i64,
     pub combo_name: String,
     pub combo_step_id: String,
     pub combo_path: Vec<String>,
@@ -557,6 +561,29 @@ pub struct UsageProvider {
     pub total: i64,
     pub last_used: String,
     pub cost_cents: i64,
+}
+
+/// One model's daily usage row (`usage_analytics.per_day_model`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageDayModel {
+    pub day: String,
+    pub model: String,
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+impl UsageDayModel {
+    pub fn total_tokens(&self) -> i64 {
+        self.prompt.max(0).saturating_add(self.completion.max(0))
+    }
 }
 
 /// One normalized egress event (`EgressEventView`).
@@ -958,6 +985,9 @@ pub enum UiAction {
         #[serde(default)]
         config: String,
     },
+    /// Read the redacted YAML from the daemon (does not touch unsaved edits
+    /// until the operator explicitly loads it).
+    ConfigGet,
     ReloadConfig,
     QueryRequests {
         #[serde(default)]
@@ -1045,6 +1075,12 @@ pub enum UiAction {
         id: String,
     },
     BypassReset,
+    /// Bring the WARP data plane up through the gateway's wrouter bridge.
+    ProxyConnect {
+        #[serde(default)]
+        server: String,
+    },
+    ProxyDisconnect,
     /// One bounded chat completion through the live router (Go `API.Test`).
     ModelTest {
         #[serde(default)]
@@ -1085,6 +1121,7 @@ impl UiAction {
             Self::TestKey { .. } => "test_key",
             Self::SetKeyEnabled { .. } => "set_key_enabled",
             Self::SaveConfig { .. } => "save_config",
+            Self::ConfigGet => "config_get",
             Self::ReloadConfig => "reload_config",
             Self::QueryRequests { .. } => "query_requests",
             Self::RequestDetail { .. } => "request_detail",
@@ -1103,6 +1140,8 @@ impl UiAction {
             Self::BypassRun { .. } => "bypass_run",
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
+            Self::ProxyConnect { .. } => "proxy_connect",
+            Self::ProxyDisconnect => "proxy_disconnect",
             Self::ModelTest { .. } => "model_test",
             Self::DeepAILogin { .. } => "deepai_login",
         }
@@ -1124,6 +1163,7 @@ impl UiAction {
                 | Self::BypassCatalog
                 | Self::BypassState
                 | Self::SyncProviderModels { .. }
+                | Self::ConfigGet
         )
     }
 }

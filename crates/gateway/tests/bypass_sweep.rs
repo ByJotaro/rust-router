@@ -54,7 +54,7 @@ async fn variant_upstream(headers: HeaderMap) -> Response {
         .get("user-agent")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if ua.contains("opencode/1.20.0") {
+    if ua.contains(rr_gate::OPENCODE_UA_2X) {
         sse()
     } else {
         limited()
@@ -182,7 +182,7 @@ async fn spawn_pool(state: Arc<SweepPool>) -> SocketAddr {
 }
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    let root = std::path::PathBuf::from("D:/OMP_TMP/2026-12-11_rr-parity/BypassLive");
+    let root = std::env::temp_dir().join("rr-bypass-sweep");
     std::fs::create_dir_all(&root).unwrap();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -272,6 +272,9 @@ async fn bypass_aba_verdicts_use_the_same_lane_and_never_mutate_the_book() {
         ..Config::default()
     };
     let router = router_for(cfg, &format!("http://{pool_addr}"));
+    router
+        .bypass_apply("ua:2.4.3")
+        .expect("seed an older baseline UA so 2.6.6 is a distinct candidate");
 
     let started = router
         .bypass_start(BypassOptions {
@@ -312,7 +315,7 @@ async fn bypass_aba_verdicts_use_the_same_lane_and_never_mutate_the_book() {
             .find(|row| row.variant == id)
             .unwrap_or_else(|| panic!("missing row {id}; rows: {:?}", state.rows))
     };
-    let ua = row("ua:1.20.0");
+    let ua = row("ua:2.6.6");
     assert_eq!(ua.results.len(), 2);
     let unlocked = ua
         .results

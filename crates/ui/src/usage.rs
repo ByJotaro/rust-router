@@ -6,7 +6,33 @@
 
 use serde::Deserialize;
 
-use crate::model::{PanelSnapshot, UiAction, UsageDay, UsageModel, UsageProvider, UsageTotals};
+use crate::model::{
+    PanelSnapshot, UiAction, UsageDay, UsageDayModel, UsageModel, UsageProvider, UsageTotals,
+};
+
+/// Metric drawn by the main usage chart. The selected range comes from
+/// `UsageState::selected_days`; every value is read from the same daily rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageMetric {
+    #[default]
+    Requests,
+    Tokens,
+    Spend,
+}
+
+impl UsageMetric {
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::Lang;
+        match (self, lang) {
+            (Self::Requests, Lang::Ru) => "Запросы",
+            (Self::Requests, Lang::En) => "Requests",
+            (Self::Tokens, Lang::Ru) => "Токены",
+            (Self::Tokens, Lang::En) => "Tokens",
+            (Self::Spend, Lang::Ru) => "Расход",
+            (Self::Spend, Lang::En) => "Spend",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct UsagePayload {
@@ -15,13 +41,27 @@ pub struct UsagePayload {
     pub days: Vec<UsageDay>,
     pub models: Vec<UsageModel>,
     pub providers: Vec<UsageProvider>,
+    /// Per-model daily rows from `usage_analytics.per_day_model`.
+    pub model_days: Vec<UsageDayModel>,
     pub days_loaded: bool,
+    /// True once `usage_analytics` or `daily_usage` answered the selected
+    /// window. A snapshot fallback only carries the fixed 90-day block.
+    pub backend_loaded: bool,
     pub note: String,
+}
+
+impl UsagePayload {
+    /// Charts and labels must agree on order even when the daemon returns
+    /// `daily_usage.series` newest-first.
+    fn sort_days(&mut self) {
+        self.days.sort_by(|a, b| a.day.cmp(&b.day));
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct UsageState {
     pub selected_days: u32,
+    pub metric: UsageMetric,
     pub payload: Option<UsagePayload>,
     pub loading: bool,
     pub error: Option<String>,
@@ -32,6 +72,7 @@ impl Default for UsageState {
     fn default() -> Self {
         Self {
             selected_days: 90,
+            metric: UsageMetric::Requests,
             payload: None,
             loading: false,
             error: None,
@@ -42,7 +83,7 @@ impl Default for UsageState {
 
 impl UsageState {
     pub fn select_days(&mut self, days: u32) {
-        let days = if days >= 365 { 365 } else { 90 };
+        let days = days.clamp(1, 730);
         if days != self.selected_days {
             self.selected_days = days;
             self.payload = None;
@@ -84,15 +125,21 @@ impl UsageState {
         } else {
             "snapshot 90d".to_owned()
         };
-        UsagePayload {
-            window_days: self.selected_days,
-            totals: snap.usage.totals_for(self.selected_days),
+        let mut payload = UsagePayload {
+            // The snapshot only contains the last 90 days. A longer selected
+            // window must not inherit the 365-day label while showing 90 days.
+            window_days: self.selected_days.min(90),
+            totals: snap.usage.totals_for(self.selected_days.min(90)),
             days: snap.usage_days.clone(),
             models: snap.usage_models.clone(),
             providers: snap.usage_providers.clone(),
+            model_days: Vec::new(),
             days_loaded: !snap.usage_days.is_empty(),
+            backend_loaded: false,
             note,
-        }
+        };
+        payload.sort_days();
+        payload
     }
 
     pub fn apply_analytics(&mut self, data: &serde_json::Value) -> Result<(), String> {
@@ -127,10 +174,15 @@ impl UsageState {
         if !providers.is_empty() {
             payload.providers = providers;
         }
+        if !wire.per_day_model.is_empty() {
+            payload.model_days = wire.per_day_model;
+        }
         if !wire.series.is_empty() {
             payload.days = wire.series;
             payload.days_loaded = true;
         }
+        payload.sort_days();
+        payload.backend_loaded = payload.days_loaded;
         payload.note = "usage_analytics".to_owned();
         Ok(())
     }
@@ -142,6 +194,8 @@ impl UsageState {
         payload.window_days = selected;
         payload.days = days;
         payload.days_loaded = true;
+        payload.sort_days();
+        payload.backend_loaded = payload.days_loaded;
         payload.note = if available {
             format!("daily_usage · {total_requests} req")
         } else {
@@ -167,6 +221,22 @@ impl UsageState {
             .map(|day| day.completion.max(0) as f32)
             .collect()
     }
+
+    /// Main chart series for the selected metric. Spend is returned in cents
+    /// so the axis and tooltip can format currency without losing precision.
+    pub fn metric_series(payload: &UsagePayload, metric: UsageMetric) -> Vec<f64> {
+        payload
+            .days
+            .iter()
+            .map(|day| match metric {
+                UsageMetric::Requests => day.requests.max(0) as f64,
+                UsageMetric::Tokens => {
+                    day.prompt.max(0).saturating_add(day.completion.max(0)) as f64
+                }
+                UsageMetric::Spend => day.cost_cents.max(0) as f64,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -181,6 +251,7 @@ struct UsageWire {
     usage_models: Vec<UsageModel>,
     providers: Vec<UsageProvider>,
     usage_providers: Vec<UsageProvider>,
+    per_day_model: Vec<UsageDayModel>,
 }
 
 fn parse_analytics(data: &serde_json::Value) -> Result<UsageWire, String> {
@@ -278,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_window_resets_payload_and_clamps() {
+    fn switching_window_resets_payload_and_accepts_custom_ranges() {
         let mut state = UsageState {
             payload: Some(UsagePayload::default()),
             ..Default::default()
@@ -287,6 +358,39 @@ mod tests {
         assert_eq!(state.selected_days, 365);
         assert!(state.payload.is_none());
         state.select_days(1);
-        assert_eq!(state.selected_days, 90);
+        assert_eq!(state.selected_days, 1);
+        state.select_days(30);
+        assert_eq!(state.selected_days, 30);
+        state.select_days(0);
+        assert_eq!(state.selected_days, 1);
+        state.select_days(5000);
+        assert_eq!(state.selected_days, 730);
+    }
+
+    #[test]
+    fn metric_series_map_requests_tokens_and_spend() {
+        let payload = UsagePayload {
+            days: vec![UsageDay {
+                day: "2026-12-11".into(),
+                requests: 7,
+                prompt: 100,
+                completion: 50,
+                cost_cents: 25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            UsageState::metric_series(&payload, UsageMetric::Requests),
+            vec![7.0]
+        );
+        assert_eq!(
+            UsageState::metric_series(&payload, UsageMetric::Tokens),
+            vec![150.0]
+        );
+        assert_eq!(
+            UsageState::metric_series(&payload, UsageMetric::Spend),
+            vec![25.0]
+        );
     }
 }

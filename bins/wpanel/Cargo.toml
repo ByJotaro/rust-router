@@ -1,0 +1,10 @@
+[package]
+name = "wpanel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rr-wui = { path = "../../crates/wui" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

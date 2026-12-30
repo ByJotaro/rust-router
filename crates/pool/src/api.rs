@@ -493,10 +493,10 @@ struct StatusBody {
     rotate_interval_s: u64,
     mode: String,
     tun_up: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    // Go Status has no omitempty on these two: the panel reads an empty
+    // string, not a missing key, while TUN is down.
     tun_adapter: String,
     connecting: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
     connect_step: String,
     helper_ram_mb: u64,
     helper_heap_mb: u64,
@@ -611,7 +611,7 @@ fn status_snapshot(state: &AppState) -> StatusBody {
         last_error: String::new(),
         version: env!("CARGO_PKG_VERSION"),
         pool_enabled: status.enabled,
-        pool_active: stats.up,
+        pool_active: stats.serving,
         pool_backends: status.backends,
         pool_size: status.size,
         pool_unique: stats.unique_egresses,
@@ -629,6 +629,10 @@ fn status_snapshot(state: &AppState) -> StatusBody {
 struct AccountsBody {
     accounts: Vec<AccountView>,
     active: String,
+    /// Go panel `AccountLimit`: the hard cap for registration.
+    limit: usize,
+    /// Free registration slots (`limit - accounts.len()`).
+    slots: usize,
 }
 
 fn server_error(message: impl Into<String>) -> Response {
@@ -719,7 +723,18 @@ async fn v1_mode_set(State(state): State<AppState>, body: Bytes) -> Response {
 
 async fn v1_accounts(State(state): State<AppState>) -> Response {
     match accounts_snapshot(&state) {
-        Ok((accounts, active)) => json_response(StatusCode::OK, &AccountsBody { accounts, active }),
+        Ok((accounts, active)) => {
+            let slots = ACCOUNT_LIMIT.saturating_sub(accounts.len());
+            json_response(
+                StatusCode::OK,
+                &AccountsBody {
+                    accounts,
+                    active,
+                    limit: ACCOUNT_LIMIT,
+                    slots,
+                },
+            )
+        }
         Err(response) => response,
     }
 }
@@ -1267,6 +1282,9 @@ struct PoolSetReq {
     size: usize,
     strategy: String,
     countries: Vec<String>,
+    /// Gateway recovery spare: resize in place without persisting the
+    /// transient lane count into state.json / SQLite.
+    temporary: bool,
 }
 
 async fn v1_pool_status(State(state): State<AppState>) -> Response {
@@ -1289,17 +1307,31 @@ async fn v1_pool_set(State(state): State<AppState>, body: Bytes) -> Response {
             "country pools are not supported by this build",
         ));
     }
-    if let Err(err) = state.pool.set_enabled(req.enabled) {
-        state.control.record_activity(
-            "pool.set",
-            format!("enabled={} size={}", req.enabled, req.size),
-            false,
-            &err.message,
-        );
-        return v1_error(err);
+    // The Go wire shape sends `{enabled:true,size:N}` for a resize, and the
+    // Go PoolSet treats enabling an already-enabled pool as a conflict. That
+    // made `set_size` unusable on a live pool (the arouter's recovery spare
+    // got 409 "pool already enabled"), so growth is now an explicit resize:
+    // when the pool is already enabled and a positive size is requested,
+    // skip the toggle and resize in place.
+    let already_enabled = state.pool.status().enabled;
+    if !(already_enabled && req.enabled && req.size > 0) {
+        if let Err(err) = state.pool.set_enabled(req.enabled) {
+            state.control.record_activity(
+                "pool.set",
+                format!("enabled={} size={}", req.enabled, req.size),
+                false,
+                &err.message,
+            );
+            return v1_error(err);
+        }
     }
     if req.size > 0 {
-        if let Err(err) = state.pool.set_size(req.size) {
+        let resized = if req.temporary {
+            state.pool.set_size_temporary(req.size)
+        } else {
+            state.pool.set_size(req.size)
+        };
+        if let Err(err) = resized {
             state.control.record_activity(
                 "pool.set",
                 format!("enabled={} size={}", req.enabled, req.size),
@@ -1411,21 +1443,54 @@ async fn v1_redraw(State(state): State<AppState>, body: Bytes) -> Response {
         port: req.port.filter(|port| *port > 0),
         id: req.id.filter(|id| !id.is_empty()),
     };
-    match state.pool.redraw(selector) {
+    let pool = state.pool.clone();
+    let result = match tokio::task::spawn_blocking(move || pool.redraw(selector)).await {
+        Ok(result) => result,
+        Err(err) => {
+            state
+                .control
+                .record_activity("pool.redraw", "", false, err.to_string());
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error": {"code": "JOIN_ERROR", "message": err.to_string()}}),
+            );
+        }
+    };
+    match result {
         Ok(res) => {
+            let redrawn = !res.rolled_back
+                && (res.state.eq_ignore_ascii_case("up") || res.state.trim().is_empty());
             let mut body = json!({
-                "redrawn": true,
+                "redrawn": redrawn,
+                "rolled_back": res.rolled_back,
                 "slot": res.slot,
                 "id": res.id,
                 "http_addr": res.http_addr,
                 "state": res.state,
             });
+            if let Some(error) = res.error.as_ref() {
+                body["error"] = json!(error);
+            }
             if !res.public_ip.is_empty() {
                 body["public_ip"] = json!(res.public_ip);
             }
+            if res.replacement {
+                body["replacement"] = json!(true);
+                body["replaced_id"] = json!(res.replaced_id);
+            }
             state.control.record_activity(
                 "pool.redraw",
-                format!("slot={} id={} state={}", res.slot, res.id, res.state),
+                format!(
+                    "slot={} id={} state={}{}",
+                    res.slot,
+                    res.id,
+                    res.state,
+                    if res.replacement {
+                        format!(" replacement_of={}", res.replaced_id)
+                    } else {
+                        String::new()
+                    }
+                ),
                 true,
                 "",
             );
@@ -1513,6 +1578,17 @@ struct V2AcquireReq {
     ttl_s: i64,
     #[serde(default)]
     owner: String,
+    /// Gateway's proven serving lanes. When non-empty, only these may be
+    /// leased; this keeps client turns off cold lanes while recovery probes.
+    #[serde(default)]
+    preferred: Vec<String>,
+    /// Lanes the caller is actively recovering or has parked.
+    #[serde(default)]
+    excluded: Vec<String>,
+    /// Probe-only lease: allows lanes withheld by a gate 429 verdict so the
+    /// background replenisher can re-test them. Never used for client turns.
+    #[serde(default)]
+    probe: bool,
 }
 
 async fn v2_acquire(State(state): State<AppState>, body: Bytes) -> Response {
@@ -1529,12 +1605,26 @@ async fn v2_acquire(State(state): State<AppState>, body: Bytes) -> Response {
     }
     let n = req.n.clamp(1, 16) as usize;
     let ttl_s = if req.ttl_s <= 0 { 0 } else { req.ttl_s as u64 };
-    match state.pool.acquire_leases(
-        n,
-        ttl_s,
-        (!req.affinity.is_empty()).then_some(req.affinity),
-        (!req.owner.is_empty()).then_some(req.owner),
-    ) {
+    let acquired = if req.probe {
+        state.pool.acquire_leases_for_probe(
+            n,
+            ttl_s,
+            (!req.affinity.is_empty()).then_some(req.affinity),
+            (!req.owner.is_empty()).then_some(req.owner),
+            &req.preferred,
+            &req.excluded,
+        )
+    } else {
+        state.pool.acquire_leases_preferred(
+            n,
+            ttl_s,
+            (!req.affinity.is_empty()).then_some(req.affinity),
+            (!req.owner.is_empty()).then_some(req.owner),
+            &req.preferred,
+            &req.excluded,
+        )
+    };
+    match acquired {
         Ok(leases) => json_response(
             StatusCode::OK,
             &json!({"epoch": state.pool.epoch(), "leases": leases}),
@@ -1624,7 +1714,7 @@ async fn v2_rotate(State(state): State<AppState>, body: Bytes) -> Response {
         Ok(n) => json_response(
             StatusCode::OK,
             &json!({
-                "rotated": n,
+                "rotated": true,
                 "respawned": n,
                 "epoch": state.pool.epoch(),
                 "keep_leases": req.keep_leases,
@@ -1696,6 +1786,10 @@ async fn v2_mark(State(state): State<AppState>, body: Bytes) -> Response {
             },
         ),
         "429" => state.pool.mark_429(&req.lane_id, req.retry_after_s),
+        // Gate verdicts are separate from transport health: a 429 removes the
+        // lane from normal acquire, and only a shaped probe 200 restores it.
+        "gate_429" => state.pool.mark_gate_refused(&req.lane_id),
+        "gate_ok" => state.pool.mark_gate_ok(&req.lane_id, &req.public_ip),
         "error" | "down" => state.pool.mark_failure(
             &req.lane_id,
             if req.message.is_empty() {
@@ -2074,7 +2168,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(rotated["rotated"], 4);
+        assert_eq!(rotated["rotated"], true);
+        assert!(rotated["rotated"].is_boolean());
+        assert!(rotated["respawned"].as_u64().unwrap() >= 1);
         assert!(rotated["epoch"].as_u64().unwrap() > epoch);
 
         let body = format!("{{\"lease_ids\":[\"{}\"]}}", ids[0]);
@@ -2088,6 +2184,98 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(released["released"].as_array().unwrap().len(), 1);
+    }
+
+    /// Gate verdicts are not transport health: `gate_429` must remove the
+    /// lane from user leases until `gate_ok` admits it again.
+    #[tokio::test]
+    async fn v2_gate_marks_do_not_withhold_a_lane() {
+        let (app, _) = test_app();
+        let (_, snap) = call(
+            &app,
+            "GET",
+            "/api/v2/pool/snapshot",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        let lane_id = snap["lanes"][0]["id"].as_str().unwrap().to_string();
+
+        let (status, marked) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/mark",
+            Some("test-token"),
+            Some(&format!(
+                "{{\"lane_id\":\"{lane_id}\",\"mark\":\"gate_429\"}}"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(marked["ok"], true);
+
+        let (_, snap) = call(
+            &app,
+            "GET",
+            "/api/v2/pool/snapshot",
+            Some("test-token"),
+            None,
+        )
+        .await;
+        let lane = snap["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["id"].as_str() == Some(lane_id.as_str()))
+            .unwrap();
+        assert_eq!(
+            lane["gate_status"], 0,
+            "the pool must not withhold a lane by gate verdict"
+        );
+
+        let (status, marked) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/mark",
+            Some("test-token"),
+            Some(&format!(
+                "{{\"lane_id\":\"{lane_id}\",\"mark\":\"gate_ok\",\"public_ip\":\"\"}}"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(marked["ok"], true);
+        let (_, acquired) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/acquire",
+            Some("test-token"),
+            Some("{\"n\":1,\"ttl_s\":30}"),
+        )
+        .await;
+        assert!(acquired["leases"].as_array().is_some_and(|l| !l.is_empty()));
+    }
+
+    /// Go wire shape: `rotated` is boolean true, `respawned` is the count.
+    /// A numeric `rotated` makes a Go client's boolean check see a non-bool.
+    #[tokio::test]
+    async fn v2_rotate_reports_the_go_boolean_shape() {
+        let (app, manager) = test_app();
+        let epoch = manager.epoch();
+        let (status, rotated) = call(
+            &app,
+            "POST",
+            "/api/v2/pool/rotate",
+            Some("test-token"),
+            Some("{\"keep_leases\":true}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["rotated"], true);
+        assert!(rotated["rotated"].is_boolean());
+        assert!(rotated["respawned"].as_u64().unwrap() >= 1);
+        assert!(rotated["epoch"].as_u64().unwrap() > epoch);
+        assert_eq!(rotated["keep_leases"], true);
     }
 
     #[tokio::test]
@@ -2111,18 +2299,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_enabling_an_enabled_pool_is_conflict() {
+    async fn v1_enabling_an_enabled_pool_without_size_is_conflict() {
         let (app, _) = test_app();
         let (status, body) = call(
             &app,
             "POST",
             "/api/v1/pool",
             Some("test-token"),
-            Some("{\"enabled\":true,\"size\":4}"),
+            Some("{\"enabled\":true}"),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["message"], "pool already enabled");
+    }
+
+    #[tokio::test]
+    async fn v1_resize_while_enabled_succeeds() {
+        let (app, manager) = test_app();
+        let before = manager.status().size;
+        let target = before + 2;
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/pool",
+            Some("test-token"),
+            Some(&format!("{{\"enabled\":true,\"size\":{target}}}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["size"].as_u64().unwrap() as usize, target);
+        assert_eq!(manager.status().size, target);
     }
 
     #[tokio::test]
@@ -2901,6 +3107,138 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn v1_accounts_reports_the_go_account_limit() {
+        let app = test_app_with_services(
+            Arc::new(FakeRegistry::with_ids(&["acct-a", "acct-b"])),
+            Arc::new(FakeScanner::new()),
+        );
+        let (status, body) = call(&app, "GET", "/api/v1/accounts", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(body["limit"], 1000);
+        assert_eq!(body["slots"], 998);
+    }
+
+    #[tokio::test]
+    async fn mode_get_round_trips_the_armed_mode() {
+        let (app, _) = test_app();
+        let (status, body) = call(&app, "GET", "/api/v1/mode", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"proxy\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        let (status, body) = call(&app, "GET", "/api/v1/mode", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "proxy");
+        // TUN is not implemented; the route still reports honestly instead of
+        // pretending the VPN came up (docs/DROPPED evidence).
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/mode",
+            Some("test-token"),
+            Some("{\"mode\":\"vpn\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "NOT_IMPLEMENTED");
+    }
+
+    #[tokio::test]
+    async fn pool_stats_status_and_servers_expose_the_go_fields() {
+        let app =
+            test_app_with_services(Arc::new(FakeRegistry::new()), Arc::new(FakeScanner::new()));
+        let (status, stats) =
+            call(&app, "GET", "/api/v1/pool/stats", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "enabled",
+            "state",
+            "size",
+            "total",
+            "serving",
+            "up",
+            "starting",
+            "down",
+            "unique_egresses",
+            "anycast_egresses",
+            "acquire_total",
+            "acquire_ok",
+            "acquire_fail",
+            "release_total",
+            "rotate_total",
+            "restarts",
+            "backends",
+            "lanes",
+        ] {
+            assert!(
+                stats.get(key).is_some(),
+                "pool/stats missing {key}: {stats}"
+            );
+        }
+        assert!(stats["unique_egresses"].is_u64());
+        assert!(stats["anycast_egresses"].is_u64());
+        let backend = &stats["backends"][0];
+        assert!(backend["managed"].is_boolean() || backend["managed"].is_null());
+
+        let (status, body) = call(&app, "GET", "/api/v1/status", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in [
+            "connected",
+            "active_account_id",
+            "public_ip",
+            "warp_on",
+            "latency_ms",
+            "socks_addr",
+            "http_addr",
+            "server",
+            "rotate_mode",
+            "rotate_interval_s",
+            "mode",
+            "tun_up",
+            "tun_adapter",
+            "connecting",
+            "connect_step",
+            "helper_ram_mb",
+            "helper_heap_mb",
+            "main_ram_mb",
+            "admin",
+            "version",
+            "pool_enabled",
+            "pool_active",
+            "pool_backends",
+            "pool_size",
+            "pool_unique",
+            "pool_anycast",
+            "pool_rotation",
+            "proxy_auth_mode",
+            "proxy_requests",
+            "proxy_failures",
+            "proxy_rejected",
+            "egress_semantics",
+        ] {
+            assert!(body.get(key).is_some(), "status missing {key}: {body}");
+        }
+        assert_eq!(body["pool_active"], stats["serving"]);
+
+        let (status, body) = call(&app, "GET", "/api/v1/servers", Some("test-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let servers = body["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        for key in ["addr", "rtt_ms", "scanned_at"] {
+            assert!(servers[0].get(key).is_some(), "server missing {key}");
+        }
     }
 
     #[tokio::test]

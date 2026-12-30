@@ -12,7 +12,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
-// Same spec as D:/src/ai-router/internal/route/transport_cli.go cliHelloSpec().
+// Same spec as the legacy Go ai-router cliHelloSpec().
 func cliHelloSpec() *utls.ClientHelloSpec {
 	return &utls.ClientHelloSpec{
 		CipherSuites: []uint16{4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393,

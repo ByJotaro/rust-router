@@ -1,244 +1,206 @@
 # rust-router
 
-Rust rewrite of the two local routing daemons from the `ai-router` and
-`warp-router` stacks, plus a native control panel. The target is **one process
-per daemon, no sidecar, no WebView, no live-stack coupling**, on Windows and
-Linux.
+A Rust workspace for running an OpenAI-compatible gateway and an egress pool
+behind it:
 
-The core data path is implemented and verified against a copy of the live
-config on test ports. The remaining gaps are listed explicitly in the
-[implemented surface](#implemented-surface) table; this is not a claim of
-complete Go admin-API parity.
+- **`arouter`** — OpenAI-compatible HTTP gateway, provider router, response
+  relay, request ledger, and control/UI API.
+- **`wrouter`** — egress pool daemon: lanes, leases, rotation, health probes,
+  and the v1/v2 pool control API.
+- **`panel`** — native desktop client (`egui`) for the gateway and pool
+  control surfaces.
+- **Support crates/binaries** — gate transport and request shaping, response
+  adapter, control-plane storage, WARP transport, UI/widget libraries, and
+  diagnostic tools.
 
-Acceptance is **not** the parity matrix and not a "port complete" claim. The
-normative rule is [`docs/PORTING-RULES.ru.md`](docs/PORTING-RULES.ru.md): a
-surface is accepted only after G0 migration audit, G1 contract judge (green on
-Rust, red on mutation) and G2 executable counterexample search. See
-[`port/`](port/) for the lock, contracts and judge layout.
+Repository: <https://github.com/ByJotaro/rust-router>
 
-Live cutover is a deliberate operator action
-(see [Live cutover](#live-cutover)); tests and agents never bind live ports.
+## Workspace layout
 
-## Target architecture
+| Path | Role |
+|---|---|
+| `bins/arouter` | Gateway daemon (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, UI/control API) |
+| `bins/wrouter` | Pool daemon (`/api/v1/pool/*`, `/api/v2/pool/*`, lane drivers) |
+| `bins/panel` | Native panel binary |
+| `bins/wpanel` | Pool-oriented widget binary |
+| `bins/mockup` | Standalone mock upstream used by examples and tests |
+| `crates/gateway` | Gateway routing, streaming, tools, ledger, UI API, embedded mock |
+| `crates/pool` | Lane manager, pool API, static/mock drivers, leases |
+| `crates/gate` | Gate transport, CLI-shaped TLS, headers, session and error classes |
+| `crates/responses` | OpenAI Responses API adapter |
+| `crates/warp` | WARP/WireGuard data plane and proxy frontends |
+| `crates/store`, `crates/control` | Config, SQLite stores, keys, quotas, idempotency |
+| `crates/net`, `crates/common` | Framing/transport helpers and shared DTOs |
+| `crates/ui`, `crates/wui` | Panel and widget UI crates |
+| `examples/` | Isolated mock and static-pool configuration examples |
+| `docs/` | Wire contracts, security policy, port policy, adapter notes |
+| `packaging/` | Linux install/systemd packaging files |
 
-```text
-OpenAI SDK / OMP / client
-          |
-          v
-  arouter :19001 (test)     OpenAI-compatible gateway; :9001 after cutover
-  arouter :19002 (test)     authenticated panel/UI API; :9002 after cutover
-          |
-          +--> configured provider base_url (mock :19100 on the test stand)
-          +--> live `transport: gate` (opencode free tier, HTTP/2 TLS)
+## Requirements
 
-panel (egui process) --HTTP/SSE--> arouter :19002
-pool clients --------HTTP--------> wrouter :18787   control API v1/v2
-                                      |
-                                      +--> mock/static lanes
-                                      +--> WARP lanes, one process
-                                           (static mihomo lanes + one-process WARP;
-                                            MASQUE/TUN not wired)
-```
-
-- **arouter** owns the OpenAI gateway, provider routing, response relay,
-  request ledger, and the panel-facing snapshot/events/actions API.
-- **wrouter** owns the egress pool: lanes, leases, rotation, events, and the
-  Go-compatible `/api/v1/pool/*` plus the additive `/api/v2/pool/*` contract.
-- **panel** is a separate native client. It reads the arouter UI API and
-  renders with egui. It is not embedded in either daemon and is not a Wails
-  application.
-- There is no helper/sidecar process in the target design. Mock mode is a
-  local test driver, not a production transport.
-
-The measured one-process WARP stand, including the one-command launcher and
-its exact verification numbers, is in
-[`docs/WARP_STAND.md`](docs/WARP_STAND.md).
-
-## Implemented surface
-
-This table is intentionally narrower than the plan. If a subsystem is listed
-as pending, do not assume it exists because a route or struct is present.
-
-| Component | Implemented now | Pending / not wired |
-|---|---|---|
-| `bins/arouter` | `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `/healthz`; streaming and non-streaming relay (gate SSE is reassembled for `stream:false`); legacy token auth plus scoped virtual keys with model allow-lists, daily request/token quotas and concurrency caps; optional request idempotency; SQLite (default), JSONL or tee ledger; per-provider price table computes integer `cost_cents`; embedded mock provider; live `transport: gate` provider path with pool acquire/release/redraw; UI snapshot/events/actions endpoint; per-key lifetime USD budget; durable SQLite control plane (keys, quotas, idempotency); request journal with detail/export/clear, usage analytics and egress events; provider CRUD, model sync/test, reasoning and retired-model controls, header/log overrides, healthchecks; routing strategies, provider combos and a resident-config editor over an embedded native config file; Responses upstream mode; Go admin routes `/admin/pool`, `/admin/pool/rotate`, `/admin/reload-book` (live wrouter refresh), `/admin/rotate`, `/admin/bypass*` (bypass sweep subsystem), plus the admin diagnostics `/admin/status`, `/stats`, `/health`, `/health/test`, `/usage`, `/daily`, `/requests`, `/requests/{id}`, `/proxies`, `/config`; removed module/DeepAI/OpenCode/proxy-connect subsystems answer structured 501s | Global config hot-reload, the individual Go Wails UI route table, full Responses input-item coverage |
-| `bins/wrouter` | Control API v1/v2; loopback bearer auth; v1 pool status/acquire/release/rotate/redraw/retunnel/stats/health; v2 snapshot/acquire/heartbeat/release/leases/rotate/events/mark; `mock`, `static` and `warp` drivers; one-process WARP lanes with HTTP/SOCKS fronts and SOCKS5 UDP ASSOCIATE or Shadowsocks UDP carriers; redraw avoids the previous account; account registry with create/activate/delete/rotate/swap-IP and an auto-rotation ticker; measured endpoint scanner with cached selection; HTTP/SOCKS proxy authentication and connection caps; epoch and event ring; full live-config pool observed on the dev machine (230 lanes / 164 distinct `/64`; no retained artifact) | MASQUE/TUN modes, full AS13335 sweep, Go admin-API breadth, child-process supervision |
-| `bins/panel` | Native egui shell; `--demo`, `--headless`, live `--api` mode; snapshot + SSE + action client; Overview, Providers (add, detail, inline config edit/delete/test, bulk key add/enable/default, model sync/reasoning, healthcheck), Keys (create/quota/revoke/test), Pool, Network (accounts/servers/pool, rotate/swap/delete), Journal, Usage, Combos, Config editor, Bypass catalog, Logs, Settings screens; RU/EN switch; headless memory report; Windows tray icon with close-to-tray; Settings autostart toggle for `scripts/start-rust-stack.ps1` (`--stack-script`; Windows HKCU Run, Linux XDG `.desktop`) | Bypass live run/apply controls in the panel (the catalog is read-only; the gateway's bypass subsystem is separate) |
-| `crates/store` | YAML config schemas for both daemons, SQLite schema, retention, read-only Go `state.db` importer, `StoreLedger`, durable control store, tests | wrouter does not use the SQLite store yet |
-| `crates/gate` | Gate transport, shape, session/error classes, probes; live `transport: gate` path through arouter | Direct transport remains available for non-gate providers |
-| `crates/net` | Proxy CONNECT and raw HTTP framing primitives | Used by the gate transport; pool front uses its own framing |
-| `crates/warp` | One-process WARP tunnels (boringtun + smoltcp), HTTP/SOCKS5 CONNECT fronts, SOCKS5 UDP ASSOCIATE and Shadowsocks UDP transports, registration, retunnel/redraw, spare-account rotation; live-verified | MASQUE, TUN/VPN, separate activation slots |
-| `crates/control`, `crates/responses` | Virtual keys, quota admission, idempotency, Responses <-> Chat translation, durable SQLite control state wired into arouter | Full Responses input-item parity |
-
-When the arouter UI snapshot's additive `unavailable` list names a subsystem,
-that is a real state, not a rendering placeholder. The current panel ignores
-unknown JSON fields, so it may render the same subsystem as zero/empty; treat
-that as unavailable, not healthy.
+- Rust **1.85 or newer** (the CI workflow uses a stable toolchain with
+  `rustfmt` and `clippy`).
+- Linux desktop builds need the X11/Wayland, OpenGL, fontconfig, and related
+  development packages installed by `.github/workflows/ci.yml`.
+- For the isolated stack smoke script: `bash`, `curl`, and the built binaries.
+- No external database is required; state is stored in per-data-root SQLite
+  databases and JSON/JSONL files.
 
 ## Build
 
-Requirements: Rust with the Windows GNU toolchain on Windows, plus the
-toolchain paths used by the scripts. The repository contains all build inputs;
-build artifacts go to `dist/` and `D:/OMP_TMP/rr-target-main`, test/stand
-state goes to `D:/OMP_TMP/rust-router-*`, and each process takes an explicit
-`--data-root` for runtime data.
+```bash
+cargo build --workspace --release
+```
 
-Windows (PowerShell, from the repository root):
+or use the helper scripts, which copy the main binaries into `dist/`:
+
+```bash
+scripts/build.sh
+```
 
 ```powershell
 .\scripts\build.ps1
 ```
 
-Linux:
+The release build produces `arouter`, `wrouter`, `panel`, `mockup`, and the
+supporting workspace binaries under `target/release/` (or your configured
+`CARGO_TARGET_DIR`).
+
+## Quick start (isolated mock stand)
+
+The examples bind loopback test ports only and use obvious placeholder tokens.
+They never need real provider credentials.
 
 ```bash
-./scripts/build.sh
+# terminal 1: pool control plane with synthetic mock lanes
+cargo run -p wrouter -- \
+  --config examples/wrouter.yaml \
+  --data-root .run/examples/wrouter
+
+# terminal 2: gateway + panel API + embedded mock upstream
+cargo run -p arouter -- \
+  --config examples/arouter.yaml \
+  --data-root .run/examples/arouter
 ```
 
-Plain Cargo from the repository root:
+Check the pool and gateway:
 
 ```bash
-cargo build --workspace
+curl -sS http://127.0.0.1:18787/healthz
+curl -sS -H "Authorization: Bearer test-only-wrouter-token" \
+  http://127.0.0.1:18787/api/v2/pool/snapshot
+
+curl -sS http://127.0.0.1:19001/healthz
+curl -sS -H "Authorization: Bearer test-only-admin-token" \
+  http://127.0.0.1:19001/v1/models
+
+curl -sS -H "Authorization: Bearer test-only-admin-token" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mock","messages":[{"role":"user","content":"ping"}]}' \
+  http://127.0.0.1:19001/v1/chat/completions
 ```
 
-The build produces `arouter`, `wrouter`, `panel`, and `mockup` in the Cargo
-target directory; `scripts/build.ps1` additionally copies them to `dist/`.
+A scoped virtual key is configured in `examples/arouter.yaml` for external
+OpenAI-compatible clients:
 
-## Test
+```bash
+curl -sS -H "Authorization: Bearer sk-test-demo" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mock-text","messages":[{"role":"user","content":"ping"}]}' \
+  http://127.0.0.1:19001/v1/chat/completions
+```
 
-The checked-in gate is:
+Run the native panel headlessly against the stand or in demo mode:
+
+```bash
+cargo run -p panel -- --api http://127.0.0.1:19002 --token test-only-ui-token --headless --frames 3
+cargo run -p panel -- --mock --headless --frames 3
+```
+
+The full mock/static stand notes, including the static lane front-probe
+requirements, are in [`examples/README.md`](examples/README.md).
+
+## Pool and gate overview
+
+`wrouter` exposes a bearer-protected loopback control API:
+
+- `GET /health`, `/healthz`
+- v1: `GET /api/v1/pool`, `/api/v1/pool/health`, `/api/v1/pool/stats`;
+  lease/rotate/redraw/retunnel operations under `/api/v1/pool/*`
+- v2: `GET /api/v2/pool/snapshot`, `/api/v2/pool/leases`,
+  `/api/v2/pool/events`; `POST /api/v2/pool/acquire`, `/heartbeat`,
+  `/release`, `/mark`, `/rotate`
+
+A `wrouter` static lane is an operator-managed HTTP/SOCKS proxy front that
+already exists on loopback or another network. The static driver probes each
+lane through that front (Cloudflare trace over the HTTP proxy or a SOCKS5
+CONNECT) and only marks it `up` after a valid trace response. A lane whose
+front is missing or unreachable stays down.
+
+`arouter` can attach to the pool with `pool_url`, `pool_token`, and
+`pool_api: v1` or `v2` in its configuration. Providers with
+`transport: gate` use the shaped gate client and acquire/release a pool lane
+per attempt. Gate providers require an **HTTPS** `base_url`; plaintext HTTP is
+rejected for gate transport. Providers with `transport: direct` call their
+configured endpoint directly and do not lease pool lanes.
+
+Provider credentials, admin tokens, UI tokens, pool tokens, and virtual-key
+secrets belong in local configuration/environment files that are not
+committed. The tokens in `examples/` are placeholders for loopback tests only.
+
+## HTTP surface summary
+
+`arouter` gateway:
+
+- `GET /healthz`
+- `GET /v1/models`
+- `POST /v1/chat/completions` (non-streaming JSON and SSE)
+- `POST /v1/responses` (Responses API adapter)
+- `GET /api/v1/ui/snapshot` and `/api/v1/ui/actions` on the UI/control
+  listener
+
+Authentication accepts the configured admin bearer, provider keys where
+applicable, and scoped virtual keys for OpenAI-compatible client calls.
+Streaming supports tool-call deltas, termination markers, and the
+non-streaming reassembly path used by gate transport. See
+[`docs/CONTRACTS.md`](docs/CONTRACTS.md),
+[`docs/CONTROL.md`](docs/CONTROL.md), and
+[`docs/RESPONSES.md`](docs/RESPONSES.md).
+
+## Verification
+
+Local checks used by this workspace and its CI workflow:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1
+cargo build --workspace --release
 ```
 
-On Windows run the same sequence with `.\scripts\check.ps1`. For a single
-component, use the package name, for example:
+After building binaries, the isolated stack smoke test can be run on Unix-like
+shells (it starts only its own test processes and refuses live/reserved ports):
 
 ```bash
-cargo test -p rr-store
-cargo test -p rr-pool
-cargo test -p rr-gateway
+cargo build -p arouter -p wrouter -p panel
+bash scripts/ci-smoke.sh target/debug
 ```
 
-The integration stands use loopback only and explicit data roots. See
-[`docs/RUNBOOK.md`](docs/RUNBOOK.md) for the one-command mock stand and the
-static-pool variant.
-
-## Test ports and the no-live rule
-
-The live stack is **off-limits** to this repository's processes, tests,
-scripts, and examples:
-
-```text
-9001, 8787, 8750-8769, 8250-8269, 17890, 1080, 8118
-```
-
-Use the test block only:
-
-| Service | Port |
-|---|---:|
-| `wrouter` control API | `18787` |
-| `wrouter` proxy/lane listeners (optional) | `28000-28099` |
-| `arouter` gateway | `19001` |
-| `arouter` admin/UI API | `19002` |
-| mock upstream | `19100` |
-| ephemeral unit-test servers | `29000-29999` |
-
-All listeners bind `127.0.0.1`. Each process gets its own `--data-root` under
-`.run/<name>/`; a test process must never be pointed at the live config, the
-live `state.db`, or a live listener. `wrouter` refuses the forbidden ports and
-non-loopback control binds unless `api.allow_lan: true` is explicitly set.
-`arouter` does not yet enforce the port denylist itself; its launch scripts and
-the operator must. The optional wrouter proxy front is loopback-only and has
-`auth_mode: token` (live-compatible bearer) or `loopback`; keep it on loopback.
-
-## Data roots
-
-Runtime state is per-process and disposable for tests:
-
-```text
-.run/
-  arouter/
-    arouter.db                 # SQLite ledger (default --ledger sqlite)
-    gateway-ledger.jsonl       # JSONL ledger (--ledger jsonl or both)
-  wrouter/
-    api.token                  # generated when no token is configured
-  docs-.../                    # example stand roots created by the runbook
-```
-
-`arouter --ledger sqlite|jsonl|both|none` selects the request ledger; the
-default is SQLite at `<data-root>/arouter.db`. Virtual-key quota, spend and
-idempotency state live in the default SQLite control store and survive a
-restart. The wrouter SQLite/state importer is available as a library, not as a
-daemon migration path yet.
-
-## Repository layout
-
-```text
-bins/arouter        OpenAI-compatible gateway binary
-bins/wrouter        pool control daemon binary
-bins/panel          native egui panel binary
-bins/mockup         standalone fake OpenAI upstream for tests
-crates/common       shared wire DTOs (Lane, LaneState, GateErrorKind, ...)
-crates/store        config schemas, SQLite schema, retention, importer
-crates/net          proxy CONNECT and HTTP/1.1 framing
-crates/gate         gate transport, request shape, session/error classes
-crates/pool         lanes, leases, rotation, pool API implementation
-crates/gateway      OpenAI gateway, routing, SSE/tool relay, UI API
-crates/ui           panel model and egui application
-crates/control      virtual keys, quota admission, idempotency
-crates/responses    Responses <-> Chat translation and event encoding
-crates/warp         WARP dataplane library (in progress)
-docs/               contracts, ports, runbook, security, maps, drop log
-examples/           test-stand YAML configurations
-```
+See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the Linux and
+Windows check matrix, headless panel smoke, and Linux stack smoke.
 
 ## Documentation
 
-- [`docs/PLAN.md`](docs/PLAN.md) - phases, ownership, acceptance gates.
-- [`docs/PORTS.md`](docs/PORTS.md) - test and live port map.
-- [`docs/CONTRACTS.md`](docs/CONTRACTS.md) - frozen pool and UI wire contracts.
-- [`docs/RUNBOOK.md`](docs/RUNBOOK.md) - isolated stand, panel, static pool,
-  and the two-daemon migration procedure.
-- [`docs/SECURITY.md`](docs/SECURITY.md) - auth, loopback, caps, redaction,
-  URL policy, and token rotation.
-- [`docs/DROPPED.md`](docs/DROPPED.md) - intentional drops and deferred work
-  with code evidence.
-- [`docs/TLS_OPTIONS.md`](docs/TLS_OPTIONS.md) - gate TLS engine research.
-- [`examples/README.md`](examples/README.md) - runnable test configurations.
+- [`examples/README.md`](examples/README.md) — example configurations and isolated stands
+- [`docs/PORTS.md`](docs/PORTS.md) — test port block and reserved deployment ports
+- [`docs/CONTRACTS.md`](docs/CONTRACTS.md) — frozen pool/UI wire contracts
+- [`docs/CONTROL.md`](docs/CONTROL.md) — gateway control plane, virtual keys, quotas
+- [`docs/SECURITY.md`](docs/SECURITY.md) — trust boundaries, auth, caps, redaction
+- [`docs/RESPONSES.md`](docs/RESPONSES.md) — OpenAI Responses adapter
+- [`docs/RELEASING.md`](docs/RELEASING.md) — release checklist
+- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — third-party components
 
-## Live cutover
+## License
 
-The cutover launcher is the only supported way to put the Rust daemons on the
-live ports. It stops the Go daemons, neutralizes the five Go guard tasks
-(recording their state), keeps the existing WARP accounts and encrypted
-provider keys, waits for the initial pool sweep, then starts `wrouter`,
-`arouter` and the panel.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start-rust-stack.ps1 -StopLegacy -TakeOver
-```
-
-Rollback restores the guard tasks and the Go `ai-router` autostart, then
-starts the Go daemons when their ports are free:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rollback-go-stack.ps1
-```
-
-Do not run either script while another agent is editing the live config; the
-launcher copies `warp-router/config.yaml` and uses `ai-router/config.yaml`
-read-only. Logs and state go to `D:\rust-router` (`RR_HOME` overrides).
-
-## Status discipline
-
-- A route existing is not the same as the feature being implemented. Stub
-  routes return an explicit error or an honest empty result.
-- The panel's `unavailable` list and `ActionResult` errors are part of the
-  contract; removing a limitation without implementing it is a regression.
-- Changes to a wire field, status code, or error semantic require updating
-  `docs/CONTRACTS.md` before code.
-- No test, script, or example may touch the live ports.
+MIT. See [`LICENSE`](LICENSE). Third-party notices are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -1,5 +1,6 @@
 /target/
 /.run/
+/.tmp/
 /dist/
 __pycache__/
 *.pyc

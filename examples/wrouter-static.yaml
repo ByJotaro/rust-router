@@ -1,7 +1,10 @@
 # Static pool example: external proxy fronts that already exist on loopback.
-# No process is started for these lanes; the StaticDriver trusts public_ip and
-# does not probe the front in this build. Replace the documentation addresses
-# (203.0.113.0/24) and the front ports with the real external fronts.
+# No process is started for these lanes. The StaticDriver probes every lane
+# through the front: it sends GET http://www.cloudflare.com/cdn-cgi/trace
+# through a distinct HTTP front (or a SOCKS5 CONNECT when socks == http) and
+# requires a 200 trace response with an `ip=` line. Unreachable fronts stay
+# down. Replace the documentation addresses (203.0.113.0/24) and front ports
+# with real listeners before starting wrouter.
 api:
   host: 127.0.0.1
   port: 18787

@@ -164,26 +164,30 @@ impl GateClient {
     }
 
     pub async fn execute(&self, req: GateRequest) -> io::Result<GateResponse> {
+        self.execute_with_timeouts(req, self.timeouts).await
+    }
+
+    /// One attempt with an explicit dial budget. The sweep uses this to cut
+    /// CONNECT/TLS to 3 s after the first day-scale refusal, exactly like the
+    /// Go transport (`dialBudget = 3 s`): a silent lane must not eat the
+    /// whole sweep once the fleet is known walled. The response phase keeps
+    /// its own generous deadline.
+    pub async fn execute_with_timeouts(
+        &self,
+        req: GateRequest,
+        timeouts: GateTimeouts,
+    ) -> io::Result<GateResponse> {
         let target = match &req.proxy {
             Some(proxy) => ConnectTarget::via_proxy(proxy.clone(), req.host.clone(), req.port),
             None => ConnectTarget::direct(req.host.clone(), req.port),
         };
 
-        let connected = match tokio::time::timeout(
-            self.timeouts.connect,
-            self.transport.connect(&target),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(timeout_error(
-                    "CONNECT/TLS handshake",
-                    self.timeouts.connect,
-                ))
-            }
-        };
+        let connected =
+            match tokio::time::timeout(timeouts.connect, self.transport.connect(&target)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(timeout_error("CONNECT/TLS handshake", timeouts.connect)),
+            };
         let mut io = connected.io;
         let head = request_head_bytes(&req.method, &req.path, &req.headers)?;
 
@@ -194,29 +198,27 @@ impl GateClient {
             }
             io.flush().await
         };
-        match tokio::time::timeout(self.timeouts.write, write).await {
+        match tokio::time::timeout(timeouts.write, write).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(timeout_error("request write", self.timeouts.write)),
+            Err(_) => return Err(timeout_error("request write", timeouts.write)),
         }
 
         let mut reader = BufReader::new(io);
-        let head = match tokio::time::timeout(
-            self.timeouts.response_head,
-            read_response_head(&mut reader),
-        )
-        .await
-        {
-            Ok(Ok(head)) => head,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(timeout_error("response head", self.timeouts.response_head)),
-        };
+        let head =
+            match tokio::time::timeout(timeouts.response_head, read_response_head(&mut reader))
+                .await
+            {
+                Ok(Ok(head)) => head,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(timeout_error("response head", timeouts.response_head)),
+            };
 
         let kind = body_kind(&head)?;
         let mut body = GateBody {
             prefix: Bytes::new(),
             inner: BodyReader::new(reader, kind),
-            idle_timeout: self.timeouts.body_idle,
+            idle_timeout: timeouts.body_idle,
         };
 
         let classification = if head.status >= 400 {

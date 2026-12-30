@@ -40,6 +40,14 @@ pub fn load(path: &std::path::Path) -> Result<Converted, String> {
     Ok(converted)
 }
 
+fn is_placeholder_pool_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("test-only")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+}
+
 pub fn convert(go: &ArouterConfig) -> Converted {
     let mut warnings = Vec::new();
     let listen = format!("{}:{}", go.server.host, go.server.port);
@@ -55,8 +63,20 @@ pub fn convert(go: &ArouterConfig) -> Converted {
             if pool_url.is_none() && !p.transport.api_url.trim().is_empty() {
                 pool_url = Some(p.transport.api_url.clone());
             }
-            if pool_token.is_none() && !p.transport.token.trim().is_empty() {
-                pool_token = Some(p.transport.token.clone());
+            // First non-empty token used to win, and the `opencode` stub
+            // comes before `opencode-temp` in the YAML map, so the
+            // placeholder token masked the real one on a direct start.
+            // Prefer a real token over a placeholder.
+            let token = p.transport.token.trim();
+            if !token.is_empty()
+                && (pool_token.is_none()
+                    || pool_token
+                        .as_deref()
+                        .map(is_placeholder_pool_token)
+                        .unwrap_or(false))
+                && !is_placeholder_pool_token(token)
+            {
+                pool_token = Some(token.to_string());
             }
             if pool_api.is_empty() {
                 pool_api = if p.transport.pool_api.trim().eq_ignore_ascii_case("v2") {
@@ -146,6 +166,19 @@ pub fn convert(go: &ArouterConfig) -> Converted {
         telemetry: rr_gateway::TelemetryConfig {
             headers: go.telemetry.headers,
         },
+        resilience: rr_gateway::ResilienceConfig {
+            breaker: rr_gateway::router::BreakerPolicy {
+                max_failures: go.resilience.breaker.max_failures,
+                recovery_seconds: u64::from(go.resilience.breaker.recovery_seconds),
+                half_open_successes: go.resilience.breaker.half_open_successes,
+            },
+            lockout: rr_gateway::router::LockoutPolicy {
+                max_failures: go.resilience.lockout.max_failures,
+                window_seconds: u64::from(go.resilience.lockout.window_seconds),
+                lockout_seconds: u64::from(go.resilience.lockout.lockout_seconds),
+                probe_interval_seconds: 5,
+            },
+        },
         ..Default::default()
     };
     Converted { config, warnings }
@@ -182,16 +215,24 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         models.push("*".into());
     }
     let mut keys = decrypt_keys(name, &p.api_keys, warnings);
+    // Go `keyfeed.Merge`: the feed's second column binds a key to its own
+    // egress by SHA-256 hash, the same identity `key_proxies` uses.
+    let mut key_proxies = p.key_proxies.clone();
     match load_keys_file(&p.keys_file) {
         Ok(extra) => {
             for (key, proxy) in extra {
+                if let Some(proxy) = proxy {
+                    if valid_key_proxy(&proxy) {
+                        key_proxies
+                            .insert(rr_control::hash_secret(&key).as_str().to_string(), proxy);
+                    } else {
+                        warnings.push(format!(
+                            "provider {name}: keys_file proxy {proxy:?} is not an http(s)/socks5 URL; the key still loads without it"
+                        ));
+                    }
+                }
                 if !keys.contains(&key) {
                     keys.push(key);
-                }
-                if proxy.is_some() {
-                    warnings.push(format!(
-                        "provider {name}: keys_file proxy column is not applied; the key still loads"
-                    ));
                 }
             }
         }
@@ -200,11 +241,6 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
             p.keys_file
         )),
     }
-    if !p.key_proxies.is_empty() {
-        warnings.push(format!(
-            "provider {name}: key_proxies is not applied by the Rust runtime"
-        ));
-    }
     ProviderConfig {
         name: name.to_string(),
         base_url: p.base_url.clone(),
@@ -212,7 +248,7 @@ fn convert_provider(name: &str, p: &ProviderConf, warnings: &mut Vec<String>) ->
         api_keys: keys,
         model_map: p.model_map.clone(),
         fallbacks: p.fallback.clone(),
-        key_proxies: p.key_proxies.clone(),
+        key_proxies,
         transport: transport.to_string(),
         proxy,
         auth_mode: p.auth_mode.clone(),
@@ -275,6 +311,14 @@ fn load_keys_file(path: &str) -> Result<Vec<(String, Option<String>)>, String> {
     Ok(out)
 }
 
+/// Go `keyfeed.validProxy`: the feed only carries proxy URLs, never a bare
+/// host, so a malformed second column cannot silently become a CONNECT target.
+fn valid_key_proxy(proxy: &str) -> bool {
+    ["http://", "https://", "socks5://", "socks5h://"]
+        .iter()
+        .any(|scheme| proxy.starts_with(scheme))
+}
+
 fn is_gate_mode(mode: &str) -> bool {
     matches!(
         mode.trim().to_ascii_lowercase().as_str(),
@@ -335,7 +379,7 @@ keys:
     fn keys_file_appends_plaintext_keys() {
         let dir = tempfile::tempdir().unwrap();
         let feed = dir.path().join("keys.txt");
-        std::fs::write(&feed, "sk-one\nsk-two\t127.0.0.1:1080\n# comment\n").unwrap();
+        std::fs::write(&feed, "sk-one\nsk-two\thttp://127.0.0.1:1080\n# comment\n").unwrap();
         let yaml = format!(
             r#"
 providers:
@@ -352,10 +396,44 @@ providers:
         let out = convert(&go);
         let lane = &out.config.providers[0];
         assert_eq!(lane.api_keys, vec!["sk-base", "sk-one", "sk-two"]);
-        assert!(out
-            .warnings
-            .iter()
-            .any(|w| w.contains("keys_file proxy column")));
+        assert_eq!(
+            lane.key_proxies
+                .get(rr_control::hash_secret("sk-two").as_str())
+                .map(String::as_str),
+            Some("http://127.0.0.1:1080"),
+            "the feed's proxy column binds the key by hash"
+        );
+    }
+
+    #[test]
+    fn placeholder_pool_token_does_not_mask_the_real_one() {
+        let yaml = r#"
+providers:
+  opencode:
+    type: openai-compatible
+    base_url: https://opencode.ai
+    api_keys: [public]
+    models: [deepseek-v4.1-flash-free]
+    transport:
+      mode: gate
+      api_url: http://127.0.0.1:18787
+      token: test-only-warp-token
+  opencode-temp:
+    type: openai-compatible
+    base_url: https://opencode.ai
+    api_keys: [public]
+    models: [deepseek-v4.1-flash-free]
+    transport:
+      mode: gate
+      api_url: http://127.0.0.1:18787
+      token: real-pool-token-0123456789
+"#;
+        let go = ArouterConfig::from_yaml(yaml).unwrap();
+        let out = convert(&go);
+        assert_eq!(
+            out.config.pool_token.as_deref(),
+            Some("real-pool-token-0123456789")
+        );
     }
 
     #[test]

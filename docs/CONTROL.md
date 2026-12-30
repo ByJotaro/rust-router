@@ -5,8 +5,7 @@ Owner surface: virtual keys, quotas, idempotency, provider breakers and model
 lockouts. `rr-store`/`bins/arouter` wire this crate; they do not reimplement
 the rules.
 
-Normative source read for parity: `D:/src/ai-router/internal/{keys,breaker,
-lockout,store,gateway}` at the snapshot named in `docs/MAP_AI.md`. The Rust
+The reference behavior is the legacy Go ai-router implementation. The Rust
 crate changes only where the Go behavior is unsafe or underspecified; the
 deliberate differences are listed in 0.1 (and repeated where they matter).
 
@@ -497,12 +496,10 @@ The gateway must not map `Backend` or a key store failure to 429: only
 
 ## 9. Tests and acceptance
 
-Command (isolated target directory):
+Command:
 
-```powershell
-$env:RUSTUP_HOME='D:/Rust/rustup'; $env:CARGO_HOME='D:/Rust/cargo';
-$env:CARGO_TARGET_DIR='D:/rr-target-control';
-/d/Rust/cargo/bin/cargo.exe test -p rr-control
+```bash
+cargo test -p rr-control
 ```
 
 Coverage that must stay green:

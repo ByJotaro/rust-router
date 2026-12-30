@@ -10,8 +10,8 @@ use crate::model::{EgressEvent, RequestRow, UiAction};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LogsBranch {
-    #[default]
     Daemon,
+    #[default]
     Request,
     Egress,
 }
@@ -19,9 +19,9 @@ pub enum LogsBranch {
 impl LogsBranch {
     pub fn next(self) -> Self {
         match self {
-            Self::Daemon => Self::Request,
             Self::Request => Self::Egress,
             Self::Egress => Self::Daemon,
+            Self::Daemon => Self::Request,
         }
     }
 }
@@ -63,6 +63,13 @@ pub enum JournalSource {
 pub struct JournalState {
     pub branch: LogsBranch,
     pub filters: JournalFilters,
+    /// Local, page-scoped search. Kept separate from the server filters so
+    /// typing never fires a `query_requests`; the Query button does that.
+    pub local_q: String,
+    pub hide_ok: bool,
+    pub hide_retry: bool,
+    pub hide_warn: bool,
+    pub hide_err: bool,
     pub limit: u32,
     pub offset: u32,
     pub rows: Vec<RequestRow>,
@@ -99,6 +106,7 @@ impl JournalState {
         }
         self.rows = snap_requests.to_vec();
         self.total = snap_total;
+        self.offset = 0;
         self.next_offset = None;
         self.error = None;
     }
@@ -151,9 +159,17 @@ impl JournalState {
         match parse_page_full(data) {
             Ok(page) => {
                 self.offset = page.offset;
-                if page.total > 0 {
-                    self.total = page.total;
-                }
+                // A query page may omit `total`. Never keep a stale snapshot
+                // total (e.g. 412884) next to a 100-row answer: derive the
+                // best known total from the page and its next offset.
+                let fallback_total = u64::from(page.offset) + page.rows.len() as u64;
+                self.total = if page.total > 0 {
+                    page.total
+                } else if let Some(next) = page.next_offset {
+                    fallback_total.max(u64::from(next) + page.rows.len() as u64)
+                } else {
+                    fallback_total
+                };
                 self.next_offset = page.next_offset;
                 self.rows = page.rows;
                 self.error = None;
@@ -186,14 +202,11 @@ impl JournalState {
     }
 
     pub fn can_prev(&self) -> bool {
-        self.offset > 0
+        self.source == JournalSource::Query && self.offset > 0
     }
 
     pub fn can_next(&self) -> bool {
-        if self.source == JournalSource::Query {
-            return self.next_offset.is_some();
-        }
-        self.total > 0 && u64::from(self.offset) + u64::from(self.limit) < self.total
+        self.source == JournalSource::Query && self.next_offset.is_some()
     }
 
     pub fn prev_page(&mut self) {
@@ -631,19 +644,30 @@ mod tests {
         let mut state = JournalState {
             limit: 100,
             total: 250,
+            source: JournalSource::Query,
+            next_offset: Some(100),
             ..JournalState::default()
         };
         assert!(state.can_next());
         assert!(!state.can_prev());
         state.next_page();
         assert_eq!(state.offset, 100);
+        state.next_offset = Some(200);
         state.next_page();
         assert_eq!(state.offset, 200);
-        state.next_page();
-        assert_eq!(state.offset, 200, "last page does not overrun");
+        state.next_offset = None;
         assert!(!state.can_next());
         state.prev_page();
         assert_eq!(state.offset, 100);
+    }
+
+    #[test]
+    fn snapshot_tail_is_not_paged_by_query_arrows() {
+        let mut state = JournalState::new();
+        state.sync_snapshot(&[], 412_884);
+        assert_eq!(state.total, 412_884);
+        assert!(!state.can_next());
+        assert!(!state.can_prev());
     }
 
     #[test]

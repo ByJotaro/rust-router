@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
-$run = if ($env:RR_STAND_ROOT) { $env:RR_STAND_ROOT } else { 'D:\OMP_TMP\rust-router-stand' }
+$run = if ($env:RR_STAND_ROOT) { $env:RR_STAND_ROOT } else { Join-Path $repo '.run\stand' }
 
 function Read-PidFile([string]$name) {
     $path = Join-Path $run "$name.pid"
@@ -65,7 +65,7 @@ foreach ($port in @(18787, 19001, 19002, 19100)) {
 
 $target = $env:CARGO_TARGET_DIR
 if ([string]::IsNullOrWhiteSpace($target)) {
-    $target = 'D:/OMP_TMP/rust-router-stand-target'
+    $target = Join-Path $repo 'target'
 }
 $binDir = Join-Path $target 'debug'
 $binaries = @{
@@ -77,11 +77,7 @@ $binaries = @{
 if (-not $NoBuild) {
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     $env:CARGO_TARGET_DIR = $target
-    $env:TEMP = 'D:/OMP_TMP/rr-build'
-    $env:TMP = 'D:/OMP_TMP/rr-build'
-    New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
-    $cargo = 'D:/Rust/cargo/bin/cargo.exe'
-    if (-not (Test-Path -LiteralPath $cargo)) { $cargo = 'cargo' }
+    $cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
     & $cargo build -p arouter -p wrouter -p panel
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

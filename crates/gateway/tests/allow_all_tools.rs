@@ -5,7 +5,6 @@
 //! test in the binary racing the environment.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,24 +23,15 @@ use tokio::net::TcpListener;
 
 const ENV: &str = "AI_ROUTER_ALLOW_ALL_TOOLS";
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(29200);
-
 async fn spawn(app: Router) -> SocketAddr {
-    for _ in 0..200 {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if port >= 29300 {
-            NEXT_PORT.store(29200, Ordering::Relaxed);
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            return addr;
-        }
-    }
-    panic!("no free test port in 29200-29299");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral loopback test port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }
 
 async fn stand() -> SocketAddr {
@@ -54,7 +44,10 @@ async fn stand() -> SocketAddr {
         virtual_keys: Vec::new(),
         control: Default::default(),
         ui_listen: None,
-        data_root: "D:/OMP_TMP/rr-gateway-test".into(),
+        data_root: std::env::temp_dir()
+            .join("rr-gateway-allow-all")
+            .display()
+            .to_string(),
         providers: vec![ProviderConfig {
             name: "mock".into(),
             base_url: format!("http://{mock_addr}/v1"),

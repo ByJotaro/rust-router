@@ -1,249 +1,103 @@
-# Start the one-process Rust router stack on Windows.
-#
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-stack.ps1
-#
-# Defaults: wrouter on 127.0.0.1:8787 (socks 1080, http 8118) and the
-# gateway on 127.0.0.1:9001 with its UI on 127.0.0.1:9002. The native panel
-# opens against those two APIs. Logs and runtime state default to
-# D:\rust-router (override with RR_HOME); C: is treated as read-only.
+# Start/stop the rust-router daemons for an interactive login session.
+# Do not use this script from tests; tests and examples belong on the test
+# port block documented in docs/PORTS.md.
+[CmdletBinding()]
 param(
     [switch]$NoPanel,
-    [switch]$StopLegacy,
-    [switch]$TakeOver,
-    [switch]$Restart,
-    [switch]$WhatIf
+    [switch]$Stop,
+    [string]$ConfigDir = '',
+    [string]$ReleaseDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Restart) {
-    & (Join-Path $PSScriptRoot 'stop-rust-stack.ps1')
-    Start-Sleep -Seconds 1
-}
-$repo = Split-Path $PSScriptRoot -Parent
-$release = if ($env:RR_RELEASE_DIR) { $env:RR_RELEASE_DIR } else { Join-Path $repo 'target\release' }
-if (-not (Test-Path (Join-Path $release 'wrouter.exe'))) {
-    $candidate = 'D:\OMP_TMP\rr-target-main\release'
-    if (Test-Path (Join-Path $candidate 'wrouter.exe')) { $release = $candidate }
-}
-$wrouter = Join-Path $release 'wrouter.exe'
-$arouter = Join-Path $release 'arouter.exe'
-$panel = Join-Path $release 'panel.exe'
-foreach ($exe in @($wrouter, $arouter)) {
-    if (-not (Test-Path $exe)) { throw "missing $exe (build: cargo build --release -p wrouter -p arouter -p panel)" }
-}
-
-$warpConfig = Join-Path $env:LOCALAPPDATA 'warp-router\config.yaml'
-$aiConfig = Join-Path $env:LOCALAPPDATA 'ai-router\config.yaml'
-if (-not (Test-Path $warpConfig)) { throw "missing $warpConfig" }
-if (-not (Test-Path $aiConfig)) { throw "missing $aiConfig" }
-
-# Runtime state/logs go to D: by default: C: is kept nearly full on this
-# workstation and a failed copy must never take the daemons down.
-$runtimeHome = if ($env:RR_HOME) { $env:RR_HOME } else { 'D:\rust-router' }
-$warpRoot = Join-Path $runtimeHome 'warp-router'
-$aiRoot = Join-Path $runtimeHome 'ai-router'
-$warpState = Join-Path $warpRoot 'state'
-$aiState = Join-Path $aiRoot 'state'
-$logs = Join-Path $runtimeHome 'logs'
-New-Item -ItemType Directory -Force -Path $warpState, $aiState, $logs | Out-Null
-
-# The live WARP identities stay in the Go data dir. Only read them; the Rust
-# daemon never writes account files.
-$accounts = Join-Path $env:LOCALAPPDATA 'warp-router\data\accounts'
-$runtimeWarp = Join-Path $warpRoot 'config.yaml'
-Copy-Item -Force $warpConfig $runtimeWarp
-Add-Content -Path $runtimeWarp -Value @(
-    "driver: warp"
-    "accounts_dir: '$($accounts -replace '\\', '/')'"
-)
-
-function Get-Token([string]$path, [string]$pattern) {
-    $m = Select-String -Path $path -Pattern $pattern | Select-Object -First 1
-    if (-not $m) { throw "token not found in $path" }
-    return $m.Matches[0].Groups[1].Value.Trim()
-}
-$poolToken = Get-Token $warpConfig '^\s*auth_token:\s*(\S+)'
-$adminToken = Get-Token $aiConfig '^admin_token:\s*(\S+)'
-
-# The Go ai-router stores provider keys as `enc:v1:...`. Those blobs are only
-# readable with the same STORAGE_ENCRYPTION_KEY that wrote them; a daemon that
-# starts without it silently drops every encrypted key (config warnings only).
-if (Select-String -Path $aiConfig -Pattern 'enc:v1:' -Quiet -ErrorAction SilentlyContinue) {
-    $storageKey = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')
-    if (-not $storageKey) {
-        throw "config contains enc:v1 provider keys but STORAGE_ENCRYPTION_KEY is not set for this user; set it before starting"
+$repo = Split-Path -Parent $PSScriptRoot
+if (-not $ReleaseDir) {
+    $ReleaseDir = if ($env:RR_RELEASE_DIR) {
+        $env:RR_RELEASE_DIR
+    } elseif (Test-Path (Join-Path $repo 'dist\wrouter.exe')) {
+        Join-Path $repo 'dist'
+    } elseif (Test-Path (Join-Path $repo 'target\release\wrouter.exe')) {
+        Join-Path $repo 'target\release'
+    } else {
+        Join-Path $repo 'target\release'
     }
 }
+if (-not $ConfigDir) {
+    $ConfigDir = if ($env:RR_CONFIG_DIR) {
+        $env:RR_CONFIG_DIR
+    } else {
+        Join-Path $env:APPDATA 'rust-router'
+    }
+}
+$homeDir = if ($env:RUST_ROUTER_HOME) {
+    $env:RUST_ROUTER_HOME
+} else {
+    Join-Path $env:LOCALAPPDATA 'rust-router'
+}
+$wrouter = Join-Path $ReleaseDir 'wrouter.exe'
+$arouter = Join-Path $ReleaseDir 'arouter.exe'
+$wrouterConfig = Join-Path $ConfigDir 'wrouter.yaml'
+$arouterConfig = Join-Path $ConfigDir 'arouter.yaml'
+$wrouterData = Join-Path $homeDir 'wrouter'
+$arouterData = Join-Path $homeDir 'arouter'
+$logs = Join-Path $homeDir 'logs'
+$pidFile = Join-Path $homeDir 'pids.json'
 
-if ($StopLegacy) {
-    # These per-user guards keep the Go daemons alive or recycle the Go pool on
-    # a timer. They are useful for the old stack and hostile to a cutover: the
-    # 5-minute pool guard rotates whatever answers on :8787, and the 30-minute
-    # router guard starts the Go binary when :9001 is down. Refuse to fight
-    # them silently; -TakeOver records and neutralizes them for rollback.
-    $guardTasks = @(
-        'ai-router-9001-watchdog',
-        'pool-live-guard',
-        'AiRouterAccountRefresh',
-        'warp-router-e2e',
-        'WarpPoolWatcher'
-    )
-    $activeGuards = @()
-    foreach ($name in $guardTasks) {
-        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-        if ($task -and $task.State -ne 'Disabled') { $activeGuards += $name }
-    }
-    $takeoverFile = Join-Path $runtimeHome 'takeover.json'
-    if ($activeGuards.Count -gt 0 -and -not $TakeOver) {
-        throw "interfering guard tasks are enabled: $($activeGuards -join ', '); rerun with -StopLegacy -TakeOver (they are disabled and recorded for rollback)"
-    }
-    if ($TakeOver) {
-        $record = [ordered]@{ tasks = @(); run = @{}; kill_switches = @() }
-        foreach ($name in $guardTasks) {
-            $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-            if (-not $task) { continue }
-            $record.tasks += [ordered]@{ name = $name; state = [string]$task.State }
-            if ($task.State -eq 'Disabled') { continue }
-            Write-Host "disabling guard task $name (state $($task.State))"
-            if (-not $WhatIf) {
-                if ($task.State -eq 'Running') {
-                    Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-                }
-                try {
-                    Disable-ScheduledTask -TaskName $name -ErrorAction Stop | Out-Null
-                } catch {
-                    Write-Warning "could not disable $name (kill switch will be used): $($_.Exception.Message)"
-                }
-            }
-        }
-        $killSwitches = @(
-            'C:\tmp\pool_live_guard.off',
-            'D:\Temp\watchdog\STOP'
-        )
-        foreach ($path in $killSwitches) {
-            $record.kill_switches += $path
-            Write-Host "arming kill switch $path"
-            if (-not $WhatIf) {
-                $parent = Split-Path -Parent $path
-                if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-                New-Item -ItemType File -Force -Path $path | Out-Null
-            }
-        }
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        $oldRun = (Get-ItemProperty -Path $runKey -Name 'ai-router' -ErrorAction SilentlyContinue).'ai-router'
-        if ($oldRun) {
-            $record.run['ai-router'] = [string]$oldRun
-            Write-Host 'removing Go ai-router user autostart (recorded for rollback)'
-            if (-not $WhatIf) { Remove-ItemProperty -Path $runKey -Name 'ai-router' -ErrorAction SilentlyContinue }
-        }
-        $scriptPath = Join-Path $PSScriptRoot 'start-rust-stack.ps1'
-        $hidden = Join-Path $PSScriptRoot 'run_hidden.vbs'
-        if (-not (Test-Path -LiteralPath $hidden)) { throw "missing $hidden" }
-        $rustRun = "wscript.exe //B //Nologo `"$hidden`" `"powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -NoPanel`""
-        $record.run['rust-router-stack'] = $rustRun
-        Write-Host 'registering Rust stack user autostart'
-        if (-not $WhatIf) { Set-ItemProperty -Path $runKey -Name 'rust-router-stack' -Value $rustRun -Type String }
-        if (-not $WhatIf) {
-            $record | ConvertTo-Json -Depth 5 | Set-Content -Path $takeoverFile -Encoding UTF8
+function Stop-Owned([string]$name, [string]$exe) {
+    $path = Join-Path $homeDir "$name.pid"
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $process = Get-Process -Id ([int]$record.pid) -ErrorAction SilentlyContinue
+    if ($null -ne $process) {
+        $actual = try { $process.Path } catch { $null }
+        if ($actual -and [string]::Equals($actual, [string]$record.exe, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $process.Id -Force
+            Write-Host "stopped $name (pid $($process.Id))"
+        } else {
+            Write-Warning "pid $($record.pid) is not the recorded $name binary; leaving it running"
         }
     }
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
 }
 
-if ($StopLegacy) {
-    # Cutover only: stop the live Go daemons (including warp-router's child
-    # pool-backend processes) so :8787/:9001 are free. Restrict the stop to the
-    # live install paths; test binaries from this repository are untouched.
-    $liveWarp = Join-Path $env:LOCALAPPDATA 'warp-router\warp-router.exe'
-    $liveAi = Join-Path $env:LOCALAPPDATA 'ai-router\ai-router.exe'
-    $legacy = Get-CimInstance Win32_Process |
-        Where-Object { $_.ExecutablePath -in @($liveWarp, $liveAi) }
-    foreach ($p in $legacy) {
-        Write-Host "stopping legacy $($p.Name) pid=$($p.ProcessId)"
-        if (-not $WhatIf) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+if ($Stop) {
+    Stop-Owned 'arouter' $arouter
+    Stop-Owned 'wrouter' $wrouter
+    Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+    exit 0
+}
+
+foreach ($file in @($wrouter, $arouter, $wrouterConfig, $arouterConfig)) {
+    if (-not (Test-Path -LiteralPath $file)) {
+        throw "missing $file; build the workspace and place configs in $ConfigDir"
     }
-    Start-Sleep -Seconds 1
 }
+New-Item -ItemType Directory -Force -Path $wrouterData, $arouterData, $logs | Out-Null
 
-if ($WhatIf) {
-    Write-Host "would start $wrouter --config $runtimeWarp --data-root $warpState --allow-live-ports"
-    Write-Host "would start $arouter --config $aiConfig --listen 127.0.0.1:9001 --ui-listen 127.0.0.1:9002 --data-root $aiState --pool-url http://127.0.0.1:8787"
-    return
-}
-
-$listeners = @(8787, 9001, 9002, 1080, 8118) | ForEach-Object {
-    Get-NetTCPConnection -State Listen -LocalPort $_ -ErrorAction SilentlyContinue
-} | Where-Object { $_ }
-if ($listeners) {
-    throw "port already in use: $($listeners.LocalPort -join ', '); rerun with -StopLegacy for cutover"
-}
-
-$env:STORAGE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('STORAGE_ENCRYPTION_KEY', 'User')
-$env:WROUTER_ALLOW_LIVE_PORTS = '1'
-
-Start-Process -FilePath $wrouter -WindowStyle Hidden `
+$wrouterArgs = @('--config', $wrouterConfig, '--data-root', $wrouterData, '--allow-live-ports')
+$wrouterProc = Start-Process -FilePath $wrouter -ArgumentList $wrouterArgs `
+    -WorkingDirectory $repo -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $logs 'wrouter.out.log') `
-    -RedirectStandardError (Join-Path $logs 'wrouter.err.log') `
-    -ArgumentList @('--config', $runtimeWarp, '--data-root', $warpState, '--allow-live-ports')
+    -RedirectStandardError (Join-Path $logs 'wrouter.err.log')
+@{ pid = $wrouterProc.Id; exe = $wrouter; started = (Get-Date).ToString('o') } |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $homeDir 'wrouter.pid')
 
-$ready = $false
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Milliseconds 500
-    try {
-        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Headers @{ Authorization = "Bearer $poolToken" } http://127.0.0.1:8787/api/v1/health
-        if ($r.StatusCode -eq 200) { $ready = $true; break }
-    } catch { }
+$arouterArgs = @('--config', $arouterConfig, '--data-root', $arouterData, '--no-mock', '--allow-live-ports')
+if ($env:WROUTER_TOKEN) {
+    $poolUrl = if ($env:RR_POOL_URL) { $env:RR_POOL_URL } else { 'http://127.0.0.1:8787' }
+    $arouterArgs += @('--pool-url', $poolUrl, '--pool-token', $env:WROUTER_TOKEN)
 }
-if (-not $ready) { throw "wrouter did not become ready; see $logs\wrouter.err.log" }
-
-# The API binds before the lane fleet finishes probing (a full external fleet
-# takes tens of seconds). Starting the gateway against a pool of `starting`
-# lanes turns the first user turns into 503/429, so wait for the initial sweep
-# to finish, bounded: a slow or partially dead fleet must not block the stack.
-$poolSettled = $false
-for ($i = 0; $i -lt 180; $i++) {
-    try {
-        $pool = Invoke-RestMethod -TimeoutSec 3 -Headers @{ Authorization = "Bearer $poolToken" } http://127.0.0.1:8787/api/v1/pool
-        $starting = @($pool.backends | Where-Object { $_.state -eq 'starting' }).Count
-        if ($starting -eq 0) { $poolSettled = $true; break }
-    } catch { }
-    Start-Sleep -Milliseconds 1000
-}
-if (-not $poolSettled) { Write-Warning "pool still has starting lanes after 180s; starting the gateway anyway" }
-
-$env:AROUTER_ALLOW_LIVE_PORTS = '1'
-$env:AROUTER_UI_TOKEN = $adminToken
-$env:AROUTER_ADMIN_TOKEN = $adminToken
-Start-Process -FilePath $arouter -WindowStyle Hidden `
+$arouterProc = Start-Process -FilePath $arouter -ArgumentList $arouterArgs `
+    -WorkingDirectory $repo -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $logs 'arouter.out.log') `
-    -RedirectStandardError (Join-Path $logs 'arouter.err.log') `
-    -ArgumentList @(
-        '--config', $aiConfig,
-        '--listen', '127.0.0.1:9001',
-        '--ui-listen', '127.0.0.1:9002',
-        '--data-root', $aiState,
-        '--pool-url', 'http://127.0.0.1:8787',
-        '--pool-token', $poolToken,
-        '--no-mock'
-    )
+    -RedirectStandardError (Join-Path $logs 'arouter.err.log')
+@{ pid = $arouterProc.Id; exe = $arouter; started = (Get-Date).ToString('o') } |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $homeDir 'arouter.pid')
 
-$gatewayReady = $false
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Milliseconds 500
-    try {
-        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Headers @{ Authorization = "Bearer $adminToken" } http://127.0.0.1:9002/api/v1/ui/snapshot
-        if ($r.StatusCode -eq 200) { $gatewayReady = $true; break }
-    } catch { }
+@{ wrouter = $wrouterProc.Id; arouter = $arouterProc.Id; started = (Get-Date).ToString('o') } |
+    ConvertTo-Json | Set-Content -LiteralPath $pidFile
+Write-Host "started wrouter pid=$($wrouterProc.Id), arouter pid=$($arouterProc.Id)"
+Write-Host "configs: $ConfigDir; logs: $logs"
+if (-not $NoPanel) {
+    Write-Host 'panel is packaged separately; launch panel from the desktop entry or its service'
 }
-if (-not $gatewayReady) { throw "gateway UI did not become ready; see $logs\arouter.err.log" }
-
-if (-not $NoPanel -and (Test-Path $panel)) {
-    Start-Process -FilePath $panel -ArgumentList @(
-        '--api', 'http://127.0.0.1:9002',
-        '--token', $adminToken,
-        '--pool-api', 'http://127.0.0.1:8787',
-        '--pool-token', $poolToken,
-        '--stack-script', (Join-Path $repo 'scripts\start-rust-stack.ps1')
-    )
-}
-
-Write-Host "rust stack up: wrouter :8787  gateway :9001  ui :9002  logs $logs"

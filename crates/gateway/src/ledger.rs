@@ -170,6 +170,9 @@ pub trait Ledger: Send + Sync {
     fn upstream(&self, id: &str, rec: UpstreamRecord);
     fn response(&self, id: &str, rec: ResponseRecord);
     fn usage(&self, id: &str, usage: &Usage);
+    /// First useful token/answer frame reached the client for this turn.
+    /// Measured from request start by the store-backed ledger. Default no-op.
+    fn first_token(&self, _id: &str) {}
     /// Replace the cost table used for subsequent turns. The default keeps
     /// sinks that do not account money unchanged.
     fn set_prices(&self, _prices: HashMap<String, Price>) {}
@@ -242,6 +245,11 @@ impl Ledger for TeeLedger {
     fn usage(&self, id: &str, usage: &Usage) {
         for sink in &self.sinks {
             sink.usage(id, usage);
+        }
+    }
+    fn first_token(&self, id: &str) {
+        for sink in &self.sinks {
+            sink.first_token(id);
         }
     }
     fn set_prices(&self, prices: HashMap<String, Price>) {

@@ -1,109 +1,95 @@
 #!/usr/bin/env bash
-# Start the one-process Rust router stack on Linux.
-#
-#   RR_LINUX_TAKEOVER=1 scripts/start-rust-stack.sh [--no-panel]
-#
-# This script binds the live ports. It does NOT stop Go daemons, their systemd
-# units or guard timers: the operator must do that first. It refuses to run
-# without RR_LINUX_TAKEOVER=1 so an accidental start cannot race a live stack.
-#
-# Environment overrides:
-#   RR_RELEASE_DIR  directory with wrouter/arouter/panel (default target/release)
-#   WARP_CONFIG     Go warp-router config.yaml
-#   AI_CONFIG       Go ai-router config.yaml
-#   WARP_ACCOUNTS   WARP identity directory
-#   RUST_ROUTER_HOME runtime dir (default ~/.local/share/rust-router)
+# Start/stop the rust-router daemons for an interactive login session.
+# Tests/examples must stay on the test port block in docs/PORTS.md.
 set -euo pipefail
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-release=${RR_RELEASE_DIR:-$repo/target/release}
-home_dir=${RUST_ROUTER_HOME:-$HOME/.local/share/rust-router}
-warp_config=${WARP_CONFIG:-$HOME/.config/warp-router/config.yaml}
-ai_config=${AI_CONFIG:-$HOME/.config/ai-router/config.yaml}
-accounts=${WARP_ACCOUNTS:-$HOME/.local/share/warp-router/accounts}
-state=$home_dir/warp
-ai_state=$home_dir/gateway
-logs=$home_dir/logs
-panel=1
+usage() {
+  echo "usage: $0 [--no-panel] [--stop] [--config-dir DIR] [--release-dir DIR]" >&2
+  exit 2
+}
 
-for arg in "$@"; do
-  case "$arg" in
-    --no-panel) panel=0 ;;
-    *) echo "usage: RR_LINUX_TAKEOVER=1 $0 [--no-panel]" >&2; exit 2 ;;
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+config_dir=${RR_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rust-router}
+release_dir=${RR_RELEASE_DIR:-}
+home_dir=${RUST_ROUTER_HOME:-$HOME/.local/share/rust-router}
+stop=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-panel) shift ;;
+    --stop) stop=1; shift ;;
+    --config-dir) [ "$#" -ge 2 ] || usage; config_dir=$2; shift 2 ;;
+    --release-dir) [ "$#" -ge 2 ] || usage; release_dir=$2; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
   esac
 done
 
-if [ "${RR_LINUX_TAKEOVER:-}" != "1" ]; then
-  echo "refusing to bind live ports: set RR_LINUX_TAKEOVER=1 after stopping the Go stack, its systemd units and guards" >&2
-  exit 2
+if [ -z "$release_dir" ]; then
+  if [ -x "$repo/dist/wrouter" ]; then
+    release_dir=$repo/dist
+  else
+    release_dir=$repo/target/release
+  fi
 fi
-if command -v systemctl >/dev/null 2>&1; then
-  for unit in ai-router warp-router; do
-    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
-      echo "systemd user unit $unit is active; stop it before cutover" >&2
-      exit 2
+
+wrouter=$release_dir/wrouter
+arouter=$release_dir/arouter
+wrouter_data=$home_dir/wrouter
+arouter_data=$home_dir/arouter
+logs=$home_dir/logs
+
+stop_owned() {
+  local name=$1 exe=$2 pid_file=$home_dir/$1.pid
+  [ -f "$pid_file" ] || return 0
+  read -r pid exe_recorded < "$pid_file" || true
+  if [ -n "${pid:-}" ] && [ -d "/proc/$pid" ]; then
+    local actual
+    actual=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+    if [ "$actual" = "$(readlink -f "$exe" 2>/dev/null || echo "$exe")" ]; then
+      kill "$pid" 2>/dev/null || true
+      echo "stopped $name (pid $pid)"
+    else
+      echo "pid $pid is not the recorded $name binary; leaving it running" >&2
     fi
-  done
+  fi
+  rm -f "$pid_file"
+}
+
+if [ "$stop" = 1 ]; then
+  stop_owned arouter "$arouter"
+  stop_owned wrouter "$wrouter"
+  rm -f "$home_dir/pids.json"
+  exit 0
 fi
-for exe in wrouter arouter; do
-  test -x "$release/$exe" || { echo "missing $release/$exe (build: cargo build --release -p wrouter -p arouter -p panel)" >&2; exit 2; }
+
+for file in "$wrouter" "$arouter" "$config_dir/wrouter.yaml" "$config_dir/arouter.yaml"; do
+  [ -e "$file" ] || { echo "missing $file; build the workspace and place configs in $config_dir" >&2; exit 1; }
 done
-test -f "$warp_config" || { echo "missing $warp_config" >&2; exit 2; }
-test -f "$ai_config" || { echo "missing $ai_config" >&2; exit 2; }
-mkdir -p "$state" "$ai_state" "$logs"
+[ -x "$wrouter" ] && [ -x "$arouter" ] || { echo "release binaries are not executable in $release_dir" >&2; exit 1; }
 
-runtime_warp=$home_dir/config.yaml
-cp -f "$warp_config" "$runtime_warp"
-printf 'driver: warp\naccounts_dir: %s\n' "$accounts" >> "$runtime_warp"
-
-token() { awk -v re="$2" '$0 ~ re { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["'\'']/, ""); print; exit }' "$1"; }
-pool_token=$(token "$warp_config" '^[[:space:]]*auth_token:')
-admin_token=$(token "$ai_config" '^admin_token:')
-test -n "$pool_token" && test -n "$admin_token" || { echo "token not found in config" >&2; exit 2; }
-
-if grep -q 'enc:v1:' "$ai_config" 2>/dev/null && [ -z "${STORAGE_ENCRYPTION_KEY:-}" ]; then
-  echo 'config contains enc:v1 provider keys but STORAGE_ENCRYPTION_KEY is not set' >&2
-  exit 2
+if [ -f "$config_dir/router.env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$config_dir/router.env"
+  set +a
 fi
 
-if ss -ltn 2>/dev/null | grep -qE ':(8787|9001)[[:space:]]'; then
-  echo "port 8787 or 9001 already in use; stop the old daemons first" >&2
-  exit 2
-fi
-
-export STORAGE_ENCRYPTION_KEY=${STORAGE_ENCRYPTION_KEY:-}
-export WROUTER_ALLOW_LIVE_PORTS=1
-nohup "$release/wrouter" --config "$runtime_warp" --data-root "$state" --allow-live-ports \
+mkdir -p "$wrouter_data" "$arouter_data" "$logs"
+nohup "$wrouter" --config "$config_dir/wrouter.yaml" --data-root "$wrouter_data" --allow-live-ports \
   >"$logs/wrouter.out.log" 2>"$logs/wrouter.err.log" &
-echo $! >"$state/wrouter.pid"
+wrouter_pid=$!
+printf '%s %s\n' "$wrouter_pid" "$wrouter" > "$home_dir/wrouter.pid"
 
-for _ in $(seq 1 120); do
-  if curl -fsS -H "Authorization: Bearer $pool_token" http://127.0.0.1:8787/api/v1/health >/dev/null 2>&1; then break; fi
-  sleep 0.5
-done
-curl -fsS -H "Authorization: Bearer $pool_token" http://127.0.0.1:8787/api/v1/health >/dev/null || {
-  echo "wrouter did not become ready; see $logs/wrouter.err.log" >&2; exit 2; }
-
-export AROUTER_ALLOW_LIVE_PORTS=1
-export AROUTER_UI_TOKEN=$admin_token AROUTER_ADMIN_TOKEN=$admin_token
-nohup "$release/arouter" --config "$ai_config" --listen 127.0.0.1:9001 --ui-listen 127.0.0.1:9002 \
-  --data-root "$ai_state" --pool-url http://127.0.0.1:8787 --pool-token "$pool_token" --no-mock \
-  >"$logs/arouter.out.log" 2>"$logs/arouter.err.log" &
-echo $! >"$ai_state/arouter.pid"
-
-for _ in $(seq 1 120); do
-  if curl -fsS -H "Authorization: Bearer $admin_token" http://127.0.0.1:9002/api/v1/ui/snapshot >/dev/null 2>&1; then break; fi
-  sleep 0.5
-done
-curl -fsS -H "Authorization: Bearer $admin_token" http://127.0.0.1:9002/api/v1/ui/snapshot >/dev/null || {
-  echo "gateway UI did not become ready; see $logs/arouter.err.log" >&2; exit 2; }
-
-if [ "$panel" = 1 ] && [ -x "$release/panel" ]; then
-  nohup "$release/panel" --api http://127.0.0.1:9002 --token "$admin_token" \
-    --pool-api http://127.0.0.1:8787 --pool-token "$pool_token" \
-    --stack-script "$repo/scripts/start-rust-stack.sh" \
-    >"$logs/panel.out.log" 2>"$logs/panel.err.log" &
-  echo $! >"$ai_state/panel.pid"
+arouter_args=(--config "$config_dir/arouter.yaml" --data-root "$arouter_data" --no-mock --allow-live-ports)
+if [ -n "${WROUTER_TOKEN:-}" ]; then
+  arouter_args+=(--pool-url "${RR_POOL_URL:-http://127.0.0.1:8787}" --pool-token "$WROUTER_TOKEN")
 fi
+nohup "$arouter" "${arouter_args[@]}" \
+  >"$logs/arouter.out.log" 2>"$logs/arouter.err.log" &
+arouter_pid=$!
+printf '%s %s\n' "$arouter_pid" "$arouter" > "$home_dir/arouter.pid"
 
-echo "rust stack up: wrouter :8787  gateway :9001  ui :9002  logs $logs"
+printf '{"wrouter":%s,"arouter":%s}\n' "$wrouter_pid" "$arouter_pid" > "$home_dir/pids.json"
+echo "started wrouter pid=$wrouter_pid, arouter pid=$arouter_pid"
+echo "configs: $config_dir; logs: $logs"

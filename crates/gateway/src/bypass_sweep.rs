@@ -670,12 +670,14 @@ impl Router {
         );
         let session = rr_gate::mint_session(&seed, target_ms);
         let request_id = rr_gate::mint_cli_id("msg_", &seed, target_ms);
+        let (wire_body, encoding) = rr_gate::encode_gate_body(&body);
         let headers = rr_gate::opencode_cli_headers(
             &target.host,
             spec.ua,
             Some(&request_id),
             Some(&session),
-            body.len(),
+            wire_body.len(),
+            encoding,
         );
         let shape_ok = rr_gate::gated_shape_complete(&body, true);
         let request = rr_gate::GateRequest::new(
@@ -685,7 +687,7 @@ impl Router {
             "POST",
             target.path,
             headers,
-            body,
+            wire_body,
             shape_ok,
         );
         let started = Instant::now();

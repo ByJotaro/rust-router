@@ -642,12 +642,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("reg.json"),
-            format!(r#"{{"registration_id":"{id}","token":"t","private_key":"k"}}"#),
+            format!(
+                r#"{{"registration_id":"{id}","token":"t","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#
+            ),
         )
         .unwrap();
         fs::write(
             dir.join("conf.json"),
-            r#"{"account":{},"config":{"peers":[{"public_key":"p"}],"interface":{"addresses":{"v4":"172.16.0.2","v6":""}}}}"#,
+            r#"{"account":{},"config":{"peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}],"interface":{"addresses":{"v4":"172.16.0.2","v6":""}}}}"#,
         )
         .unwrap();
         fs::write(

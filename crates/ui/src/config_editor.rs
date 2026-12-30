@@ -12,6 +12,9 @@ pub struct ConfigState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub confirm_reload: bool,
+    /// Loading from the daemon throws away unsaved edits too, so it gets the
+    /// same explicit second click as "Reload from disk".
+    pub confirm_daemon_load: bool,
     pub saving: bool,
 }
 
@@ -69,6 +72,7 @@ impl ConfigState {
         self.dirty = false;
         self.saving = false;
         self.confirm_reload = false;
+        self.confirm_daemon_load = false;
     }
 
     pub fn save_failed(&mut self, message: impl Into<String>) {

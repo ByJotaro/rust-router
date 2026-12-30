@@ -11,6 +11,7 @@ rr-common = { path = "../../crates/common" }
 rr-control = { path = "../../crates/control" }
 rr-gateway = { path = "../../crates/gateway" }
 rr-store = { path = "../../crates/store" }
+rr-ui = { path = "../../crates/ui" }
 getrandom = "0.2"
 serde_json = { workspace = true }
 tokio = { workspace = true }

@@ -15,8 +15,8 @@ use crate::model::{
     ComboView, EgressEvent, GatewayStats, HealthRow, KeyView, LaneView, LogEntry, LogLevel,
     ModelEntry, Notice, PanelSnapshot, PoolAccount, PoolAccounts, PoolBackend, PoolEndpoint,
     PoolJob, PoolServers, PoolStatusView, PoolView, ProviderKeyView, ProviderState, ProviderView,
-    RequestRow, SeriesPoint, SettingsView, UiAction, UiEvent, UsageDay, UsageModel, UsageProvider,
-    UsageSnapshot, UsageTotals, WrouterStatus,
+    RequestRow, SeriesPoint, SettingsView, UiAction, UiEvent, UsageDay, UsageDayModel, UsageModel,
+    UsageProvider, UsageSnapshot, UsageTotals, WrouterStatus,
 };
 use crate::pool_api::{
     ActiveResult, ActivityEntry, ConnView, ConnectResult, ConnectionsBody, DeletedResult,
@@ -603,6 +603,9 @@ impl UiApi for DemoApi {
                     ActionResult::err(format!("key {name} not found"))
                 }
             }
+            UiAction::ConfigGet => ActionResult::ok("config loaded").with_data(
+                serde_json::json!({ "config": st.snapshot.config_yaml, "path": "demo://config" }),
+            ),
             UiAction::SaveConfig { config } => {
                 if config.trim().is_empty() {
                     ActionResult::err("invalid config: empty")
@@ -763,12 +766,15 @@ impl UiApi for DemoApi {
                     .take(take)
                     .cloned()
                     .collect();
+                let per_day_model =
+                    demo_day_models(&st.snapshot.usage_days, &st.snapshot.usage_models);
                 ActionResult::ok(format!("usage {days}d")).with_data(serde_json::json!({
                     "days": days,
                     "totals": st.snapshot.usage.totals_90d,
                     "by_model": st.snapshot.usage_models,
                     "by_provider": st.snapshot.usage_providers,
                     "series": series,
+                    "per_day_model": per_day_model,
                 }))
             }
             UiAction::DailyUsage { days } => {
@@ -901,6 +907,8 @@ impl UiApi for DemoApi {
                 st.snapshot.bypass.lanes.clear();
                 ActionResult::ok("bypass reset")
             }
+            UiAction::ProxyConnect { .. } => ActionResult::ok("proxy connect (demo)"),
+            UiAction::ProxyDisconnect => ActionResult::ok("proxy disconnect (demo)"),
             UiAction::ClearLogs { kind } => {
                 if kind == "request" {
                     st.snapshot.requests.clear();
@@ -1914,6 +1922,7 @@ fn build_requests() -> Vec<RequestRow> {
             attempts: if i % 5 == 0 { 2 } else { 1 },
             waited_ms: if i % 5 == 0 { 120 } else { 0 },
             retry_ms: if i % 5 == 0 { 400 } else { 0 },
+            ttfb_ms: 140 + i * 25,
             combo_name: if i % 6 == 0 {
                 "fallback".to_owned()
             } else {
@@ -1945,12 +1954,17 @@ fn build_usage(
             (620.0 + wave * 460.0 + ((i * 29 + seed as usize) % 37) as f64).round() as i64;
         let prompt = requests * (820 + (i as i64 % 9) * 41);
         let completion = requests * (240 + (i as i64 % 7) * 19);
+        // Ninety consecutive days: Sep 1 .. Nov 29, 2026. The chart and the
+        // activity strip take the last 30, so keep the days monotonic.
+        let (month, day) = if i < 30 {
+            (9, i + 1)
+        } else if i < 61 {
+            (10, i - 29)
+        } else {
+            (11, i - 60)
+        };
         usage_days.push(UsageDay {
-            day: format!(
-                "2026-{:02}-{:02}",
-                if i < 58 { 9 } else { 10 },
-                (i % 28) + 1
-            ),
+            day: format!("2026-{month:02}-{day:02}"),
             requests,
             errors: requests / 40 + (i as i64 % 11),
             prompt,
@@ -1991,50 +2005,166 @@ fn build_usage(
         },
     };
 
-    let models = [
+    // Shares are integer percentages, so allocate every row except the last
+    // and give the remainder to the last one. Rounding each row by itself made
+    // the table disagree with the KPI card by up to a dollar and a few errors.
+    let model_specs = [
         ("muse-spark", "opencode", 42i64),
         ("deepseek-v4.1-flash-free", "opencode", 31),
         ("glm-5.2", "opencode", 14),
         ("qwen3.8-27b-uncensored", "inferway", 8),
         ("deepai-code-1", "deepai", 5),
-    ]
-    .iter()
-    .map(|(model, provider, share)| UsageModel {
-        model: (*model).to_owned(),
-        provider: (*provider).to_owned(),
-        requests: totals.requests * share / 100,
-        prompt: totals.prompt * share / 100,
-        completion: totals.completion * share / 100,
-        total: totals.total_tokens() as i64 * share / 100,
-        errors: totals.errors * share / 100,
-        last_used: "2026-12-11T08:00:00Z".to_owned(),
-        cost_cents: totals.cost_cents * share / 100,
-        ..UsageModel::default()
-    })
-    .collect();
+    ];
+    let mut models = Vec::with_capacity(model_specs.len());
+    let mut used_requests = 0i64;
+    let mut used_prompt = 0i64;
+    let mut used_completion = 0i64;
+    let mut used_errors = 0i64;
+    let mut used_cost = 0i64;
+    for (index, (model, provider, share)) in model_specs.iter().enumerate() {
+        let last = index + 1 == model_specs.len();
+        let requests = if last {
+            totals.requests - used_requests
+        } else {
+            totals.requests * share / 100
+        };
+        let prompt = if last {
+            totals.prompt - used_prompt
+        } else {
+            totals.prompt * share / 100
+        };
+        let completion = if last {
+            totals.completion - used_completion
+        } else {
+            totals.completion * share / 100
+        };
+        let errors = if last {
+            totals.errors - used_errors
+        } else {
+            totals.errors * share / 100
+        };
+        let cost_cents = if last {
+            totals.cost_cents - used_cost
+        } else {
+            totals.cost_cents * share / 100
+        };
+        used_requests += requests;
+        used_prompt += prompt;
+        used_completion += completion;
+        used_errors += errors;
+        used_cost += cost_cents;
+        models.push(UsageModel {
+            model: (*model).to_owned(),
+            provider: (*provider).to_owned(),
+            requests,
+            prompt,
+            completion,
+            total: prompt + completion,
+            errors,
+            last_used: "2026-12-11T08:00:00Z".to_owned(),
+            cost_cents,
+            ..UsageModel::default()
+        });
+    }
 
-    let providers = [
-        ("opencode", 64i64),
-        ("inferway", 14),
-        ("deepai", 13),
-        ("ovh", 6),
-        ("local-mock", 3),
-    ]
-    .iter()
-    .map(|(provider, share)| UsageProvider {
-        provider: (*provider).to_owned(),
-        requests: totals.requests * share / 100,
-        prompt: totals.prompt * share / 100,
-        completion: totals.completion * share / 100,
-        total: totals.total_tokens() as i64 * share / 100,
-        errors: totals.errors * share / 100,
-        last_used: "2026-12-11T08:00:00Z".to_owned(),
-        cost_cents: totals.cost_cents * share / 100,
-        ..UsageProvider::default()
-    })
-    .collect();
+    // Provider rows are the sum of the model rows above, not a second
+    // independent bet: opencode owns three of the five models.
+    let mut providers: Vec<UsageProvider> = Vec::new();
+    for provider in ["opencode", "inferway", "deepai"] {
+        let mut row = UsageProvider {
+            provider: provider.to_owned(),
+            last_used: "2026-12-11T08:00:00Z".to_owned(),
+            ..UsageProvider::default()
+        };
+        for model in models.iter().filter(|model| model.provider == provider) {
+            row.requests += model.requests;
+            row.errors += model.errors;
+            row.prompt += model.prompt;
+            row.completion += model.completion;
+            row.cache_read += model.cache_read;
+            row.cache_write += model.cache_write;
+            row.reasoning += model.reasoning;
+            row.total += model.total;
+            row.cost_cents += model.cost_cents;
+        }
+        providers.push(row);
+    }
 
     (snapshot, usage_days, models, providers)
+}
+
+/// Per-day/model rows for the home top-model sparklines. Each model's
+/// aggregate totals are spread across the same 90 demo days with a stable
+/// wave, so the three sparklines show distinct shapes instead of three copies
+/// of the request curve.
+fn demo_day_models(days: &[UsageDay], models: &[UsageModel]) -> Vec<UsageDayModel> {
+    let mut out = Vec::with_capacity(days.len().saturating_mul(models.len()));
+    for (model_index, model) in models.iter().enumerate() {
+        let mut weights = Vec::with_capacity(days.len());
+        let mut weight_sum = 0.0_f64;
+        for index in 0..days.len() {
+            // Distinct, broad shapes per model. The reference sparklines read as
+            // slow waves, so the demo keeps three low-frequency components and
+            // only a trace of per-day noise instead of a jagged daily walk.
+            let phase = model_index as f64 * 1.37;
+            let drift = (index as f64 * 0.038 + phase).sin();
+            let weekly = (index as f64 * 0.21 + phase * 0.7).sin();
+            let swell = (index as f64 * 0.067 + phase * 1.9).sin();
+            let mut hash = (index as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((model_index as u64 + 1) * 1442695040888963407);
+            hash ^= hash >> 33;
+            let noise = (hash % 10_000) as f64 / 10_000.0;
+            let wave =
+                (0.58 + 0.22 * drift + 0.14 * weekly + 0.10 * swell + 0.03 * noise).max(0.05);
+            weights.push(wave);
+            weight_sum += wave;
+        }
+        let weight_sum = weight_sum.max(f64::EPSILON);
+        let mut used_requests = 0_i64;
+        let mut used_errors = 0_i64;
+        let mut used_prompt = 0_i64;
+        let mut used_completion = 0_i64;
+        let mut used_cost = 0_i64;
+        for (index, day) in days.iter().enumerate() {
+            let last = index + 1 == days.len();
+            let share = if last {
+                None
+            } else {
+                Some(weights[index] / weight_sum)
+            };
+            let take = |total: i64, used: i64| -> i64 {
+                match share {
+                    Some(share) => ((total.max(0) as f64 * share).round() as i64).min(total - used),
+                    None => (total - used).max(0),
+                }
+            };
+            let requests = take(model.requests, used_requests);
+            let errors = take(model.errors, used_errors);
+            let prompt = take(model.prompt, used_prompt);
+            let completion = take(model.completion, used_completion);
+            let cost_cents = take(model.cost_cents, used_cost);
+            used_requests += requests;
+            used_errors += errors;
+            used_prompt += prompt;
+            used_completion += completion;
+            used_cost += cost_cents;
+            out.push(UsageDayModel {
+                day: day.day.clone(),
+                model: model.model.clone(),
+                provider: model.provider.clone(),
+                requests,
+                errors,
+                prompt,
+                completion,
+                cache_read: prompt / 4,
+                cache_write: prompt / 19,
+                reasoning: completion / 11,
+                cost_cents,
+            });
+        }
+    }
+    out
 }
 
 fn build_egress() -> Vec<EgressEvent> {
@@ -2345,7 +2475,7 @@ fn build_logs() -> Vec<LogEntry> {
             ts_ms: start + i as i64 * LOG_STEP_MS,
             level,
             target: target.to_owned(),
-            message: format!("{msg}  #{i:05}"),
+            message: msg.to_owned(),
         });
     }
     out
@@ -2363,6 +2493,55 @@ mod tests {
         assert_eq!(a.snapshot().unwrap(), b.snapshot().unwrap());
         assert_eq!(a.snapshot().unwrap().logs.len(), LOG_COUNT);
         assert_eq!(a.snapshot().unwrap().pool.lanes.len(), 12);
+    }
+
+    #[test]
+    fn demo_day_models_sum_to_model_totals() {
+        let (_, days, models, _) = build_usage(7);
+        let rows = demo_day_models(&days, &models);
+        assert_eq!(rows.len(), days.len() * models.len());
+        for model in &models {
+            let scoped: Vec<&UsageDayModel> = rows
+                .iter()
+                .filter(|row| row.model == model.model && row.provider == model.provider)
+                .collect();
+            assert_eq!(scoped.len(), days.len());
+            let requests: i64 = scoped.iter().map(|row| row.requests).sum();
+            let prompt: i64 = scoped.iter().map(|row| row.prompt).sum();
+            let completion: i64 = scoped.iter().map(|row| row.completion).sum();
+            assert_eq!(requests, model.requests, "{}", model.model);
+            assert_eq!(prompt, model.prompt, "{}", model.model);
+            assert_eq!(completion, model.completion, "{}", model.model);
+        }
+    }
+
+    #[test]
+    fn usage_rows_agree_with_totals() {
+        let (snapshot, _, models, providers) = build_usage(7);
+        let totals = &snapshot.totals_90d;
+        let requests: i64 = models.iter().map(|row| row.requests).sum();
+        let errors: i64 = models.iter().map(|row| row.errors).sum();
+        let cost: i64 = models.iter().map(|row| row.cost_cents).sum();
+        let prompt: i64 = models.iter().map(|row| row.prompt).sum();
+        let completion: i64 = models.iter().map(|row| row.completion).sum();
+        assert_eq!(requests, totals.requests);
+        assert_eq!(errors, totals.errors);
+        assert_eq!(cost, totals.cost_cents);
+        assert_eq!(prompt, totals.prompt);
+        assert_eq!(completion, totals.completion);
+        let provider_requests: i64 = providers.iter().map(|row| row.requests).sum();
+        assert_eq!(provider_requests, totals.requests);
+        for provider in &providers {
+            let requests: i64 = models
+                .iter()
+                .filter(|model| model.provider == provider.provider)
+                .map(|model| model.requests)
+                .sum();
+            assert_eq!(provider.requests, requests, "{}", provider.provider);
+        }
+        for model in &models {
+            assert_eq!(model.total, model.prompt + model.completion);
+        }
     }
 
     #[test]

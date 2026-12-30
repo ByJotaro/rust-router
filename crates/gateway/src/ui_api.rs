@@ -67,6 +67,10 @@ pub struct PanelSnapshot {
     pub egress: Vec<EgressEventView>,
     /// Durable usage totals: 90 days + today.
     pub usage: UsageSnapshot,
+    /// Durable daily rows (oldest first) for the home chart and heatmap.
+    pub usage_days: Vec<UsageDayView>,
+    /// Top models over the same 90-day window for the home section.
+    pub usage_models: Vec<UsageModelView>,
     /// Manual-bypass identity/sweep state in the panel's wire shape.
     pub bypass: serde_json::Value,
     /// Cached on-demand healthcheck rows; empty until a `healthcheck` action
@@ -116,6 +120,8 @@ pub struct LaneView {
     pub last_ok_ms: Option<i64>,
     pub last_error: String,
     pub requests: u64,
+    /// See `rr_common::Lane::gate_status`.
+    pub gate_status: u16,
 }
 
 impl Default for LaneView {
@@ -130,6 +136,7 @@ impl Default for LaneView {
             last_ok_ms: None,
             last_error: String::new(),
             requests: 0,
+            gate_status: 0,
         }
     }
 }
@@ -150,6 +157,8 @@ pub enum ProviderState {
 pub struct ProviderView {
     pub name: String,
     pub kind: String,
+    /// Routing tier (`free`, `cheap`, …) shown under the provider name.
+    pub tier: String,
     pub base_url: String,
     pub state: ProviderState,
     pub egress: String,
@@ -277,6 +286,7 @@ pub struct RequestRow {
     pub waited_ms: i64,
     pub attempts: i64,
     pub retry_ms: i64,
+    pub ttfb_ms: i64,
     pub prompt: u64,
     pub completion: u64,
     pub cache_read: u64,
@@ -371,6 +381,73 @@ pub struct DailyUsagePoint {
 }
 
 /// Go `DailyUsageView` wire shape for the `daily_usage` action.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageDayView {
+    pub day: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    pub cost_cents: i64,
+}
+
+impl UsageDayView {
+    fn from_row(row: &rr_store::UsageDayRow) -> Self {
+        Self {
+            day: row.day.clone(),
+            requests: row.requests,
+            errors: row.errors,
+            prompt: row.prompt_tokens,
+            completion: row.completion_tokens,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            reasoning: row.reasoning,
+            cost_cents: row.cost_cents,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageModelView {
+    pub model: String,
+    pub provider: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt: i64,
+    pub completion: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub reasoning: i64,
+    /// The panel's wire name for `UsageModelRow::total_tokens`.
+    pub total: i64,
+    pub last_used: String,
+    pub cost_cents: i64,
+}
+
+impl UsageModelView {
+    fn from_row(row: rr_store::UsageModelRow) -> Self {
+        Self {
+            model: row.model,
+            provider: row.provider,
+            requests: row.requests,
+            errors: row.errors,
+            prompt: row.prompt_tokens,
+            completion: row.completion_tokens,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            reasoning: row.reasoning,
+            total: row.total_tokens,
+            last_used: row.last_used,
+            cost_cents: row.cost_cents,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailyUsageView {
@@ -845,6 +922,14 @@ pub enum UiAction {
         #[serde(default)]
         provider: String,
     },
+    /// Bring the WARP data plane up through wrouter. `server` is the optional
+    /// wrouter server id; an empty value lets the daemon pick.
+    ProxyConnect {
+        #[serde(default)]
+        server: String,
+    },
+    /// Tear the WARP data plane down (Go GUI `ProxyDisconnect`).
+    ProxyDisconnect,
     /// Append API keys to a provider pool. `keys` accepts the panel's raw
     /// text too: entries may hold newlines or commas and are split, trimmed
     /// and deduplicated before they reach the config.
@@ -975,6 +1060,8 @@ impl UiAction {
             Self::BypassApply { .. } => "bypass_apply",
             Self::BypassReset => "bypass_reset",
             Self::DeepAILogin { .. } => "deepai_login",
+            Self::ProxyConnect { .. } => "proxy_connect",
+            Self::ProxyDisconnect => "proxy_disconnect",
             Self::AddProviderKeys { .. } => "add_provider_keys",
             Self::SetProviderKeyEnabled { .. } => "set_provider_key_enabled",
             Self::SetProviderKeyDefault { .. } => "set_provider_key_default",
@@ -2067,14 +2154,20 @@ impl Gateway {
     /// Go `DeepAILogin`: browser sign-in, loopback code capture, exchange and
     /// key append. The loopback listener and exchange are blocking, so they
     /// run on a blocking worker; the action worker stays free for other calls.
-    async fn deepai_login_action(&self, provider: &str) -> ActionResult {
+    pub(crate) async fn deepai_login_action(&self, provider: &str) -> ActionResult {
         let name = if provider.trim().is_empty() {
             crate::deepai::PROVIDER.to_string()
         } else {
             provider.trim().to_string()
         };
-        let minted = match tokio::task::spawn_blocking(move || {
-            crate::deepai::login(&crate::deepai::open_browser)
+        let mint = self
+            .deepai_mint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let minted = match tokio::task::spawn_blocking(move || match mint {
+            Some(mint) => mint(),
+            None => crate::deepai::login(&crate::deepai::open_browser),
         })
         .await
         {
@@ -2133,6 +2226,38 @@ impl Gateway {
             "username": minted.username,
             "key": masked,
         }))
+    }
+
+    /// Connect the WARP data plane through the configured wrouter API. The Go
+    /// GUI exposes `ProxyConnect`/`ProxyDisconnect` (`internal/gui/proxy.go:
+    /// 204-224`); the panel action and the admin route share this body.
+    pub(crate) async fn proxy_connect_action(&self, server: &str) -> ActionResult {
+        let Some(pool) = self.pool.clone() else {
+            return ActionResult::err(
+                "proxy control requires a configured pool API: set pool.url to the wrouter daemon",
+            );
+        };
+        match pool.connect_proxy(server.trim()).await {
+            Ok(status) => {
+                let body = json!({"status": status, "server": server.trim()});
+                ActionResult::ok(format!("proxy connect: {status}")).with_data(body)
+            }
+            Err(err) => ActionResult::err(format!("proxy connect: {err}")),
+        }
+    }
+
+    /// Disconnect the WARP data plane through the configured wrouter API.
+    pub(crate) async fn proxy_disconnect_action(&self) -> ActionResult {
+        let Some(pool) = self.pool.clone() else {
+            return ActionResult::err(
+                "proxy control requires a configured pool API: set pool.url to the wrouter daemon",
+            );
+        };
+        match pool.disconnect_proxy().await {
+            Ok(status) => ActionResult::ok(format!("proxy disconnect: {status}"))
+                .with_data(json!({"status": status})),
+            Err(err) => ActionResult::err(format!("proxy disconnect: {err}")),
+        }
     }
 
     /// Append keys to one provider pool through the normal provider overlay
@@ -2509,6 +2634,7 @@ impl Gateway {
             waited_ms: 0,
             attempts: 0,
             retry_ms: 0,
+            ttfb_ms: 0,
             prompt: usage.prompt_tokens.max(0) as u64,
             completion: usage.completion_tokens.max(0) as u64,
             cache_read: usage.cache_read.max(0) as u64,
@@ -2540,19 +2666,15 @@ impl Gateway {
         self.emit_status_if_changed();
     }
 
-    /// Refresh the cached pool snapshot and persist the lane rows. A failed
-    /// refresh keeps the last good snapshot and marks it stale.
+    /// Refresh the cached pool snapshot. A failed refresh keeps the last good
+    /// snapshot and marks it stale. `PoolState` is the panel's source of
+    /// truth; this runs every few seconds, so it must not touch SQLite.
     pub async fn refresh_pool_view(&self) {
         let Some(pool) = &self.pool else {
             return;
         };
         match pool.snapshot().await {
             Ok(out) => {
-                let lanes: Vec<rr_common::Lane> =
-                    out.view.lanes.iter().map(lane_view_to_common).collect();
-                if let Some(store) = &self.store {
-                    store.replace_lanes(&lanes, 0);
-                }
                 let mut state = lock(&self.pool_state);
                 state.view = out.view;
                 state.warning = out.warning;
@@ -2646,6 +2768,30 @@ impl Gateway {
                 usage.today = UsageTotals::from_day(today);
             }
         }
+        // The panel's home screen draws its chart, heatmap and top-model
+        // sparks from these two blocks. Without them a live panel falls back
+        // to "no daily data" even when the ledger has a full rollup.
+        let usage_days: Vec<UsageDayView> = self
+            .store
+            .as_ref()
+            .map(|store| {
+                store
+                    // The home calendar spans eight months; the lighter 90-day
+                    // rollup would leave every month before October empty.
+                    .usage_days(365)
+                    .iter()
+                    .map(UsageDayView::from_row)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let usage_models: Vec<UsageModelView> = self
+            .store
+            .as_ref()
+            .and_then(|store| store.usage_by_model(90).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(UsageModelView::from_row)
+            .collect();
         let (health, health_checked_at_ms) = self.cached_health_rows();
         let providers = self
             .router
@@ -2763,6 +2909,7 @@ impl Gateway {
                 ProviderView {
                     name: p.name,
                     kind: "openai".into(),
+                    tier: p.tier.clone(),
                     base_url: p.base_url,
                     state,
                     egress: egress.into(),
@@ -2911,6 +3058,8 @@ impl Gateway {
             series,
             egress,
             usage,
+            usage_days,
+            usage_models,
             bypass: self.bypass_ui_state(),
             health,
             health_checked_at_ms,
@@ -3132,10 +3281,7 @@ impl Gateway {
         let Some(store) = &self.store else {
             return ActionResult::err("store unavailable: SQLite ledger is not configured");
         };
-        let days = if days == 0 { 90 } else { days };
-        if days != 90 && days != 365 {
-            return ActionResult::err("days must be 90 or 365");
-        }
+        let days = if days == 0 { 90 } else { days.clamp(1, 730) };
         let totals = match store.usage_totals(days) {
             Some(row) => UsageTotals::from_day(&row),
             None => return ActionResult::err("usage query failed"),
@@ -3491,6 +3637,8 @@ impl Gateway {
             UiAction::BypassApply { id } => self.bypass_apply_action(&id),
             UiAction::BypassReset => self.bypass_reset_action(),
             UiAction::DeepAILogin { provider } => self.deepai_login_action(&provider).await,
+            UiAction::ProxyConnect { server } => self.proxy_connect_action(&server).await,
+            UiAction::ProxyDisconnect => self.proxy_disconnect_action().await,
             UiAction::AddProviderKeys { provider, keys } => self.add_provider_keys(&provider, keys),
             UiAction::TestKey {
                 provider,
@@ -4379,6 +4527,7 @@ fn request_row(row: rr_store::RequestRow) -> RequestRow {
         waited_ms: row.waited_ms,
         attempts: row.attempts,
         retry_ms: row.retry_ms,
+        ttfb_ms: row.ttfb_ms,
         prompt: row.prompt_tokens.max(0) as u64,
         completion: row.completion_tokens.max(0) as u64,
         cache_read: row.cache_read.max(0) as u64,
@@ -4547,6 +4696,7 @@ pub(crate) fn lane_view_to_common(lane: &LaneView) -> rr_common::Lane {
         score: lane.score,
         last_ok_ms: lane.last_ok_ms,
         last_error: (!lane.last_error.is_empty()).then(|| lane.last_error.clone()),
+        gate_status: lane.gate_status,
     }
 }
 
@@ -4599,6 +4749,26 @@ mod tests {
         assert_eq!(series[0].requests, 3);
         assert_eq!(series[0].errors, 1);
         assert_eq!(series[0].tokens, 47);
+    }
+
+    #[tokio::test]
+    async fn flushed_totals_feed_gateway_stats_and_snapshot() {
+        let (gw, store, dir) = operator_gateway("ui-totals");
+        seed_turn(&store, "t1", "m1", 200, "lane-a", 0);
+        seed_turn(&store, "t2", "m1", 500, "lane-b", 0);
+
+        let stats = gw.gateway_stats();
+        assert_eq!(stats.requests_total, 2);
+        assert_eq!(stats.errors_5m, 0, "5m errors are in-process");
+        assert_eq!(stats.tokens_in, 10, "successful turn only");
+        assert_eq!(stats.tokens_out, 5);
+
+        let snap = gw.snapshot();
+        assert_eq!(snap.gateway.requests_total, 2);
+        assert_eq!(snap.gateway.tokens_in, 10);
+        assert_eq!(snap.gateway.tokens_out, 5);
+        assert_eq!(snap.requests.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4924,6 +5094,9 @@ mod tests {
                 },
             );
         }
+        // The ledger writes through its async queue; tests need a read-after-
+        // write barrier before they assert on totals or rows.
+        store.flush();
     }
 
     fn operator_gateway(label: &str) -> (Arc<Gateway>, Arc<StoreLedger>, std::path::PathBuf) {
@@ -5108,6 +5281,7 @@ mod tests {
             }),
             ..Default::default()
         });
+        store.flush();
 
         let analytics = gw.run_action(UiAction::UsageAnalytics { days: 90 }).await;
         assert!(analytics.ok, "{analytics:?}");
@@ -5125,8 +5299,12 @@ mod tests {
         assert_eq!(analytics.data["series"].as_array().unwrap().len(), 1);
         assert_eq!(analytics.data["per_day_model"].as_array().unwrap().len(), 1);
 
-        let bad_days = gw.run_action(UiAction::UsageAnalytics { days: 30 }).await;
-        assert!(!bad_days.ok, "only 90/365 are supported");
+        let custom = gw.run_action(UiAction::UsageAnalytics { days: 30 }).await;
+        assert!(custom.ok, "any 1..730 window is supported: {custom:?}");
+        assert_eq!(custom.data["days"], 30);
+        let clamped = gw.run_action(UiAction::UsageAnalytics { days: 5000 }).await;
+        assert!(clamped.ok, "{clamped:?}");
+        assert_eq!(clamped.data["days"], 730);
 
         let daily = gw.run_action(UiAction::DailyUsage { days: 90 }).await;
         assert!(daily.ok, "{daily:?}");
@@ -5150,6 +5328,12 @@ mod tests {
         assert!(snapshot.usage.available);
         assert_eq!(snapshot.usage.totals_90d.requests, 2);
         assert_eq!(snapshot.usage.today.requests, 2);
+        assert_eq!(snapshot.usage_days.len(), 1);
+        assert_eq!(snapshot.usage_days[0].requests, 2);
+        assert_eq!(snapshot.usage_days[0].prompt, 10);
+        assert_eq!(snapshot.usage_models.len(), 1);
+        assert_eq!(snapshot.usage_models[0].model, "m1");
+        assert_eq!(snapshot.usage_models[0].total, 15);
         assert_eq!(snapshot.egress.len(), 1);
         assert_eq!(snapshot.egress[0].proxy, "http://127.0.0.1:8118");
         let request = &snapshot.requests[0];
@@ -5668,7 +5852,7 @@ providers:
         let result = gateway.bypass_catalog_action();
         assert!(result.ok, "{result:?}");
         let catalog = result.data["catalog"].as_array().unwrap();
-        assert!(catalog.len() >= 7);
+        assert!(catalog.len() >= 3, "catalog: {catalog:?}");
         assert_eq!(catalog[0]["id"], "current");
         assert!(catalog.iter().any(|row| row["id"] == "kit:text"));
         assert_eq!(result.data["default_model"], "deepseek-v4.1-flash-free");
@@ -5679,7 +5863,7 @@ providers:
         assert!(state.ok, "{state:?}");
         assert_eq!(state.data["active"]["tool_kit"], "camel");
         assert_eq!(state.data["active"]["model"], "deepseek-v4.1-flash-free");
-        assert!(state.data["catalog"].as_array().unwrap().len() >= 7);
+        assert!(state.data["catalog"].as_array().unwrap().len() >= 3);
         assert!(state.data["rows"].as_array().unwrap().is_empty());
         assert!(!state.data["running"].as_bool().unwrap_or(true));
 

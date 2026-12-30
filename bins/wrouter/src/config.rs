@@ -4,12 +4,15 @@
 //! explicit lane list needed by the first milestone. Unknown Go keys are
 //! ignored, so an existing config can be pointed at while we port fields.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rr_pool::lane::LaneSeed;
-use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode};
+use rr_pool::{LaneTemplate, PoolOptions, ProxyFrontConfig, UpstreamMode, MAX_POOL_LANES};
 use rr_store::config::WrouterConfig;
+use rr_warp::fleet::{parse_mihomo_fleet, FleetLane};
+use rr_warp::masque_accounts::{load_masque_accounts as load_masque_account_files, MasqueAccount};
 use rr_warp::path::{PathPolicy, TransportPath};
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -195,6 +198,50 @@ pub struct PoolConfig {
     pub lanes: Vec<LaneConfig>,
     pub health_interval_ms: u64,
     pub rotate_stagger_ms: u64,
+    /// Optional provider process this daemon owns (mihomo static fleet,
+    /// endpoint provider). Single-instance, stderr-logged, restart-backoff,
+    /// killed with the daemon. Empty means an externally managed fleet.
+    pub child: Option<ChildCfg>,
+    /// Maximum simultaneously draining replacement lanes.
+    pub replacement_slots: usize,
+    /// Drain window before a replaced lane is retired.
+    pub replacement_drain_s: u64,
+    /// Optional mihomo fleet YAML (`proxies` fN/wN + listeners). When set,
+    /// wrouter starts native in-process MASQUE lanes through the listed
+    /// Shadowsocks/Trojan/VLESS upstreams; no mihomo process is needed.
+    pub masque_file: String,
+    /// Directory of existing MASQUE account JSON files (`private_key`,
+    /// `endpoint_pub_key`, `ipv4`, `ipv6`). When set, every MASQUE start
+    /// takes the next account in filename order and cycles continuously;
+    /// no account is registered or modified. Empty keeps the YAML key.
+    pub masque_accounts_dir: String,
+    /// Limit the number of native MASQUE lanes started (0 = all supported).
+    pub masque_size: usize,
+    /// Local listener blocks for native MASQUE lanes. Kept separate from the
+    /// WARP `base_socks`/`base_http` blocks so both can share one process.
+    pub masque_base_socks: u16,
+    pub masque_base_http: u16,
+    pub masque_mtu: usize,
+    pub masque_require_ipv6: bool,
+    pub masque_bind_attempts: u32,
+    pub masque_bind_retry_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ChildCfg {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Log file; relative paths resolve under the pool data root.
+    pub log: String,
+    pub restart_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    /// 0 = unlimited.
+    pub max_restarts: u32,
+    pub stable_after_ms: u64,
+    pub stop_timeout_ms: u64,
 }
 
 impl Default for PoolConfig {
@@ -223,6 +270,18 @@ impl Default for PoolConfig {
             lanes: Vec::new(),
             health_interval_ms: 5000,
             rotate_stagger_ms: 0,
+            child: None,
+            replacement_slots: 8,
+            replacement_drain_s: 120,
+            masque_file: String::new(),
+            masque_accounts_dir: String::new(),
+            masque_size: 0,
+            masque_base_socks: 0,
+            masque_base_http: 0,
+            masque_mtu: 1280,
+            masque_require_ipv6: true,
+            masque_bind_attempts: 10,
+            masque_bind_retry_ms: 200,
         }
     }
 }
@@ -669,6 +728,18 @@ fn warn_unknown_keys(value: &Value, warnings: &mut Vec<String>) {
                 "lanes",
                 "health_interval_ms",
                 "rotate_stagger_ms",
+                "child",
+                "replacement_slots",
+                "replacement_drain_s",
+                "masque_file",
+                "masque_accounts_dir",
+                "masque_size",
+                "masque_base_socks",
+                "masque_base_http",
+                "masque_mtu",
+                "masque_require_ipv6",
+                "masque_bind_attempts",
+                "masque_bind_retry_ms",
                 "countries",
                 "socks5_proxy",
                 "socks5_proxies",
@@ -709,6 +780,8 @@ pub fn build_pool_options(
         }
         validate_warp_lane_ports(pool, config.allow_live_ports)?;
     }
+    let (extra_managed_seeds, _masque_lanes) =
+        load_masque_fleet(pool, config_dir, config.allow_live_ports)?;
     if !matches!(
         pool.rotation.as_str(),
         "" | "per_connection" | "sticky_destination" | "sticky_slot"
@@ -819,6 +892,18 @@ pub fn build_pool_options(
         None
     };
 
+    let extra_template = if extra_managed_seeds.is_empty() {
+        None
+    } else {
+        Some((
+            size,
+            LaneTemplate {
+                id_prefix: "masque-".to_string(),
+                base_socks: pool.masque_base_socks,
+                base_http: pool.masque_base_http,
+            },
+        ))
+    };
     Ok(PoolOptions {
         enabled: pool.enabled,
         size,
@@ -829,6 +914,8 @@ pub fn build_pool_options(
         cooldown_s: pool.cooldown_s,
         accounts: pool.accounts.clone(),
         seeds,
+        extra_managed_seeds,
+        extra_template,
         template,
         api_url: None,
         rotate_stagger_ms: pool.rotate_stagger_ms,
@@ -837,7 +924,62 @@ pub fn build_pool_options(
         // WARP identities are account directories owned by the WARP driver;
         // the manager must not invent `acct-NN` placeholders for them.
         accounts_managed_by_driver: driver == DriverKind::Warp,
+        child: build_child_spec(pool, config_dir)?,
+        replacement_slots: pool.replacement_slots.clamp(1, 64),
+        replacement_drain_s: pool.replacement_drain_s.max(1),
     })
+}
+
+fn build_child_spec(
+    pool: &PoolConfig,
+    config_dir: Option<&Path>,
+) -> Result<Option<rr_pool::child::ChildSpec>, String> {
+    let Some(child) = &pool.child else {
+        return Ok(None);
+    };
+    if child.command.trim().is_empty() {
+        return Ok(None);
+    }
+    let command = child.command.trim();
+    // A bare command name is looked up through PATH (mihomo, cmd, sh); a
+    // path-like value resolves against the config directory so a copied
+    // config tree stays portable.
+    let command = if command.contains('/') || command.contains('\\') || command.starts_with('.') {
+        let resolved = resolve_path(command, config_dir);
+        // Drop `.` components so the child status/log shows one stable path.
+        resolved
+            .components()
+            .collect::<PathBuf>()
+            .display()
+            .to_string()
+    } else {
+        command.to_string()
+    };
+    let mut spec = rr_pool::child::ChildSpec::named(
+        if child.name.trim().is_empty() {
+            "mihomo"
+        } else {
+            child.name.trim()
+        },
+        command,
+    );
+    spec.args = child.args.clone();
+    spec.env = child.env.clone();
+    spec.log = child.log.clone();
+    if child.restart_backoff_ms > 0 {
+        spec.restart_backoff_ms = child.restart_backoff_ms;
+    }
+    if child.max_backoff_ms > 0 {
+        spec.max_backoff_ms = child.max_backoff_ms;
+    }
+    spec.max_restarts = child.max_restarts;
+    if child.stable_after_ms > 0 {
+        spec.stable_after_ms = child.stable_after_ms;
+    }
+    if child.stop_timeout_ms > 0 {
+        spec.stop_timeout_ms = child.stop_timeout_ms;
+    }
+    Ok(Some(spec))
 }
 
 /// Transport paths from `pool.paths_file`, `pool.paths` and the Go
@@ -909,10 +1051,129 @@ fn strip_trailing_comment(line: &str) -> &str {
     line
 }
 
-fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
-    if pool.size == 0 || pool.size > 600 {
+/// Load the optional mihomo fleet and turn its supported MASQUE profiles
+/// into managed pool seeds with their own local port block. The returned
+/// lane list is used by the driver; parsing it twice is cheap and keeps the
+/// pool builder's signature unchanged.
+pub fn load_masque_fleet(
+    pool: &PoolConfig,
+    config_dir: Option<&Path>,
+    allow_live: bool,
+) -> Result<(Vec<LaneSeed>, Vec<FleetLane>), String> {
+    if pool.masque_file.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let path = resolve_path(pool.masque_file.trim(), config_dir);
+    let body = fs::read_to_string(&path)
+        .map_err(|err| format!("read masque_file {}: {err}", path.display()))?;
+    let parsed = parse_mihomo_fleet(&body)?;
+    for line in &parsed.skipped {
+        tracing::warn!(masque = %line, "skipping unsupported fleet profile");
+    }
+    if parsed.lanes.is_empty() {
         return Err(format!(
-            "driver=warp pool.size must be 1..=600 (got {})",
+            "masque_file {} has no supported MASQUE profiles",
+            path.display()
+        ));
+    }
+    // `masque_size` is the number of ACTIVE lanes; the driver keeps every
+    // supported profile as a spare so a redraw with live leases can bind a
+    // fresh identity instead of reusing the burned one.
+    let count = if pool.masque_size > 0 {
+        pool.masque_size.min(parsed.lanes.len())
+    } else {
+        parsed.lanes.len()
+    };
+    if count == 0 {
+        return Err("pool.masque_size resolved to zero active lanes".to_string());
+    }
+    if count > MAX_POOL_LANES {
+        return Err(format!(
+            "masque fleet has {count} lanes (max {MAX_POOL_LANES})"
+        ));
+    }
+    if pool.masque_base_socks < 1024 || pool.masque_base_http < 1024 {
+        return Err("pool.masque_base_socks/base_http must be >= 1024".to_string());
+    }
+    let span = count as u16;
+    let socks_end = pool
+        .masque_base_socks
+        .checked_add(span - 1)
+        .ok_or_else(|| "pool.masque_base_socks + size overflows".to_string())?;
+    let http_end = pool
+        .masque_base_http
+        .checked_add(span - 1)
+        .ok_or_else(|| "pool.masque_base_http + size overflows".to_string())?;
+    if ranges_overlap(
+        pool.masque_base_socks,
+        socks_end,
+        pool.masque_base_http,
+        http_end,
+    ) {
+        return Err(format!(
+            "masque SOCKS {}-{} overlaps HTTP {}-{}",
+            pool.masque_base_socks, socks_end, pool.masque_base_http, http_end
+        ));
+    }
+    if !allow_live && (pool.masque_base_socks < 28000 || socks_end > 28099) {
+        return Err(format!(
+            "pool.masque_base_socks range {}-{} must stay inside the test lane block 28000-28099 (or pass --allow-live-ports)",
+            pool.masque_base_socks, socks_end
+        ));
+    }
+    if !allow_live && (pool.masque_base_http < 28000 || http_end > 28099) {
+        return Err(format!(
+            "pool.masque_base_http range {}-{} must stay inside the test lane block 28000-28099 (or pass --allow-live-ports)",
+            pool.masque_base_http, http_end
+        ));
+    }
+    // The WARP block and the MASQUE block share the test lane range; they
+    // must not overlap or both drivers will bind the same port.
+    let warp_size = pool.size.max(1) as u16;
+    let warp_socks_end = pool.base_socks.saturating_add(warp_size - 1);
+    let warp_http_end = pool.base_http.saturating_add(warp_size - 1);
+    if ranges_overlap(
+        pool.base_socks,
+        warp_socks_end,
+        pool.masque_base_socks,
+        socks_end,
+    ) || ranges_overlap(
+        pool.base_http,
+        warp_http_end,
+        pool.masque_base_http,
+        http_end,
+    ) {
+        return Err("MASQUE listener block overlaps the WARP lane block".to_string());
+    }
+    let mut seeds = Vec::with_capacity(count);
+    for idx in 0..count {
+        seeds.push(LaneSeed::managed(
+            format!("masque-{idx}"),
+            format!("127.0.0.1:{}", pool.masque_base_socks as u32 + idx as u32),
+            format!("127.0.0.1:{}", pool.masque_base_http as u32 + idx as u32),
+        ));
+    }
+    Ok((seeds, parsed.lanes))
+}
+
+/// Load existing MASQUE account identities from `pool.masque_accounts_dir`.
+/// Empty path keeps the fleet YAML identity (legacy single-account mode).
+pub fn load_masque_accounts(
+    pool: &PoolConfig,
+    config_dir: Option<&Path>,
+) -> Result<Vec<MasqueAccount>, String> {
+    let raw = pool.masque_accounts_dir.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = resolve_path(raw, config_dir);
+    load_masque_account_files(&path)
+}
+
+fn validate_warp_lane_ports(pool: &PoolConfig, allow_live: bool) -> Result<(), String> {
+    if pool.size == 0 || pool.size > MAX_POOL_LANES {
+        return Err(format!(
+            "driver=warp pool.size must be 1..={MAX_POOL_LANES} (got {})",
             pool.size
         ));
     }
@@ -962,12 +1223,17 @@ pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), Str
         .map_err(|err| format!("invalid listen address {listen:?}: {err}"))?
         .port();
     let size = config.pool.size.max(1) as u32;
-    for (name, base) in [
-        ("SOCKS", config.pool.base_socks),
-        ("HTTP", config.pool.base_http),
-    ] {
-        let base = base as u32;
-        let end = base.saturating_add(size - 1);
+    let mut blocks = vec![
+        ("SOCKS", config.pool.base_socks as u32, size),
+        ("HTTP", config.pool.base_http as u32, size),
+    ];
+    if !config.pool.masque_file.trim().is_empty() {
+        let msize = config.pool.masque_size.max(1) as u32;
+        blocks.push(("MASQUE SOCKS", config.pool.masque_base_socks as u32, msize));
+        blocks.push(("MASQUE HTTP", config.pool.masque_base_http as u32, msize));
+    }
+    for (name, base, size) in blocks {
+        let end = base.saturating_add(size.saturating_sub(1));
         if (base..=end).contains(&(port as u32)) {
             return Err(format!(
                 "listener {listen} collides with the {name} lane block {base}-{end}"
@@ -975,6 +1241,17 @@ pub fn listen_overlaps_lane(config: &FileConfig, listen: &str) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Candidate file written by the active MASQUE parser. It sits next to the
+/// main fleet YAML (`mihomo-masque-fleet.yaml` -> `.candidates.yaml`) and is
+/// hot-loaded as spare profiles; the live file is never rewritten by refresh.
+pub fn masque_refresh_path(pool: &PoolConfig, config_dir: Option<&Path>) -> Option<PathBuf> {
+    if pool.masque_file.trim().is_empty() {
+        return None;
+    }
+    let path = resolve_path(pool.masque_file.trim(), config_dir);
+    Some(path.with_extension("candidates.yaml"))
 }
 
 fn resolve_path(value: &str, config_dir: Option<&Path>) -> PathBuf {
@@ -1440,6 +1717,72 @@ pool:
     }
 
     #[test]
+    fn child_supervision_and_replacement_defaults_are_mapped() {
+        let dir = scratch("child");
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: static
+pool:
+  size: 1
+  replacement_slots: 3
+  replacement_drain_s: 45
+  static:
+    - "m1|127.0.0.1:28100|127.0.0.1:28101|"
+  child:
+    name: fleet
+    command: ./mock-child.exe
+    args: ["--port", "21100"]
+    env:
+      FLEET_MODE: static
+    log: fleet-child.log
+    restart_backoff_ms: 25
+    max_backoff_ms: 75
+    max_restarts: 4
+    stable_after_ms: 250
+    stop_timeout_ms: 500
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("pool.child")),
+            "{warnings:?}"
+        );
+        let options = build_pool_options(&config, Some(&dir)).unwrap();
+        assert_eq!(options.replacement_slots, 3);
+        assert_eq!(options.replacement_drain_s, 45);
+        let child = options.child.expect("child spec");
+        assert_eq!(child.name, "fleet");
+        assert_eq!(
+            child.command,
+            dir.join("mock-child.exe").display().to_string()
+        );
+        assert_eq!(child.args, vec!["--port".to_string(), "21100".to_string()]);
+        assert_eq!(
+            child.env.get("FLEET_MODE").map(String::as_str),
+            Some("static")
+        );
+        assert_eq!(child.log, "fleet-child.log");
+        assert_eq!(child.restart_backoff_ms, 25);
+        assert_eq!(child.max_backoff_ms, 75);
+        assert_eq!(child.max_restarts, 4);
+        assert_eq!(child.stable_after_ms, 250);
+        assert_eq!(child.stop_timeout_ms, 500);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_defaults_are_off_and_replacement_bounds_match_manager_defaults() {
+        let cfg = FileConfig::default();
+        let options = build_pool_options(&cfg, None).unwrap();
+        assert!(options.child.is_none());
+        assert_eq!(options.replacement_slots, 8);
+        assert_eq!(options.replacement_drain_s, 120);
+    }
+
+    #[test]
     fn native_shared_pool_keys_are_not_rewritten_by_go_defaults() {
         let dir = scratch("native-shared");
         let path = dir.join("config.yaml");
@@ -1474,6 +1817,38 @@ server:
         let template = options.template.unwrap();
         assert_eq!(template.base_socks, 28070);
         assert_eq!(template.base_http, 28080);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn masque_accounts_dir_loads_existing_accounts_relative_to_config() {
+        let dir = scratch("masque-accounts");
+        let accounts = dir.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        fs::write(
+            accounts.join("usque-slot2.json"),
+            r#"{"private_key":"a2V5Mg==","endpoint_pub_key":"cHVibGlj","ipv4":"172.16.0.2","ipv6":"2606:4700:110::2"}"#,
+        )
+        .unwrap();
+        let path = dir.join("config.yaml");
+        fs::write(
+            &path,
+            r#"
+driver: mock
+pool:
+  mode: mock
+  masque_accounts_dir: accounts
+"#,
+        )
+        .unwrap();
+        let (config, warnings) = FileConfig::load_with_warnings(&path).unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("masque_accounts_dir")),
+            "{warnings:?}"
+        );
+        let loaded = load_masque_accounts(&config.pool, Some(&dir)).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "usque-slot2");
         let _ = fs::remove_dir_all(dir);
     }
 

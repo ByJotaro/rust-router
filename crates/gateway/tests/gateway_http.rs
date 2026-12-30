@@ -1,8 +1,7 @@
 //! End-to-end stand: real mock provider, real router, real gateway, real
-//! HTTP. Only the ports are ephemeral (29000-29999 per docs/PORTS.md).
+//! HTTP. Only loopback ephemeral ports are used.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,24 +18,15 @@ use rr_gateway::{Config, Gateway, ProviderConfig};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(29000);
-
 async fn spawn(app: Router) -> SocketAddr {
-    for _ in 0..200 {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if port >= 30000 {
-            NEXT_PORT.store(29000, Ordering::Relaxed);
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            return addr;
-        }
-    }
-    panic!("no free test port in 29000-29999");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral loopback test port");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }
 
 struct Stand {
@@ -55,7 +45,10 @@ async fn stand() -> Stand {
         virtual_keys: Vec::new(),
         control: Default::default(),
         ui_listen: None,
-        data_root: "D:/OMP_TMP/rr-gateway-test".into(),
+        data_root: std::env::temp_dir()
+            .join("rr-gateway-http")
+            .display()
+            .to_string(),
         providers: vec![ProviderConfig {
             name: "mock".into(),
             base_url: format!("http://{mock_addr}/v1"),
@@ -230,7 +223,10 @@ async fn stand_with_control(requests_per_day: u64, idempotency_ttl_seconds: u64)
             ..Default::default()
         },
         ui_listen: None,
-        data_root: "D:/OMP_TMP/rr-gateway-control-test".into(),
+        data_root: std::env::temp_dir()
+            .join("rr-gateway-control-test")
+            .display()
+            .to_string(),
         providers: vec![ProviderConfig {
             name: "mock".into(),
             base_url: format!("http://{mock_addr}/v1"),

@@ -7,7 +7,7 @@ test-only placeholders, not secrets.
 |---|---|
 | `arouter.yaml` | Gateway on `19001`, panel API on `19002`, embedded mock upstream on `19100` (test tokens included). |
 | `wrouter.yaml` | Control-plane pool on `18787`, two synthetic mock lanes. Proxy fronts are disabled to keep the stand control-plane-only. |
-| `wrouter-static.yaml` | Static pool on `18787` with two externally managed fronts and documentation egress addresses (`203.0.113.10/11`). No front is started. |
+| `wrouter-static.yaml` | Static pool on `18787` with two externally managed fronts and documentation egress addresses (`203.0.113.10/11`). No front is started; each lane must answer the live front probe before it becomes `up`. |
 
 ## Run
 
@@ -65,9 +65,17 @@ cargo run -p wrouter -- `
   --data-root .run/examples/wrouter-static
 ```
 
-`StaticDriver` trusts `public_ip`; it does not probe the external front in this
-build. A static lane with no `public_ip` stays down. Replace the documentation
-addresses and front ports with the real external listeners.
+`StaticDriver` probes each lane through the front it hands to clients. When
+the HTTP and SOCKS front addresses differ, it sends
+`GET http://www.cloudflare.com/cdn-cgi/trace` through the HTTP front and
+requires HTTP 200 with an `ip=` line in the trace body. Otherwise it performs a
+SOCKS5 CONNECT to `www.cloudflare.com:80` and requests `/cdn-cgi/trace`. The
+probe result supplies `public_ip` (and `colo`/`loc` when present), so the
+`public_ip` in YAML is only the starting hint. A lane whose front is not
+reachable or does not return a valid trace stays down.
+
+Replace the documentation addresses and front ports with real local/external
+listeners before starting `wrouter`. Do not point the example at live ports.
 
 ## Notes
 
@@ -78,20 +86,12 @@ addresses and front ports with the real external listeners.
   ports from `docs/PORTS.md`. Do not point a front at a live port.
 - The examples bind `127.0.0.1` only. Do not reuse the test tokens outside an
   isolated stand.
-Validation measured in this pass:
-
-- `wrouter` loaded the mock example and served `/api/v1/pool` with two `up`
-  mock lanes; a no-auth request returned `401`; `/api/v2/pool/acquire`
-  returned two leases.
-- `wrouter` loaded the static example and served two `up` static lanes with
-  the configured documentation addresses.
-- `arouter` served `/v1/models` (`401` without the admin bearer, `200` with
-  it), `/v1/chat/completions` (`200`), the UI snapshot (`401` without the UI
-  bearer, `200` with it), and the snapshot SSE frame.
-- `panel --headless` read the live UI snapshot (`panel headless ok`,
-  `mode=live`, `snapshot: providers=1`).
-
-The standard `19001`/`19100` listeners were occupied by another test during
-the measurement, so arouter was run with CLI port overrides; the checked-in
-example uses the standard test ports. The final example files were also
-YAML-parsed after the `proxy` blocks were added.
+- `examples/arouter.yaml` uses the embedded mock upstream and needs no pool.
+  To exercise `transport: gate` end to end, use an HTTPS provider base URL, a
+  running `wrouter` pool (for example the static example), `pool_url` plus
+  `pool_token` in the arouter config, and optionally `pool_api: v2` for v2
+  leases. `gate` requests acquire a lane, are sent through that lane's HTTP
+  proxy front, and release the lease on completion.
+- Virtual keys are scoped OpenAI-compatible credentials for external clients
+  (`Authorization: Bearer <secret>`); the admin and UI tokens are control-plane
+  credentials and should not be distributed to clients.

@@ -150,16 +150,28 @@ pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus,
     set_enabled_for(RUN_VALUE, stack_script, enabled)
 }
 
-#[cfg(not(windows))]
-fn autostart_file() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+/// XDG autostart path. Kept platform-neutral so Windows CI compiles and tests
+/// the exact Linux `.desktop` target instead of trusting cfg-only code.
+pub fn xdg_autostart_file(config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    let base = config_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("autostart").join("rust-router-stack.desktop")
 }
 
 #[cfg(not(windows))]
+fn autostart_file() -> PathBuf {
+    xdg_autostart_file(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
+/// XDG desktop entry body. Pure and cross-platform so the Linux launch path
+/// (Exec/--no-panel/Terminal=false) is verified by `cargo test` on Windows too.
 pub fn desktop_entry(script: &Path) -> String {
     let exec = format!("/bin/sh \"{}\" --no-panel", script.display());
     format!(
@@ -211,22 +223,35 @@ pub fn set_enabled(stack_script: &str, enabled: bool) -> Result<AutostartStatus,
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(windows))]
     use super::*;
-    #[cfg(not(windows))]
     use std::path::Path;
 
-    #[cfg(not(windows))]
     #[test]
     fn desktop_entry_has_exec_and_no_terminal() {
         let text = desktop_entry(Path::new("/opt/rust-router/scripts/start-rust-stack.sh"));
         assert!(text
             .contains("Exec=/bin/sh \"/opt/rust-router/scripts/start-rust-stack.sh\" --no-panel"));
         assert!(text.contains("Terminal=false"));
+        assert!(text.contains("[Desktop Entry]"));
     }
 
-    #[cfg(windows)]
-    use std::path::Path;
+    #[test]
+    fn xdg_path_prefers_config_home_then_home() {
+        let config = Path::new("/tmp/xdg");
+        let home = Path::new("/home/user");
+        assert_eq!(
+            xdg_autostart_file(Some(config), Some(home)),
+            Path::new("/tmp/xdg/autostart/rust-router-stack.desktop")
+        );
+        assert_eq!(
+            xdg_autostart_file(None, Some(home)),
+            Path::new("/home/user/.config/autostart/rust-router-stack.desktop")
+        );
+        assert_eq!(
+            xdg_autostart_file(None, None),
+            Path::new(".config/autostart/rust-router-stack.desktop")
+        );
+    }
 
     #[cfg(windows)]
     #[test]

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rust Router
+GenericName=AI router panel
+Comment=Native panel for the rust-router gateway and egress pool
+Exec=@BINDIR@/rust-router-panel
+Icon=network-workgroup
+Terminal=false
+Categories=Network;System;Utility;
+Keywords=router;proxy;LLM;OpenAI;WARP;
+StartupNotify=true

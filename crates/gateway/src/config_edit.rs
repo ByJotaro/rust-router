@@ -37,6 +37,12 @@ pub fn save_redacted_yaml(path: impl AsRef<Path>, text: &str) -> Result<String, 
     let mut original = read_yaml(path)?;
     let mut incoming: Value =
         serde_yaml::from_str(text).map_err(|e| format!("invalid yaml: {e}"))?;
+    // A comment-only or null document parses to Null; merging it replaces the
+    // whole config with null and corrupts the live file. The config root is
+    // always a mapping, so refuse anything else before touching disk.
+    if !incoming.is_mapping() {
+        return Err("config root must be a mapping".into());
+    }
     keep_blank_secrets(&mut incoming);
     // A list-shaped table is replaced wholesale by the merge. Copy secrets
     // the redacted document could not carry back before the replacement.
@@ -743,6 +749,17 @@ providers:
         assert_eq!(cfg.providers["p"].api_keys, vec!["sk-live"]);
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("custom_field: keep-me-too"));
+    }
+
+    #[test]
+    fn comment_only_save_is_refused_and_keeps_the_file() {
+        let path = temp_path("null-root");
+        let original = "admin_token: keep\nproviders: {}\n";
+        fs::write(&path, original).unwrap();
+        let err = save_redacted_yaml(&path, "# panel acceptance edit\n")
+            .expect_err("a comment-only document must not replace the config root");
+        assert!(err.contains("mapping"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

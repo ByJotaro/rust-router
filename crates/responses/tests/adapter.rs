@@ -456,6 +456,26 @@ fn stream_split_tool_name_is_not_emitted_until_complete() {
 }
 
 #[test]
+fn stream_repeated_partial_name_prefix_is_ignored() {
+    // A provider may resend an earlier prefix of the tool name before the
+    // complete name/arguments arrive; it must not be appended again.
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c7\",\"function\":{\"name\":\"read_file\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    );
+    let request = fixture("request_text.json");
+    let mut stream = begin_response_stream(&request).unwrap();
+    let mut events = event_list(&stream.push(sse.as_bytes()));
+    events.extend(event_list(&stream.finish()));
+    let added = find(&events, "response.output_item.added");
+    assert_eq!(added["item"]["name"], "read_file");
+    let completed = find(&events, "response.completed");
+    assert_eq!(completed["response"]["output"][0]["name"], "read_file");
+    assert_eq!(completed["response"]["output"][0]["arguments"], "{\"p\":1}");
+}
+
+#[test]
 fn stream_declared_filter_drops_a_prefix_name_with_arguments() {
     use std::collections::HashSet;
     let sse = concat!(
@@ -1096,6 +1116,7 @@ fn request_tools_flatten_and_passthrough_match_go() {
         "tools": [
             {"type": "function", "name": "flat"},
             {"type": "function", "function": {"name": "nested", "description": "N", "parameters": {"type": "object", "properties": {}}, "strict": true}},
+            {"type": "function", "name": "both", "function": {"name": "nested_name", "description": "N"}, "description": "B", "parameters": {"type": "number"}, "strict": true},
             {"type": "web_search"},
             {"type": "function"},
             {"type": "function", "name": "top", "description": "T", "parameters": null}
@@ -1103,19 +1124,32 @@ fn request_tools_flatten_and_passthrough_match_go() {
     });
     let chat = translate_value(&request);
     let tools = chat["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     assert_eq!(tools[0]["function"]["name"], "flat");
     assert_eq!(tools[0]["function"]["description"], "flat");
     assert_eq!(
         tools[0]["function"]["parameters"],
         json!({"type": "object", "properties": {}})
     );
+    // Go reads flat fields first and only falls back to the nested function
+    // name; nested description/parameters/strict are ignored.
     assert_eq!(tools[1]["function"]["name"], "nested");
-    assert_eq!(tools[1]["function"]["description"], "N");
-    assert_eq!(tools[1]["function"]["strict"], true);
-    assert_eq!(tools[2], json!({"type": "web_search"}));
-    assert_eq!(tools[3]["function"]["name"], "top");
-    assert_eq!(tools[3]["function"]["description"], "T");
+    assert_eq!(tools[1]["function"]["description"], "nested");
+    assert_eq!(
+        tools[1]["function"]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert!(tools[1]["function"].get("strict").is_none());
+    assert_eq!(tools[2]["function"]["name"], "both");
+    assert_eq!(tools[2]["function"]["description"], "B");
+    assert_eq!(
+        tools[2]["function"]["parameters"],
+        json!({"type": "number"})
+    );
+    assert_eq!(tools[2]["function"]["strict"], true);
+    assert_eq!(tools[3], json!({"type": "web_search"}));
+    assert_eq!(tools[4]["function"]["name"], "top");
+    assert_eq!(tools[4]["function"]["description"], "T");
 
     // A non-array tools value passes through verbatim; a non-object array
     // entry makes Go return the whole raw value unchanged.
@@ -1498,4 +1532,62 @@ fn response_usage_details_follow_go_unmarshal_order() {
         response["usage"]["output_tokens_details"]["reasoning_tokens"],
         0
     );
+}
+
+#[test]
+fn request_null_input_items_are_skipped_like_go() {
+    // Go decodes `input` into `[]map[string]any`: null elements become nil
+    // maps and are skipped by the empty-content guard.
+    let request = json!({
+        "model": "m",
+        "input": [null, {"role": "user", "content": "hi"}, null]
+    });
+    let chat = translate_value(&request);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["content"], "hi");
+
+    // All-null input matches Go's "no usable message" rejection.
+    let all_null = json!({"model": "m", "input": [null]});
+    let err = translate_request(
+        &serde_json::to_vec(&all_null).unwrap(),
+        &ChatRequestOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("non-empty message"), "{}", err.message);
+}
+
+#[test]
+fn request_non_object_input_item_uses_go_decode_error() {
+    for item in [json!(42), json!("text"), json!([1])] {
+        let request = json!({"model": "m", "input": [{"role": "user", "content": "ok"}, item]});
+        let err = translate_request(
+            &serde_json::to_vec(&request).unwrap(),
+            &ChatRequestOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+        assert_eq!(
+            err.message,
+            "field 'input' must be a string or an array of input items"
+        );
+    }
+}
+
+#[test]
+fn request_model_is_forwarded_untrimmed_like_go() {
+    // Go validates `strings.TrimSpace(model)` but copies the raw string into
+    // the chat body.
+    let request = json!({"model": " m ", "input": "hi"});
+    let chat = translate_value(&request);
+    assert_eq!(chat["model"], " m ");
+
+    let blank = json!({"model": "   ", "input": "hi"});
+    let err = translate_request(
+        &serde_json::to_vec(&blank).unwrap(),
+        &ChatRequestOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.message, "field 'model' is required");
 }

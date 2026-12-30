@@ -5,7 +5,7 @@
 //! onto `WarpDriver`; it never spawns child processes and never edits the
 //! shared account directories (the driver only reads identities).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,6 +23,10 @@ pub struct WarpPoolDriver {
     /// manager, so without this the first free account is usually the old
     /// one and the same `/64` is handed straight back.
     last: Mutex<HashMap<usize, PathBuf>>,
+    /// Static fronts are external mihomo/proxy listeners, not in-process WARP
+    /// lanes. `inner.lane_alive(slot)` has no entry for them, so without this
+    /// set the health loop would mark every static lane Dead on its first tick.
+    static_slots: Mutex<HashSet<usize>>,
 }
 
 impl WarpPoolDriver {
@@ -57,12 +61,27 @@ impl WarpPoolDriver {
         paths: Vec<TransportPath>,
         path_policy: PathPolicy,
     ) -> Result<Self, String> {
+        // One Tokio runtime carries every lane's boringtun+smoltcp stack and
+        // SS/SOCKS5 UDP transport. Two worker threads saturated with 500+
+        // lanes and caused queueing/timeouts and proxy resets. Scale with the
+        // host, bounded to a sane band; RR_WARP_WORKER_THREADS overrides.
+        let worker_threads = std::env::var("RR_WARP_WORKER_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(4, 8)
+            });
         let cfg = WarpDriverConfig {
             accounts_dir,
             endpoint: preferred.filter(|value| !value.trim().is_empty()),
             endpoints,
             paths,
             path_policy,
+            worker_threads,
             ..WarpDriverConfig::default()
         };
         let inner = WarpDriver::new(cfg)?;
@@ -70,6 +89,7 @@ impl WarpPoolDriver {
             inner,
             static_driver: StaticDriver::new(),
             last: Mutex::new(HashMap::new()),
+            static_slots: Mutex::new(HashSet::new()),
         })
     }
 
@@ -137,6 +157,10 @@ impl LaneDriver for WarpPoolDriver {
 
     fn start(&self, lane: &LaneRuntime) -> Result<ProbeInfo, String> {
         if !lane.managed {
+            self.static_slots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(lane.slot);
             return self.static_driver.start(lane);
         }
         let socks = parse_addr(&lane.socks, "lane SOCKS")?;
@@ -155,8 +179,24 @@ impl LaneDriver for WarpPoolDriver {
         let pinned_account = self.lane_account(lane);
         let egress = driver_call(|| {
             if let Some(account) = pinned_account {
+                if lane.avoid_account {
+                    // Redraw: keep the identity, move to another SS/SOCKS5
+                    // path so WARP hands out a different /64.
+                    self.inner
+                        .start_with_account_rotating_path(lane.slot, socks, http, account)
+                        .map(info)
+                        .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+                } else {
+                    self.inner
+                        .start_with_account(lane.slot, socks, http, account)
+                        .map(info)
+                        .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
+                }
+            } else if lane.avoid_account {
+                // Rotation/redraw: fresh identity AND next SS path. Keeping
+                // either axis pinned reuses the burned /64.
                 self.inner
-                    .start_with_account(lane.slot, socks, http, account)
+                    .start_avoiding_rotating_path(lane.slot, socks, http, avoid.as_deref())
                     .map(info)
                     .map_err(|err| format!("warp lane {} start: {err}", lane.slot))
             } else {
@@ -188,6 +228,10 @@ impl LaneDriver for WarpPoolDriver {
 
     fn stop(&self, lane: &LaneRuntime) {
         if !lane.managed {
+            self.static_slots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&lane.slot);
             self.static_driver.stop(lane);
             return;
         }
@@ -213,6 +257,14 @@ impl LaneDriver for WarpPoolDriver {
     }
 
     fn lane_running(&self, slot: usize) -> bool {
+        if self
+            .static_slots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&slot)
+        {
+            return true;
+        }
         self.inner.lane_alive(slot)
     }
 }
@@ -269,8 +321,11 @@ mod tests {
 
     #[test]
     fn start_without_accounts_is_a_clear_error() {
-        let dir = PathBuf::from("D:/OMP_TMP/rr-wrouter-empty-accounts");
-        let driver = WarpPoolDriver::new(dir).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("rr-wrouter-empty-accounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = WarpPoolDriver::new(dir.clone()).unwrap();
         let lane = LaneRuntime {
             slot: 0,
             id: "lane-0".into(),
@@ -287,5 +342,6 @@ mod tests {
         };
         let err = driver.start(&lane).unwrap_err();
         assert!(err.contains("no free WARP account"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
